@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 import hashlib
 from importlib.metadata import version
+from importlib.util import find_spec
 import inspect
 import json
 from pathlib import Path
@@ -58,6 +59,11 @@ def install_trace(target: Path):
     single_chunk_space = getattr(recall_index, "single_chunk_space", None)
     if single_chunk_space is not None:
         stages[single_chunk_space.__code__] = "single_chunk_space"
+    if find_spec("evernook.lexical_overlay") is not None:
+        from evernook import lexical_overlay
+        stages[lexical_overlay.search_state.__code__] = "lexical_overlay_dispatch"
+        stages[lexical_overlay._large_state.__code__] = "lexical_large_membership"
+        stages[semantic_checkpoint._reconcile.__code__] = "semantic_overlay_page"
     intervals = {}
     for fn, start_text, end_text, label in (
         # Include all candidate generation, rejected fast paths, and exact fallback,
@@ -114,6 +120,11 @@ def install_trace(target: Path):
                     "elapsed_ms": elapsed_ms, "hits": len(result.hits), "reason": result.fallback_reason})
             if label in ("lexical_checkpoint", "semantic_checkpoint"):
                 local.coverage[label + "_used"] = result is not None
+            if label == "lexical_overlay_dispatch":
+                local.coverage.setdefault("lexical_checkpoint_used", False)
+                local.coverage["lexical_coverage_path"] = (
+                    "legacy_full_fallback" if result is None else
+                    "legacy_small_checkpoint" if local.coverage["lexical_checkpoint_used"] else "exact_pending_materialized")
             if label == "single_chunk_space":
                 local.coverage["single_chunk_rank"] = result
             if label == "recall" and hasattr(result, "semantic_scanned_chunks"):

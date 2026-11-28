@@ -1,0 +1,2143 @@
+{
+  "installed_version": "0.1.103",
+  "probe_sha256": "752a8e49c55bc9b1352c905948012a9c88449d48db927933c5bd2d4697a9313b",
+  "host_model": "qwen3-0.6b-q4-evaluation",
+  "max_tokens": 4096,
+  "wheel_sha256": "352aef6e4ea39f5ad1148f1d76dc5062ba0bbd8ca432f466aa7a4b9eb4f6a1c8",
+  "metric": "perf_counter wall clock; phase_ms partitions dispatch; client_ms adds outside_dispatch_ms; separate concurrent warmup",
+  "evidence_reference_files": [
+    "2026-11-28-minilm-mixed-repeat-samples.json",
+    "2026-11-28-minilm-mixed-samples.json"
+  ],
+  "high_backlog": {
+    "fixture": {
+      "database_bytes": 6461755392,
+      "database_sha256": "f84457584612b535fb948d0f86117fbc9cd28a8173e5ce369eb932cf4b14b403",
+      "schema_version": 69,
+      "flags": {
+        "lexical_checkpoint_enabled": true,
+        "lexical_checkpoint_read_used_101": false,
+        "semantic_checkpoint_read_used_101": false,
+        "lexical_id_acceleration": true,
+        "candidate_index": true
+      },
+      "dirty_count": {
+        "lexical_checkpoint": 120,
+        "semantic_checkpoint": 120
+      }
+    },
+    "samples": [
+      {
+        "case": "historical",
+        "client_ms": 14676.6596,
+        "capture_ms": 391.7359,
+        "outside_dispatch_ms": 4.2039,
+        "parallel_tokenizer_warmup_ms": 340.0378,
+        "pair_timestamps": {
+          "read_start": 114345.656,
+          "read_end": 114360.3326,
+          "write_start": 114345.656,
+          "write_end": 114346.0478
+        },
+        "complete": false,
+        "degraded": [
+          "index_behind",
+          "semantic_behind"
+        ],
+        "evidence_items": 9,
+        "evidence_ids": [
+          "64431dcf-9cb7-4752-a6f3-499e6a0fca07",
+          "9a34f6cb-e88a-43f3-967e-03e3f97c09c4",
+          "637aa611-593a-4628-8274-8fd57b3b4335",
+          "a06707f9-64a8-49b0-950b-c1ad8055e326",
+          "70ca6647-d685-4111-96ad-2e7584d72ba3",
+          "2554ac65-be37-4f14-8f03-4ef0f8d1c985",
+          "01819733-4751-4b9e-b907-633112e5360c",
+          "94e0c631-0c15-4036-bd40-137bd070010c",
+          "bf5ff38d-c37b-4b32-bd63-d42bbd843623"
+        ],
+        "target_present": true,
+        "query": "合成条目0000001",
+        "lexical_checkpoint_used": false,
+        "lexical_coverage_path": "exact_pending_materialized",
+        "literal_calls": [
+          {
+            "elapsed_ms": 62.9531,
+            "hits": 1,
+            "reason": "index_behind"
+          },
+          {
+            "elapsed_ms": 60.4566,
+            "hits": 1,
+            "reason": "index_behind"
+          },
+          {
+            "elapsed_ms": 19.6869,
+            "hits": 0,
+            "reason": "index_behind"
+          }
+        ],
+        "semantic_checkpoint_used": true,
+        "single_chunk_rank": true,
+        "backend": "sqlite-vec-0.1.9-exact",
+        "scanned": 1000000,
+        "scan_limited": false,
+        "lexical": {
+          "state": "behind",
+          "source_messages": 1000120,
+          "indexed_messages": 1000000,
+          "pending_messages": 120,
+          "source_watermark": "2026-11-28T15:16:48.122997+00:00",
+          "indexed_watermark": "2026-11-15T10:05:20.439952+00:00",
+          "normalization_version": 1
+        },
+        "semantic": {
+          "state": "behind",
+          "space_id": "d37c004d41b73a576aad1d8e6ed2b69dd299281a0991eb8d2269af3989e1695f",
+          "source_messages": 1000121,
+          "indexed_messages": 1000000,
+          "pending_messages": 121,
+          "source_watermark": "2026-11-28T19:31:28.353865+00:00",
+          "error_code": null,
+          "failed_chunks": 0,
+          "stored_vectors": 1000000
+        },
+        "phase_ms": {
+          "other_server": 547.5727,
+          "lexical_coverage": 5322.2332,
+          "literal_search": 143.0966,
+          "bm25_ids": 626.2586,
+          "semantic_coverage": 16.8504,
+          "embedding": 1127.4554,
+          "vector_rank": 6146.994,
+          "source_verification": 177.4565,
+          "context_tokens": 564.5383
+        },
+        "stages": {
+          "handshake": {
+            "calls": 1,
+            "inclusive_ms": 0.3169,
+            "exclusive_ms": 0.3169
+          },
+          "host_config": {
+            "calls": 1,
+            "inclusive_ms": 3.4752,
+            "exclusive_ms": 3.4752
+          },
+          "lexical_large_membership": {
+            "calls": 1,
+            "inclusive_ms": 5070.5372,
+            "exclusive_ms": 5070.5372
+          },
+          "lexical_overlay_dispatch": {
+            "calls": 1,
+            "inclusive_ms": 5322.2185,
+            "exclusive_ms": 251.6813
+          },
+          "lexical_coverage": {
+            "calls": 1,
+            "inclusive_ms": 5322.2332,
+            "exclusive_ms": 0.0147
+          },
+          "literal_rows": {
+            "calls": 3,
+            "inclusive_ms": 119.1053,
+            "exclusive_ms": 119.1053
+          },
+          "literal_search": {
+            "calls": 3,
+            "inclusive_ms": 143.0966,
+            "exclusive_ms": 23.9913
+          },
+          "recent_window": {
+            "calls": 1,
+            "inclusive_ms": 5.0434,
+            "exclusive_ms": 5.0434
+          },
+          "bm25_ids": {
+            "calls": 1,
+            "inclusive_ms": 626.2586,
+            "exclusive_ms": 626.2586
+          },
+          "keyword_hits": {
+            "calls": 1,
+            "inclusive_ms": 637.4596,
+            "exclusive_ms": 11.201
+          },
+          "semantic_overlay_page": {
+            "calls": 2,
+            "inclusive_ms": 7.9387,
+            "exclusive_ms": 7.9387
+          },
+          "semantic_checkpoint": {
+            "calls": 1,
+            "inclusive_ms": 11.2299,
+            "exclusive_ms": 3.2912
+          },
+          "semantic_coverage": {
+            "calls": 1,
+            "inclusive_ms": 16.8504,
+            "exclusive_ms": 5.6205
+          },
+          "embedding": {
+            "calls": 1,
+            "inclusive_ms": 1127.4554,
+            "exclusive_ms": 1127.4554
+          },
+          "single_chunk_space": {
+            "calls": 1,
+            "inclusive_ms": 313.3333,
+            "exclusive_ms": 313.3333
+          },
+          "vector_rank": {
+            "calls": 1,
+            "inclusive_ms": 6146.994,
+            "exclusive_ms": 5833.6607
+          },
+          "semantic_candidates": {
+            "calls": 1,
+            "inclusive_ms": 6180.7201,
+            "exclusive_ms": 33.7261
+          },
+          "recall_revalidate": {
+            "calls": 1,
+            "inclusive_ms": 12.8701,
+            "exclusive_ms": 12.8701
+          },
+          "recall": {
+            "calls": 1,
+            "inclusive_ms": 13513.6261,
+            "exclusive_ms": 67.8973
+          },
+          "source_read": {
+            "calls": 32,
+            "inclusive_ms": 162.9804,
+            "exclusive_ms": 162.9804
+          },
+          "context_revalidate": {
+            "calls": 41,
+            "inclusive_ms": 1.606,
+            "exclusive_ms": 1.606
+          },
+          "context_tokens": {
+            "calls": 25,
+            "inclusive_ms": 564.5383,
+            "exclusive_ms": 564.5383
+          },
+          "context_build": {
+            "calls": 1,
+            "inclusive_ms": 14278.7512,
+            "exclusive_ms": 36.0004
+          },
+          "host_context": {
+            "calls": 1,
+            "inclusive_ms": 14670.5944,
+            "exclusive_ms": 388.368
+          },
+          "dispatch": {
+            "calls": 1,
+            "inclusive_ms": 14672.4557,
+            "exclusive_ms": 1.5444
+          }
+        }
+      },
+      {
+        "case": "recent",
+        "client_ms": 15302.2038,
+        "capture_ms": 51.8189,
+        "outside_dispatch_ms": 6.5466,
+        "parallel_tokenizer_warmup_ms": 343.7821,
+        "pair_timestamps": {
+          "read_start": 114360.3678,
+          "read_end": 114375.67,
+          "write_start": 114360.3677,
+          "write_end": 114360.4195
+        },
+        "complete": false,
+        "degraded": [
+          "index_behind",
+          "semantic_behind"
+        ],
+        "evidence_items": 9,
+        "evidence_ids": [
+          "ed095402-517e-449a-8fe8-c9a20fea8d64",
+          "78ab1999-7dab-47c9-ad46-149e39e5c9a7",
+          "70ca6647-d685-4111-96ad-2e7584d72ba3",
+          "94e0c631-0c15-4036-bd40-137bd070010c",
+          "9a34f6cb-e88a-43f3-967e-03e3f97c09c4",
+          "99cacfe3-c61d-4684-b9e9-c94240b71893",
+          "637aa611-593a-4628-8274-8fd57b3b4335",
+          "e5ae2cbd-477e-4fc5-9296-4214c2a82140",
+          "9877ae82-c167-41e9-ac6c-4c18effb6fe0"
+        ],
+        "target_present": true,
+        "query": "合成条目0999999",
+        "lexical_checkpoint_used": false,
+        "lexical_coverage_path": "exact_pending_materialized",
+        "literal_calls": [
+          {
+            "elapsed_ms": 58.2407,
+            "hits": 1,
+            "reason": "index_behind"
+          },
+          {
+            "elapsed_ms": 78.1656,
+            "hits": 1,
+            "reason": "index_behind"
+          },
+          {
+            "elapsed_ms": 75.6333,
+            "hits": 1,
+            "reason": "index_behind"
+          }
+        ],
+        "semantic_checkpoint_used": true,
+        "single_chunk_rank": true,
+        "backend": "sqlite-vec-0.1.9-exact",
+        "scanned": 1000000,
+        "scan_limited": false,
+        "lexical": {
+          "state": "behind",
+          "source_messages": 1000121,
+          "indexed_messages": 1000000,
+          "pending_messages": 121,
+          "source_watermark": "2026-11-28T19:31:28.353865+00:00",
+          "indexed_watermark": "2026-11-15T10:05:20.439952+00:00",
+          "normalization_version": 1
+        },
+        "semantic": {
+          "state": "behind",
+          "space_id": "d37c004d41b73a576aad1d8e6ed2b69dd299281a0991eb8d2269af3989e1695f",
+          "source_messages": 1000122,
+          "indexed_messages": 1000000,
+          "pending_messages": 122,
+          "source_watermark": "2026-11-28T19:31:42.726234+00:00",
+          "error_code": null,
+          "failed_chunks": 0,
+          "stored_vectors": 1000000
+        },
+        "phase_ms": {
+          "other_server": 194.7117,
+          "lexical_coverage": 6015.2807,
+          "literal_search": 212.0396,
+          "bm25_ids": 733.599,
+          "semantic_coverage": 13.8557,
+          "embedding": 1140.1249,
+          "vector_rank": 6235.9803,
+          "source_verification": 208.2672,
+          "context_tokens": 541.7981
+        },
+        "stages": {
+          "handshake": {
+            "calls": 1,
+            "inclusive_ms": 0.6388,
+            "exclusive_ms": 0.6388
+          },
+          "host_config": {
+            "calls": 1,
+            "inclusive_ms": 8.1235,
+            "exclusive_ms": 8.1235
+          },
+          "lexical_large_membership": {
+            "calls": 1,
+            "inclusive_ms": 5615.4861,
+            "exclusive_ms": 5615.4861
+          },
+          "lexical_overlay_dispatch": {
+            "calls": 1,
+            "inclusive_ms": 6015.2618,
+            "exclusive_ms": 399.7757
+          },
+          "lexical_coverage": {
+            "calls": 1,
+            "inclusive_ms": 6015.2807,
+            "exclusive_ms": 0.0189
+          },
+          "literal_rows": {
+            "calls": 3,
+            "inclusive_ms": 181.0601,
+            "exclusive_ms": 181.0601
+          },
+          "literal_search": {
+            "calls": 3,
+            "inclusive_ms": 212.0396,
+            "exclusive_ms": 30.9795
+          },
+          "recent_window": {
+            "calls": 1,
+            "inclusive_ms": 8.1659,
+            "exclusive_ms": 8.1659
+          },
+          "bm25_ids": {
+            "calls": 1,
+            "inclusive_ms": 733.599,
+            "exclusive_ms": 733.599
+          },
+          "keyword_hits": {
+            "calls": 1,
+            "inclusive_ms": 752.8585,
+            "exclusive_ms": 19.2595
+          },
+          "semantic_overlay_page": {
+            "calls": 2,
+            "inclusive_ms": 6.7827,
+            "exclusive_ms": 6.7827
+          },
+          "semantic_checkpoint": {
+            "calls": 1,
+            "inclusive_ms": 8.8283,
+            "exclusive_ms": 2.0456
+          },
+          "semantic_coverage": {
+            "calls": 1,
+            "inclusive_ms": 13.8557,
+            "exclusive_ms": 5.0274
+          },
+          "embedding": {
+            "calls": 1,
+            "inclusive_ms": 1140.1249,
+            "exclusive_ms": 1140.1249
+          },
+          "single_chunk_space": {
+            "calls": 1,
+            "inclusive_ms": 325.022,
+            "exclusive_ms": 325.022
+          },
+          "vector_rank": {
+            "calls": 1,
+            "inclusive_ms": 6235.9803,
+            "exclusive_ms": 5910.9583
+          },
+          "semantic_candidates": {
+            "calls": 1,
+            "inclusive_ms": 6271.1359,
+            "exclusive_ms": 35.1556
+          },
+          "recall_revalidate": {
+            "calls": 1,
+            "inclusive_ms": 9.7958,
+            "exclusive_ms": 9.7958
+          },
+          "recall": {
+            "calls": 1,
+            "inclusive_ms": 14492.2818,
+            "exclusive_ms": 69.0248
+          },
+          "source_read": {
+            "calls": 32,
+            "inclusive_ms": 196.5918,
+            "exclusive_ms": 196.5918
+          },
+          "context_revalidate": {
+            "calls": 41,
+            "inclusive_ms": 1.8796,
+            "exclusive_ms": 1.8796
+          },
+          "context_tokens": {
+            "calls": 25,
+            "inclusive_ms": 541.7981,
+            "exclusive_ms": 541.7981
+          },
+          "context_build": {
+            "calls": 1,
+            "inclusive_ms": 15261.011,
+            "exclusive_ms": 28.4597
+          },
+          "host_context": {
+            "calls": 1,
+            "inclusive_ms": 15291.4138,
+            "exclusive_ms": 22.2793
+          },
+          "dispatch": {
+            "calls": 1,
+            "inclusive_ms": 15295.6572,
+            "exclusive_ms": 3.6046
+          }
+        }
+      },
+      {
+        "case": "no_answer",
+        "client_ms": 13597.7907,
+        "capture_ms": 29.2635,
+        "outside_dispatch_ms": 5.5571,
+        "parallel_tokenizer_warmup_ms": 329.5782,
+        "pair_timestamps": {
+          "read_start": 114375.6742,
+          "read_end": 114389.272,
+          "write_start": 114375.6741,
+          "write_end": 114375.7034
+        },
+        "complete": false,
+        "degraded": [
+          "index_behind",
+          "semantic_behind"
+        ],
+        "evidence_items": 0,
+        "evidence_ids": [],
+        "target_present": null,
+        "query": "外星深海音乐会许可证",
+        "lexical_checkpoint_used": false,
+        "lexical_coverage_path": "exact_pending_materialized",
+        "literal_calls": [
+          {
+            "elapsed_ms": 9.213,
+            "hits": 0,
+            "reason": "index_behind"
+          },
+          {
+            "elapsed_ms": 6.6,
+            "hits": 0,
+            "reason": "index_behind"
+          },
+          {
+            "elapsed_ms": 2.137,
+            "hits": 0,
+            "reason": "index_behind"
+          }
+        ],
+        "semantic_checkpoint_used": true,
+        "single_chunk_rank": true,
+        "backend": "sqlite-vec-0.1.9-exact",
+        "scanned": 1000000,
+        "scan_limited": false,
+        "lexical": {
+          "state": "behind",
+          "source_messages": 1000122,
+          "indexed_messages": 1000000,
+          "pending_messages": 122,
+          "source_watermark": "2026-11-28T19:31:42.726234+00:00",
+          "indexed_watermark": "2026-11-15T10:05:20.439952+00:00",
+          "normalization_version": 1
+        },
+        "semantic": {
+          "state": "behind",
+          "space_id": "d37c004d41b73a576aad1d8e6ed2b69dd299281a0991eb8d2269af3989e1695f",
+          "source_messages": 1000123,
+          "indexed_messages": 1000000,
+          "pending_messages": 123,
+          "source_watermark": "2026-11-28T19:31:58.017631+00:00",
+          "error_code": null,
+          "failed_chunks": 0,
+          "stored_vectors": 1000000
+        },
+        "phase_ms": {
+          "other_server": 80.2722,
+          "lexical_coverage": 6441.5714,
+          "literal_search": 17.95,
+          "bm25_ids": 1.8185,
+          "semantic_coverage": 15.8441,
+          "embedding": 1154.1212,
+          "vector_rank": 5865.6064,
+          "source_verification": 0.0098,
+          "context_tokens": 15.04
+        },
+        "stages": {
+          "handshake": {
+            "calls": 1,
+            "inclusive_ms": 0.6657,
+            "exclusive_ms": 0.6657
+          },
+          "host_config": {
+            "calls": 1,
+            "inclusive_ms": 3.7612,
+            "exclusive_ms": 3.7612
+          },
+          "lexical_large_membership": {
+            "calls": 1,
+            "inclusive_ms": 6061.9663,
+            "exclusive_ms": 6061.9663
+          },
+          "lexical_overlay_dispatch": {
+            "calls": 1,
+            "inclusive_ms": 6441.554,
+            "exclusive_ms": 379.5877
+          },
+          "lexical_coverage": {
+            "calls": 1,
+            "inclusive_ms": 6441.5714,
+            "exclusive_ms": 0.0174
+          },
+          "literal_rows": {
+            "calls": 3,
+            "inclusive_ms": 14.6798,
+            "exclusive_ms": 14.6798
+          },
+          "literal_search": {
+            "calls": 3,
+            "inclusive_ms": 17.95,
+            "exclusive_ms": 3.2702
+          },
+          "recent_window": {
+            "calls": 1,
+            "inclusive_ms": 6.8719,
+            "exclusive_ms": 6.8719
+          },
+          "bm25_ids": {
+            "calls": 1,
+            "inclusive_ms": 1.8185,
+            "exclusive_ms": 1.8185
+          },
+          "keyword_hits": {
+            "calls": 1,
+            "inclusive_ms": 7.3806,
+            "exclusive_ms": 5.5621
+          },
+          "semantic_overlay_page": {
+            "calls": 2,
+            "inclusive_ms": 7.7324,
+            "exclusive_ms": 7.7324
+          },
+          "semantic_checkpoint": {
+            "calls": 1,
+            "inclusive_ms": 9.3001,
+            "exclusive_ms": 1.5677
+          },
+          "semantic_coverage": {
+            "calls": 1,
+            "inclusive_ms": 15.8441,
+            "exclusive_ms": 6.544
+          },
+          "embedding": {
+            "calls": 1,
+            "inclusive_ms": 1154.1212,
+            "exclusive_ms": 1154.1212
+          },
+          "single_chunk_space": {
+            "calls": 1,
+            "inclusive_ms": 329.7361,
+            "exclusive_ms": 329.7361
+          },
+          "vector_rank": {
+            "calls": 1,
+            "inclusive_ms": 5865.6064,
+            "exclusive_ms": 5535.8703
+          },
+          "semantic_candidates": {
+            "calls": 1,
+            "inclusive_ms": 5870.7331,
+            "exclusive_ms": 5.1267
+          },
+          "recall_revalidate": {
+            "calls": 1,
+            "inclusive_ms": 0.0098,
+            "exclusive_ms": 0.0098
+          },
+          "recall": {
+            "calls": 1,
+            "inclusive_ms": 13547.8839,
+            "exclusive_ms": 33.4018
+          },
+          "context_tokens": {
+            "calls": 1,
+            "inclusive_ms": 15.04,
+            "exclusive_ms": 15.04
+          },
+          "context_build": {
+            "calls": 1,
+            "inclusive_ms": 13572.0139,
+            "exclusive_ms": 9.09
+          },
+          "host_context": {
+            "calls": 1,
+            "inclusive_ms": 13589.3378,
+            "exclusive_ms": 13.5627
+          },
+          "dispatch": {
+            "calls": 1,
+            "inclusive_ms": 13592.2336,
+            "exclusive_ms": 2.2301
+          }
+        }
+      },
+      {
+        "case": "popular",
+        "client_ms": 23451.3559,
+        "capture_ms": 43.2509,
+        "outside_dispatch_ms": 7.0066,
+        "parallel_tokenizer_warmup_ms": 327.9585,
+        "pair_timestamps": {
+          "read_start": 114389.2751,
+          "read_end": 114412.7264,
+          "write_start": 114389.275,
+          "write_end": 114389.3182
+        },
+        "complete": false,
+        "degraded": [
+          "index_behind",
+          "semantic_behind"
+        ],
+        "evidence_items": 10,
+        "evidence_ids": [
+          "37dce117-ad4c-40f7-b08c-21076b7ccd5d",
+          "1a170105-f27e-45a0-8663-2603cffba32f",
+          "4f60a179-13ad-431f-883d-21bb745a30d5",
+          "c881989c-7cd7-4d0e-9341-f0f53ce7e506",
+          "0713a707-089f-4e0d-956d-f8e83fafa685",
+          "69d97159-4702-4ee7-adda-736cef197a0b",
+          "53b0e081-a245-4095-8286-f9cc7c7f39cd",
+          "09114b15-ca0f-496f-8fe1-ca323e57c638",
+          "e5c3d9c8-e5a4-4385-a6c3-c8325aca230c",
+          "0d71f875-feb6-4605-b040-388b07e3595c"
+        ],
+        "target_present": null,
+        "query": "记录",
+        "lexical_checkpoint_used": false,
+        "lexical_coverage_path": "exact_pending_materialized",
+        "literal_calls": [
+          {
+            "elapsed_ms": 3534.3708,
+            "hits": 100,
+            "reason": "index_behind"
+          },
+          {
+            "elapsed_ms": 3693.7252,
+            "hits": 100,
+            "reason": "index_behind"
+          },
+          {
+            "elapsed_ms": 2691.4258,
+            "hits": 100,
+            "reason": "index_behind"
+          }
+        ],
+        "semantic_checkpoint_used": true,
+        "single_chunk_rank": true,
+        "backend": "sqlite-vec-0.1.9-exact",
+        "scanned": 1000000,
+        "scan_limited": false,
+        "lexical": {
+          "state": "behind",
+          "source_messages": 1000123,
+          "indexed_messages": 1000000,
+          "pending_messages": 123,
+          "source_watermark": "2026-11-28T19:31:58.017631+00:00",
+          "indexed_watermark": "2026-11-15T10:05:20.439952+00:00",
+          "normalization_version": 1
+        },
+        "semantic": {
+          "state": "behind",
+          "space_id": "d37c004d41b73a576aad1d8e6ed2b69dd299281a0991eb8d2269af3989e1695f",
+          "source_messages": 1000124,
+          "indexed_messages": 1000000,
+          "pending_messages": 124,
+          "source_watermark": "2026-11-28T19:32:11.630964+00:00",
+          "error_code": null,
+          "failed_chunks": 0,
+          "stored_vectors": 1000000
+        },
+        "phase_ms": {
+          "other_server": 210.2369,
+          "lexical_coverage": 6086.0676,
+          "literal_search": 9919.5218,
+          "bm25_ids": 356.2313,
+          "semantic_coverage": 24.9881,
+          "embedding": 1108.5337,
+          "vector_rank": 5100.362,
+          "source_verification": 160.0007,
+          "context_tokens": 478.4072
+        },
+        "stages": {
+          "handshake": {
+            "calls": 1,
+            "inclusive_ms": 0.5813,
+            "exclusive_ms": 0.5813
+          },
+          "host_config": {
+            "calls": 1,
+            "inclusive_ms": 7.5992,
+            "exclusive_ms": 7.5992
+          },
+          "lexical_large_membership": {
+            "calls": 1,
+            "inclusive_ms": 5704.4225,
+            "exclusive_ms": 5704.4225
+          },
+          "lexical_overlay_dispatch": {
+            "calls": 1,
+            "inclusive_ms": 6086.0471,
+            "exclusive_ms": 381.6246
+          },
+          "lexical_coverage": {
+            "calls": 1,
+            "inclusive_ms": 6086.0676,
+            "exclusive_ms": 0.0205
+          },
+          "literal_rows": {
+            "calls": 5,
+            "inclusive_ms": 9845.2637,
+            "exclusive_ms": 9845.2637
+          },
+          "literal_search": {
+            "calls": 3,
+            "inclusive_ms": 9919.5218,
+            "exclusive_ms": 74.2581
+          },
+          "recent_window": {
+            "calls": 1,
+            "inclusive_ms": 4.7965,
+            "exclusive_ms": 4.7965
+          },
+          "bm25_ids": {
+            "calls": 1,
+            "inclusive_ms": 356.2313,
+            "exclusive_ms": 356.2313
+          },
+          "keyword_hits": {
+            "calls": 1,
+            "inclusive_ms": 374.5953,
+            "exclusive_ms": 18.364
+          },
+          "semantic_overlay_page": {
+            "calls": 2,
+            "inclusive_ms": 14.7117,
+            "exclusive_ms": 14.7117
+          },
+          "semantic_checkpoint": {
+            "calls": 1,
+            "inclusive_ms": 17.3938,
+            "exclusive_ms": 2.6821
+          },
+          "semantic_coverage": {
+            "calls": 1,
+            "inclusive_ms": 24.9881,
+            "exclusive_ms": 7.5943
+          },
+          "embedding": {
+            "calls": 1,
+            "inclusive_ms": 1108.5337,
+            "exclusive_ms": 1108.5337
+          },
+          "single_chunk_space": {
+            "calls": 1,
+            "inclusive_ms": 367.014,
+            "exclusive_ms": 367.014
+          },
+          "vector_rank": {
+            "calls": 1,
+            "inclusive_ms": 5100.362,
+            "exclusive_ms": 4733.348
+          },
+          "semantic_candidates": {
+            "calls": 1,
+            "inclusive_ms": 5134.2371,
+            "exclusive_ms": 33.8751
+          },
+          "recall_revalidate": {
+            "calls": 1,
+            "inclusive_ms": 9.5789,
+            "exclusive_ms": 9.5789
+          },
+          "recall": {
+            "calls": 1,
+            "inclusive_ms": 22748.6487,
+            "exclusive_ms": 86.3297
+          },
+          "source_read": {
+            "calls": 32,
+            "inclusive_ms": 148.2078,
+            "exclusive_ms": 148.2078
+          },
+          "context_revalidate": {
+            "calls": 42,
+            "inclusive_ms": 2.214,
+            "exclusive_ms": 2.214
+          },
+          "context_tokens": {
+            "calls": 24,
+            "inclusive_ms": 478.4072,
+            "exclusive_ms": 478.4072
+          },
+          "context_build": {
+            "calls": 1,
+            "inclusive_ms": 23410.4085,
+            "exclusive_ms": 32.9308
+          },
+          "host_context": {
+            "calls": 1,
+            "inclusive_ms": 23441.1761,
+            "exclusive_ms": 23.1684
+          },
+          "dispatch": {
+            "calls": 1,
+            "inclusive_ms": 23444.3493,
+            "exclusive_ms": 2.5919
+          }
+        }
+      }
+    ]
+  },
+  "low_backlog": {
+    "fixture": {
+      "database_bytes": 6460063744,
+      "database_sha256": "e21581e61ef907bec91537f9f4b9c496eeb7cfe25c80a5ac0fa4b19973f37ab2",
+      "schema_version": 69,
+      "flags": {
+        "lexical_checkpoint_enabled": true,
+        "lexical_checkpoint_read_used_101": true,
+        "semantic_checkpoint_read_used_101": true,
+        "lexical_id_acceleration": true,
+        "candidate_index": true
+      },
+      "dirty_count": {
+        "lexical_checkpoint": 8,
+        "semantic_checkpoint": 8
+      }
+    },
+    "samples": [
+      {
+        "case": "historical",
+        "client_ms": 7886.7418,
+        "capture_ms": 20.5589,
+        "outside_dispatch_ms": 4.0318,
+        "parallel_tokenizer_warmup_ms": 319.6016,
+        "pair_timestamps": {
+          "read_start": 114413.4505,
+          "read_end": 114421.3372,
+          "write_start": 114413.4505,
+          "write_end": 114413.4711
+        },
+        "complete": false,
+        "degraded": [
+          "index_behind",
+          "semantic_behind"
+        ],
+        "evidence_items": 9,
+        "evidence_ids": [
+          "64431dcf-9cb7-4752-a6f3-499e6a0fca07",
+          "9a34f6cb-e88a-43f3-967e-03e3f97c09c4",
+          "637aa611-593a-4628-8274-8fd57b3b4335",
+          "a06707f9-64a8-49b0-950b-c1ad8055e326",
+          "70ca6647-d685-4111-96ad-2e7584d72ba3",
+          "2554ac65-be37-4f14-8f03-4ef0f8d1c985",
+          "01819733-4751-4b9e-b907-633112e5360c",
+          "94e0c631-0c15-4036-bd40-137bd070010c",
+          "bf5ff38d-c37b-4b32-bd63-d42bbd843623"
+        ],
+        "target_present": true,
+        "query": "合成条目0000001",
+        "lexical_checkpoint_used": true,
+        "lexical_coverage_path": "legacy_small_checkpoint",
+        "literal_calls": [
+          {
+            "elapsed_ms": 54.3497,
+            "hits": 1,
+            "reason": "index_behind"
+          },
+          {
+            "elapsed_ms": 48.4059,
+            "hits": 1,
+            "reason": "index_behind"
+          },
+          {
+            "elapsed_ms": 16.6068,
+            "hits": 0,
+            "reason": "index_behind"
+          }
+        ],
+        "semantic_checkpoint_used": true,
+        "single_chunk_rank": true,
+        "backend": "sqlite-vec-0.1.9-exact",
+        "scanned": 1000000,
+        "scan_limited": false,
+        "lexical": {
+          "state": "behind",
+          "source_messages": 1000008,
+          "indexed_messages": 1000000,
+          "pending_messages": 8,
+          "source_watermark": "2026-11-28T15:22:06.645588+00:00",
+          "indexed_watermark": "2026-11-15T10:05:20.439952+00:00",
+          "normalization_version": 1
+        },
+        "semantic": {
+          "state": "behind",
+          "space_id": "d37c004d41b73a576aad1d8e6ed2b69dd299281a0991eb8d2269af3989e1695f",
+          "source_messages": 1000009,
+          "indexed_messages": 1000000,
+          "pending_messages": 9,
+          "source_watermark": "2026-11-28T19:32:35.785658+00:00",
+          "error_code": null,
+          "failed_chunks": 0,
+          "stored_vectors": 1000000
+        },
+        "phase_ms": {
+          "other_server": 129.739,
+          "lexical_coverage": 245.3412,
+          "literal_search": 119.3624,
+          "bm25_ids": 571.1448,
+          "semantic_coverage": 5.9814,
+          "embedding": 1082.3867,
+          "vector_rank": 5095.648,
+          "source_verification": 163.9037,
+          "context_tokens": 469.2028
+        },
+        "stages": {
+          "handshake": {
+            "calls": 1,
+            "inclusive_ms": 0.2811,
+            "exclusive_ms": 0.2811
+          },
+          "host_config": {
+            "calls": 1,
+            "inclusive_ms": 3.5698,
+            "exclusive_ms": 3.5698
+          },
+          "lexical_checkpoint": {
+            "calls": 1,
+            "inclusive_ms": 245.2546,
+            "exclusive_ms": 245.2546
+          },
+          "lexical_overlay_dispatch": {
+            "calls": 1,
+            "inclusive_ms": 245.3263,
+            "exclusive_ms": 0.0717
+          },
+          "lexical_coverage": {
+            "calls": 1,
+            "inclusive_ms": 245.3412,
+            "exclusive_ms": 0.0149
+          },
+          "literal_rows": {
+            "calls": 3,
+            "inclusive_ms": 98.9802,
+            "exclusive_ms": 98.9802
+          },
+          "literal_search": {
+            "calls": 3,
+            "inclusive_ms": 119.3624,
+            "exclusive_ms": 20.3822
+          },
+          "recent_window": {
+            "calls": 1,
+            "inclusive_ms": 4.7479,
+            "exclusive_ms": 4.7479
+          },
+          "bm25_ids": {
+            "calls": 1,
+            "inclusive_ms": 571.1448,
+            "exclusive_ms": 571.1448
+          },
+          "keyword_hits": {
+            "calls": 1,
+            "inclusive_ms": 583.197,
+            "exclusive_ms": 12.0522
+          },
+          "semantic_overlay_page": {
+            "calls": 1,
+            "inclusive_ms": 0.9208,
+            "exclusive_ms": 0.9208
+          },
+          "semantic_checkpoint": {
+            "calls": 1,
+            "inclusive_ms": 1.188,
+            "exclusive_ms": 0.2672
+          },
+          "semantic_coverage": {
+            "calls": 1,
+            "inclusive_ms": 5.9814,
+            "exclusive_ms": 4.7934
+          },
+          "embedding": {
+            "calls": 1,
+            "inclusive_ms": 1082.3867,
+            "exclusive_ms": 1082.3867
+          },
+          "single_chunk_space": {
+            "calls": 1,
+            "inclusive_ms": 224.1069,
+            "exclusive_ms": 224.1069
+          },
+          "vector_rank": {
+            "calls": 1,
+            "inclusive_ms": 5095.648,
+            "exclusive_ms": 4871.5411
+          },
+          "semantic_candidates": {
+            "calls": 1,
+            "inclusive_ms": 5125.5833,
+            "exclusive_ms": 29.9353
+          },
+          "recall_revalidate": {
+            "calls": 1,
+            "inclusive_ms": 10.1864,
+            "exclusive_ms": 10.1864
+          },
+          "recall": {
+            "calls": 1,
+            "inclusive_ms": 7208.9163,
+            "exclusive_ms": 32.13
+          },
+          "source_read": {
+            "calls": 32,
+            "inclusive_ms": 151.9673,
+            "exclusive_ms": 151.9673
+          },
+          "context_revalidate": {
+            "calls": 41,
+            "inclusive_ms": 1.75,
+            "exclusive_ms": 1.75
+          },
+          "context_tokens": {
+            "calls": 25,
+            "inclusive_ms": 469.2028,
+            "exclusive_ms": 469.2028
+          },
+          "context_build": {
+            "calls": 1,
+            "inclusive_ms": 7855.8607,
+            "exclusive_ms": 24.0243
+          },
+          "host_context": {
+            "calls": 1,
+            "inclusive_ms": 7880.8204,
+            "exclusive_ms": 21.3899
+          },
+          "dispatch": {
+            "calls": 1,
+            "inclusive_ms": 7882.71,
+            "exclusive_ms": 1.6085
+          }
+        }
+      },
+      {
+        "case": "recent",
+        "client_ms": 9211.6783,
+        "capture_ms": 25.5709,
+        "outside_dispatch_ms": 5.0014,
+        "parallel_tokenizer_warmup_ms": 309.0968,
+        "pair_timestamps": {
+          "read_start": 114421.3599,
+          "read_end": 114430.5716,
+          "write_start": 114421.3599,
+          "write_end": 114421.3854
+        },
+        "complete": false,
+        "degraded": [
+          "index_behind",
+          "semantic_behind"
+        ],
+        "evidence_items": 9,
+        "evidence_ids": [
+          "ed095402-517e-449a-8fe8-c9a20fea8d64",
+          "78ab1999-7dab-47c9-ad46-149e39e5c9a7",
+          "70ca6647-d685-4111-96ad-2e7584d72ba3",
+          "94e0c631-0c15-4036-bd40-137bd070010c",
+          "9a34f6cb-e88a-43f3-967e-03e3f97c09c4",
+          "99cacfe3-c61d-4684-b9e9-c94240b71893",
+          "637aa611-593a-4628-8274-8fd57b3b4335",
+          "e5ae2cbd-477e-4fc5-9296-4214c2a82140",
+          "9877ae82-c167-41e9-ac6c-4c18effb6fe0"
+        ],
+        "target_present": true,
+        "query": "合成条目0999999",
+        "lexical_checkpoint_used": true,
+        "lexical_coverage_path": "legacy_small_checkpoint",
+        "literal_calls": [
+          {
+            "elapsed_ms": 53.2186,
+            "hits": 1,
+            "reason": "index_behind"
+          },
+          {
+            "elapsed_ms": 59.4335,
+            "hits": 1,
+            "reason": "index_behind"
+          },
+          {
+            "elapsed_ms": 53.4855,
+            "hits": 1,
+            "reason": "index_behind"
+          }
+        ],
+        "semantic_checkpoint_used": true,
+        "single_chunk_rank": true,
+        "backend": "sqlite-vec-0.1.9-exact",
+        "scanned": 1000000,
+        "scan_limited": false,
+        "lexical": {
+          "state": "behind",
+          "source_messages": 1000009,
+          "indexed_messages": 1000000,
+          "pending_messages": 9,
+          "source_watermark": "2026-11-28T19:32:35.785658+00:00",
+          "indexed_watermark": "2026-11-15T10:05:20.439952+00:00",
+          "normalization_version": 1
+        },
+        "semantic": {
+          "state": "behind",
+          "space_id": "d37c004d41b73a576aad1d8e6ed2b69dd299281a0991eb8d2269af3989e1695f",
+          "source_messages": 1000010,
+          "indexed_messages": 1000000,
+          "pending_messages": 10,
+          "source_watermark": "2026-11-28T19:32:43.699273+00:00",
+          "error_code": null,
+          "failed_chunks": 0,
+          "stored_vectors": 1000000
+        },
+        "phase_ms": {
+          "other_server": 139.856,
+          "lexical_coverage": 326.5045,
+          "literal_search": 166.1376,
+          "bm25_ids": 624.6736,
+          "semantic_coverage": 8.1564,
+          "embedding": 1106.5747,
+          "vector_rank": 6018.984,
+          "source_verification": 288.3097,
+          "context_tokens": 527.4804
+        },
+        "stages": {
+          "handshake": {
+            "calls": 1,
+            "inclusive_ms": 0.313,
+            "exclusive_ms": 0.313
+          },
+          "host_config": {
+            "calls": 1,
+            "inclusive_ms": 4.2947,
+            "exclusive_ms": 4.2947
+          },
+          "lexical_checkpoint": {
+            "calls": 1,
+            "inclusive_ms": 326.398,
+            "exclusive_ms": 326.398
+          },
+          "lexical_overlay_dispatch": {
+            "calls": 1,
+            "inclusive_ms": 326.4898,
+            "exclusive_ms": 0.0918
+          },
+          "lexical_coverage": {
+            "calls": 1,
+            "inclusive_ms": 326.5045,
+            "exclusive_ms": 0.0147
+          },
+          "literal_rows": {
+            "calls": 3,
+            "inclusive_ms": 133.9804,
+            "exclusive_ms": 133.9804
+          },
+          "literal_search": {
+            "calls": 3,
+            "inclusive_ms": 166.1376,
+            "exclusive_ms": 32.1572
+          },
+          "recent_window": {
+            "calls": 1,
+            "inclusive_ms": 9.3293,
+            "exclusive_ms": 9.3293
+          },
+          "bm25_ids": {
+            "calls": 1,
+            "inclusive_ms": 624.6736,
+            "exclusive_ms": 624.6736
+          },
+          "keyword_hits": {
+            "calls": 1,
+            "inclusive_ms": 635.3817,
+            "exclusive_ms": 10.7081
+          },
+          "semantic_overlay_page": {
+            "calls": 1,
+            "inclusive_ms": 0.9409,
+            "exclusive_ms": 0.9409
+          },
+          "semantic_checkpoint": {
+            "calls": 1,
+            "inclusive_ms": 1.1913,
+            "exclusive_ms": 0.2504
+          },
+          "semantic_coverage": {
+            "calls": 1,
+            "inclusive_ms": 8.1564,
+            "exclusive_ms": 6.9651
+          },
+          "embedding": {
+            "calls": 1,
+            "inclusive_ms": 1106.5747,
+            "exclusive_ms": 1106.5747
+          },
+          "single_chunk_space": {
+            "calls": 1,
+            "inclusive_ms": 330.7428,
+            "exclusive_ms": 330.7428
+          },
+          "vector_rank": {
+            "calls": 1,
+            "inclusive_ms": 6018.984,
+            "exclusive_ms": 5688.2412
+          },
+          "semantic_candidates": {
+            "calls": 1,
+            "inclusive_ms": 6056.1953,
+            "exclusive_ms": 37.2113
+          },
+          "recall_revalidate": {
+            "calls": 1,
+            "inclusive_ms": 15.4449,
+            "exclusive_ms": 15.4449
+          },
+          "recall": {
+            "calls": 1,
+            "inclusive_ms": 8357.9272,
+            "exclusive_ms": 34.2028
+          },
+          "source_read": {
+            "calls": 32,
+            "inclusive_ms": 270.3179,
+            "exclusive_ms": 270.3179
+          },
+          "context_revalidate": {
+            "calls": 41,
+            "inclusive_ms": 2.5469,
+            "exclusive_ms": 2.5469
+          },
+          "context_tokens": {
+            "calls": 25,
+            "inclusive_ms": 527.4804,
+            "exclusive_ms": 527.4804
+          },
+          "context_build": {
+            "calls": 1,
+            "inclusive_ms": 9185.6963,
+            "exclusive_ms": 27.4239
+          },
+          "host_context": {
+            "calls": 1,
+            "inclusive_ms": 9203.8751,
+            "exclusive_ms": 13.8841
+          },
+          "dispatch": {
+            "calls": 1,
+            "inclusive_ms": 9206.6769,
+            "exclusive_ms": 2.4888
+          }
+        }
+      },
+      {
+        "case": "no_answer",
+        "client_ms": 6756.7316,
+        "capture_ms": 43.6898,
+        "outside_dispatch_ms": 5.1007,
+        "parallel_tokenizer_warmup_ms": 307.8746,
+        "pair_timestamps": {
+          "read_start": 114430.5753,
+          "read_end": 114437.332,
+          "write_start": 114430.5752,
+          "write_end": 114430.6189
+        },
+        "complete": false,
+        "degraded": [
+          "index_behind",
+          "semantic_behind"
+        ],
+        "evidence_items": 0,
+        "evidence_ids": [],
+        "target_present": null,
+        "query": "外星深海音乐会许可证",
+        "lexical_checkpoint_used": true,
+        "lexical_coverage_path": "legacy_small_checkpoint",
+        "literal_calls": [
+          {
+            "elapsed_ms": 1.4558,
+            "hits": 0,
+            "reason": "index_behind"
+          },
+          {
+            "elapsed_ms": 0.539,
+            "hits": 0,
+            "reason": "index_behind"
+          },
+          {
+            "elapsed_ms": 0.9365,
+            "hits": 0,
+            "reason": "index_behind"
+          }
+        ],
+        "semantic_checkpoint_used": true,
+        "single_chunk_rank": true,
+        "backend": "sqlite-vec-0.1.9-exact",
+        "scanned": 1000000,
+        "scan_limited": false,
+        "lexical": {
+          "state": "behind",
+          "source_messages": 1000010,
+          "indexed_messages": 1000000,
+          "pending_messages": 10,
+          "source_watermark": "2026-11-28T19:32:43.699273+00:00",
+          "indexed_watermark": "2026-11-15T10:05:20.439952+00:00",
+          "normalization_version": 1
+        },
+        "semantic": {
+          "state": "behind",
+          "space_id": "d37c004d41b73a576aad1d8e6ed2b69dd299281a0991eb8d2269af3989e1695f",
+          "source_messages": 1000011,
+          "indexed_messages": 1000000,
+          "pending_messages": 11,
+          "source_watermark": "2026-11-28T19:32:52.932521+00:00",
+          "error_code": null,
+          "failed_chunks": 0,
+          "stored_vectors": 1000000
+        },
+        "phase_ms": {
+          "other_server": 67.0649,
+          "lexical_coverage": 339.7817,
+          "literal_search": 2.9313,
+          "bm25_ids": 1.8567,
+          "semantic_coverage": 7.9246,
+          "embedding": 1127.8043,
+          "vector_rank": 5188.2467,
+          "source_verification": 0.0109,
+          "context_tokens": 16.0098
+        },
+        "stages": {
+          "handshake": {
+            "calls": 1,
+            "inclusive_ms": 0.3896,
+            "exclusive_ms": 0.3896
+          },
+          "host_config": {
+            "calls": 1,
+            "inclusive_ms": 3.5697,
+            "exclusive_ms": 3.5697
+          },
+          "lexical_checkpoint": {
+            "calls": 1,
+            "inclusive_ms": 339.6839,
+            "exclusive_ms": 339.6839
+          },
+          "lexical_overlay_dispatch": {
+            "calls": 1,
+            "inclusive_ms": 339.7657,
+            "exclusive_ms": 0.0818
+          },
+          "lexical_coverage": {
+            "calls": 1,
+            "inclusive_ms": 339.7817,
+            "exclusive_ms": 0.016
+          },
+          "literal_rows": {
+            "calls": 3,
+            "inclusive_ms": 0.7284,
+            "exclusive_ms": 0.7284
+          },
+          "literal_search": {
+            "calls": 3,
+            "inclusive_ms": 2.9313,
+            "exclusive_ms": 2.2029
+          },
+          "recent_window": {
+            "calls": 1,
+            "inclusive_ms": 4.9619,
+            "exclusive_ms": 4.9619
+          },
+          "bm25_ids": {
+            "calls": 1,
+            "inclusive_ms": 1.8567,
+            "exclusive_ms": 1.8567
+          },
+          "keyword_hits": {
+            "calls": 1,
+            "inclusive_ms": 7.816,
+            "exclusive_ms": 5.9593
+          },
+          "semantic_overlay_page": {
+            "calls": 1,
+            "inclusive_ms": 2.1261,
+            "exclusive_ms": 2.1261
+          },
+          "semantic_checkpoint": {
+            "calls": 1,
+            "inclusive_ms": 2.6842,
+            "exclusive_ms": 0.5581
+          },
+          "semantic_coverage": {
+            "calls": 1,
+            "inclusive_ms": 7.9246,
+            "exclusive_ms": 5.2404
+          },
+          "embedding": {
+            "calls": 1,
+            "inclusive_ms": 1127.8043,
+            "exclusive_ms": 1127.8043
+          },
+          "single_chunk_space": {
+            "calls": 1,
+            "inclusive_ms": 338.4952,
+            "exclusive_ms": 338.4952
+          },
+          "vector_rank": {
+            "calls": 1,
+            "inclusive_ms": 5188.2467,
+            "exclusive_ms": 4849.7515
+          },
+          "semantic_candidates": {
+            "calls": 1,
+            "inclusive_ms": 5194.5672,
+            "exclusive_ms": 6.3205
+          },
+          "recall_revalidate": {
+            "calls": 1,
+            "inclusive_ms": 0.0109,
+            "exclusive_ms": 0.0109
+          },
+          "recall": {
+            "calls": 1,
+            "inclusive_ms": 6697.1762,
+            "exclusive_ms": 11.3783
+          },
+          "context_tokens": {
+            "calls": 1,
+            "inclusive_ms": 16.0098,
+            "exclusive_ms": 16.0098
+          },
+          "context_build": {
+            "calls": 1,
+            "inclusive_ms": 6725.9254,
+            "exclusive_ms": 12.7394
+          },
+          "host_context": {
+            "calls": 1,
+            "inclusive_ms": 6749.2239,
+            "exclusive_ms": 19.7288
+          },
+          "dispatch": {
+            "calls": 1,
+            "inclusive_ms": 6751.6309,
+            "exclusive_ms": 2.0174
+          }
+        }
+      },
+      {
+        "case": "popular",
+        "client_ms": 10098.7855,
+        "capture_ms": 33.3489,
+        "outside_dispatch_ms": 6.2077,
+        "parallel_tokenizer_warmup_ms": 326.8773,
+        "pair_timestamps": {
+          "read_start": 114437.3364,
+          "read_end": 114447.4352,
+          "write_start": 114437.3363,
+          "write_end": 114437.3696
+        },
+        "complete": false,
+        "degraded": [
+          "index_behind",
+          "semantic_behind"
+        ],
+        "evidence_items": 10,
+        "evidence_ids": [
+          "37dce117-ad4c-40f7-b08c-21076b7ccd5d",
+          "1a170105-f27e-45a0-8663-2603cffba32f",
+          "4f60a179-13ad-431f-883d-21bb745a30d5",
+          "c881989c-7cd7-4d0e-9341-f0f53ce7e506",
+          "0713a707-089f-4e0d-956d-f8e83fafa685",
+          "69d97159-4702-4ee7-adda-736cef197a0b",
+          "53b0e081-a245-4095-8286-f9cc7c7f39cd",
+          "09114b15-ca0f-496f-8fe1-ca323e57c638",
+          "e5c3d9c8-e5a4-4385-a6c3-c8325aca230c",
+          "0d71f875-feb6-4605-b040-388b07e3595c"
+        ],
+        "target_present": null,
+        "query": "记录",
+        "lexical_checkpoint_used": true,
+        "lexical_coverage_path": "legacy_small_checkpoint",
+        "literal_calls": [
+          {
+            "elapsed_ms": 122.2057,
+            "hits": 100,
+            "reason": "index_behind"
+          },
+          {
+            "elapsed_ms": 120.8773,
+            "hits": 100,
+            "reason": "index_behind"
+          },
+          {
+            "elapsed_ms": 2260.8115,
+            "hits": 100,
+            "reason": "index_behind"
+          }
+        ],
+        "semantic_checkpoint_used": true,
+        "single_chunk_rank": true,
+        "backend": "sqlite-vec-0.1.9-exact",
+        "scanned": 1000000,
+        "scan_limited": false,
+        "lexical": {
+          "state": "behind",
+          "source_messages": 1000011,
+          "indexed_messages": 1000000,
+          "pending_messages": 11,
+          "source_watermark": "2026-11-28T19:32:52.932521+00:00",
+          "indexed_watermark": "2026-11-15T10:05:20.439952+00:00",
+          "normalization_version": 1
+        },
+        "semantic": {
+          "state": "behind",
+          "space_id": "d37c004d41b73a576aad1d8e6ed2b69dd299281a0991eb8d2269af3989e1695f",
+          "source_messages": 1000012,
+          "indexed_messages": 1000000,
+          "pending_messages": 12,
+          "source_watermark": "2026-11-28T19:32:59.681664+00:00",
+          "error_code": null,
+          "failed_chunks": 0,
+          "stored_vectors": 1000000
+        },
+        "phase_ms": {
+          "other_server": 164.8326,
+          "lexical_coverage": 393.6673,
+          "literal_search": 2503.8945,
+          "bm25_ids": 314.0934,
+          "semantic_coverage": 7.0156,
+          "embedding": 1093.8787,
+          "vector_rank": 4996.0269,
+          "source_verification": 188.1694,
+          "context_tokens": 430.9994
+        },
+        "stages": {
+          "handshake": {
+            "calls": 1,
+            "inclusive_ms": 0.6885,
+            "exclusive_ms": 0.6885
+          },
+          "host_config": {
+            "calls": 1,
+            "inclusive_ms": 5.7721,
+            "exclusive_ms": 5.7721
+          },
+          "lexical_checkpoint": {
+            "calls": 1,
+            "inclusive_ms": 393.5438,
+            "exclusive_ms": 393.5438
+          },
+          "lexical_overlay_dispatch": {
+            "calls": 1,
+            "inclusive_ms": 393.6489,
+            "exclusive_ms": 0.1051
+          },
+          "lexical_coverage": {
+            "calls": 1,
+            "inclusive_ms": 393.6673,
+            "exclusive_ms": 0.0184
+          },
+          "literal_rows": {
+            "calls": 3,
+            "inclusive_ms": 2454.8713,
+            "exclusive_ms": 2454.8713
+          },
+          "literal_search": {
+            "calls": 3,
+            "inclusive_ms": 2503.8945,
+            "exclusive_ms": 49.0232
+          },
+          "recent_window": {
+            "calls": 1,
+            "inclusive_ms": 5.1093,
+            "exclusive_ms": 5.1093
+          },
+          "bm25_ids": {
+            "calls": 1,
+            "inclusive_ms": 314.0934,
+            "exclusive_ms": 314.0934
+          },
+          "keyword_hits": {
+            "calls": 1,
+            "inclusive_ms": 325.8064,
+            "exclusive_ms": 11.713
+          },
+          "semantic_overlay_page": {
+            "calls": 1,
+            "inclusive_ms": 1.2858,
+            "exclusive_ms": 1.2858
+          },
+          "semantic_checkpoint": {
+            "calls": 1,
+            "inclusive_ms": 1.5541,
+            "exclusive_ms": 0.2683
+          },
+          "semantic_coverage": {
+            "calls": 1,
+            "inclusive_ms": 7.0156,
+            "exclusive_ms": 5.4615
+          },
+          "embedding": {
+            "calls": 1,
+            "inclusive_ms": 1093.8787,
+            "exclusive_ms": 1093.8787
+          },
+          "single_chunk_space": {
+            "calls": 1,
+            "inclusive_ms": 269.7104,
+            "exclusive_ms": 269.7104
+          },
+          "vector_rank": {
+            "calls": 1,
+            "inclusive_ms": 4996.0269,
+            "exclusive_ms": 4726.3165
+          },
+          "semantic_candidates": {
+            "calls": 1,
+            "inclusive_ms": 5030.2174,
+            "exclusive_ms": 34.1905
+          },
+          "recall_revalidate": {
+            "calls": 1,
+            "inclusive_ms": 15.2031,
+            "exclusive_ms": 15.2031
+          },
+          "recall": {
+            "calls": 1,
+            "inclusive_ms": 9435.0238,
+            "exclusive_ms": 60.2315
+          },
+          "source_read": {
+            "calls": 32,
+            "inclusive_ms": 171.1907,
+            "exclusive_ms": 171.1907
+          },
+          "context_revalidate": {
+            "calls": 42,
+            "inclusive_ms": 1.7756,
+            "exclusive_ms": 1.7756
+          },
+          "context_tokens": {
+            "calls": 24,
+            "inclusive_ms": 430.9994,
+            "exclusive_ms": 430.9994
+          },
+          "context_build": {
+            "calls": 1,
+            "inclusive_ms": 10064.7474,
+            "exclusive_ms": 25.7579
+          },
+          "host_context": {
+            "calls": 1,
+            "inclusive_ms": 10089.0367,
+            "exclusive_ms": 18.5172
+          },
+          "dispatch": {
+            "calls": 1,
+            "inclusive_ms": 10092.5778,
+            "exclusive_ms": 2.8526
+          }
+        }
+      }
+    ]
+  },
+  "intermediate_diagnostics": [
+    {
+      "wheel_sha256": "b7a8e36b452cc072853cad3a7e3553fba4b49a06b3e6838a39a85bbcd9322430",
+      "probe_sha256": "752a8e49c55bc9b1352c905948012a9c88449d48db927933c5bd2d4697a9313b",
+      "equal_ordered_evidence_in_8_reads": true,
+      "high_backlog_popular": {
+        "client_ms": 59270.2074,
+        "phase_ms": {
+          "other_server": 170.4914,
+          "lexical_coverage": 13657.1439,
+          "literal_search": 36205.3161,
+          "bm25_ids": 330.5216,
+          "semantic_coverage": 17.7914,
+          "embedding": 1146.486,
+          "vector_rank": 7094.8657,
+          "source_verification": 171.9969,
+          "context_tokens": 469.1266
+        },
+        "literal_calls": [
+          {
+            "elapsed_ms": 12688.0744,
+            "hits": 100,
+            "reason": "index_behind"
+          },
+          {
+            "elapsed_ms": 12248.6071,
+            "hits": 100,
+            "reason": "index_behind"
+          },
+          {
+            "elapsed_ms": 11268.6346,
+            "hits": 100,
+            "reason": "index_behind"
+          }
+        ],
+        "evidence_ids": [
+          "37dce117-ad4c-40f7-b08c-21076b7ccd5d",
+          "1a170105-f27e-45a0-8663-2603cffba32f",
+          "4f60a179-13ad-431f-883d-21bb745a30d5",
+          "c881989c-7cd7-4d0e-9341-f0f53ce7e506",
+          "0713a707-089f-4e0d-956d-f8e83fafa685",
+          "69d97159-4702-4ee7-adda-736cef197a0b",
+          "53b0e081-a245-4095-8286-f9cc7c7f39cd",
+          "09114b15-ca0f-496f-8fe1-ca323e57c638",
+          "e5c3d9c8-e5a4-4385-a6c3-c8325aca230c",
+          "0d71f875-feb6-4605-b040-388b07e3595c"
+        ],
+        "lexical_coverage_path": "exact_pending_materialized"
+      },
+      "read_only_popular_sql_replay_at_124_pending": [
+        {
+          "mode": "lexical",
+          "recent": false,
+          "steps": {
+            "actual": {
+              "plan": [
+                "MULTI-INDEX OR",
+                "INDEX 1",
+                "LIST SUBQUERY 3",
+                "SCAN lexical VIRTUAL TABLE INDEX 0:M2",
+                "CREATE BLOOM FILTER",
+                "SEARCH messages USING INDEX sqlite_autoindex_messages_1 (id=?)",
+                "INDEX 2",
+                "USING INDEX sqlite_autoindex_evernook_lexical_read_overlay_1 FOR IN-OPERATOR",
+                "SEARCH messages USING INDEX sqlite_autoindex_messages_1 (id=?)",
+                "REUSE LIST SUBQUERY 3",
+                "USING INDEX sqlite_autoindex_evernook_lexical_read_overlay_1 FOR IN-OPERATOR",
+                "CORRELATED SCALAR SUBQUERY 1",
+                "SEARCH v USING INDEX sqlite_autoindex_visibility_1 (message_id=?)",
+                "CORRELATED SCALAR SUBQUERY 2",
+                "SEARCH generated USING INDEX sqlite_autoindex_captures_1 (message_id=?)",
+                "SEARCH v USING INDEX sqlite_autoindex_visibility_1 (message_id=?) LEFT-JOIN",
+                "USE TEMP B-TREE FOR ORDER BY"
+              ],
+              "ms": 16183.9885,
+              "count": 101
+            },
+            "time_index": {
+              "plan": [
+                "SCAN messages USING INDEX message_time",
+                "LIST SUBQUERY 3",
+                "SCAN lexical VIRTUAL TABLE INDEX 0:M2",
+                "CREATE BLOOM FILTER",
+                "USING INDEX sqlite_autoindex_evernook_lexical_read_overlay_1 FOR IN-OPERATOR",
+                "CORRELATED SCALAR SUBQUERY 1",
+                "SEARCH v USING INDEX sqlite_autoindex_visibility_1 (message_id=?)",
+                "CORRELATED SCALAR SUBQUERY 2",
+                "SEARCH generated USING INDEX sqlite_autoindex_captures_1 (message_id=?)",
+                "SEARCH v USING INDEX sqlite_autoindex_visibility_1 (message_id=?) LEFT-JOIN",
+                "USE TEMP B-TREE FOR LAST 2 TERMS OF ORDER BY"
+              ],
+              "ms": 3140.9304,
+              "count": 101
+            }
+          }
+        },
+        {
+          "mode": "exact",
+          "recent": false,
+          "steps": {
+            "actual": {
+              "plan": [
+                "MULTI-INDEX OR",
+                "INDEX 1",
+                "LIST SUBQUERY 3",
+                "SCAN lexical VIRTUAL TABLE INDEX 0:M2",
+                "CREATE BLOOM FILTER",
+                "SEARCH messages USING INDEX sqlite_autoindex_messages_1 (id=?)",
+                "INDEX 2",
+                "USING INDEX sqlite_autoindex_evernook_lexical_read_overlay_1 FOR IN-OPERATOR",
+                "SEARCH messages USING INDEX sqlite_autoindex_messages_1 (id=?)",
+                "REUSE LIST SUBQUERY 3",
+                "USING INDEX sqlite_autoindex_evernook_lexical_read_overlay_1 FOR IN-OPERATOR",
+                "CORRELATED SCALAR SUBQUERY 1",
+                "SEARCH v USING INDEX sqlite_autoindex_visibility_1 (message_id=?)",
+                "CORRELATED SCALAR SUBQUERY 2",
+                "SEARCH generated USING INDEX sqlite_autoindex_captures_1 (message_id=?)",
+                "SEARCH v USING INDEX sqlite_autoindex_visibility_1 (message_id=?) LEFT-JOIN",
+                "USE TEMP B-TREE FOR ORDER BY"
+              ],
+              "ms": 12513.7849,
+              "count": 101
+            },
+            "time_index": {
+              "plan": [
+                "SCAN messages USING INDEX message_time",
+                "LIST SUBQUERY 3",
+                "SCAN lexical VIRTUAL TABLE INDEX 0:M2",
+                "CREATE BLOOM FILTER",
+                "USING INDEX sqlite_autoindex_evernook_lexical_read_overlay_1 FOR IN-OPERATOR",
+                "CORRELATED SCALAR SUBQUERY 1",
+                "SEARCH v USING INDEX sqlite_autoindex_visibility_1 (message_id=?)",
+                "CORRELATED SCALAR SUBQUERY 2",
+                "SEARCH generated USING INDEX sqlite_autoindex_captures_1 (message_id=?)",
+                "SEARCH v USING INDEX sqlite_autoindex_visibility_1 (message_id=?) LEFT-JOIN",
+                "USE TEMP B-TREE FOR LAST 2 TERMS OF ORDER BY"
+              ],
+              "ms": 3252.933,
+              "count": 101
+            }
+          }
+        },
+        {
+          "mode": "lexical",
+          "recent": true,
+          "steps": {
+            "actual": {
+              "plan": [
+                "MULTI-INDEX OR",
+                "INDEX 1",
+                "LIST SUBQUERY 3",
+                "SCAN lexical VIRTUAL TABLE INDEX 0:M2",
+                "CREATE BLOOM FILTER",
+                "SEARCH messages USING INDEX sqlite_autoindex_messages_1 (id=?)",
+                "INDEX 2",
+                "USING INDEX sqlite_autoindex_evernook_lexical_read_overlay_1 FOR IN-OPERATOR",
+                "SEARCH messages USING INDEX sqlite_autoindex_messages_1 (id=?)",
+                "REUSE LIST SUBQUERY 3",
+                "USING INDEX sqlite_autoindex_evernook_lexical_read_overlay_1 FOR IN-OPERATOR",
+                "CORRELATED SCALAR SUBQUERY 1",
+                "SEARCH v USING INDEX sqlite_autoindex_visibility_1 (message_id=?)",
+                "CORRELATED SCALAR SUBQUERY 2",
+                "SEARCH generated USING INDEX sqlite_autoindex_captures_1 (message_id=?)",
+                "SEARCH v USING INDEX sqlite_autoindex_visibility_1 (message_id=?) LEFT-JOIN",
+                "USE TEMP B-TREE FOR ORDER BY"
+              ],
+              "ms": 13306.9866,
+              "count": 101
+            },
+            "time_index": {
+              "plan": [
+                "SCAN messages USING INDEX message_time",
+                "LIST SUBQUERY 3",
+                "SCAN lexical VIRTUAL TABLE INDEX 0:M2",
+                "CREATE BLOOM FILTER",
+                "USING INDEX sqlite_autoindex_evernook_lexical_read_overlay_1 FOR IN-OPERATOR",
+                "CORRELATED SCALAR SUBQUERY 1",
+                "SEARCH v USING INDEX sqlite_autoindex_visibility_1 (message_id=?)",
+                "CORRELATED SCALAR SUBQUERY 2",
+                "SEARCH generated USING INDEX sqlite_autoindex_captures_1 (message_id=?)",
+                "SEARCH v USING INDEX sqlite_autoindex_visibility_1 (message_id=?) LEFT-JOIN",
+                "USE TEMP B-TREE FOR LAST 2 TERMS OF ORDER BY"
+              ],
+              "ms": 7607.2682,
+              "count": 101
+            }
+          }
+        }
+      ]
+    },
+    {
+      "wheel_sha256": "0b0ebf0358c7fe42b0282077185a1a7d5a718aabec695f786b538f9b62469e22",
+      "probe_sha256": "752a8e49c55bc9b1352c905948012a9c88449d48db927933c5bd2d4697a9313b",
+      "equal_ordered_evidence_in_8_reads": true,
+      "high_backlog_popular": {
+        "client_ms": 48054.9294,
+        "phase_ms": {
+          "other_server": 209.6019,
+          "lexical_coverage": 7211.2772,
+          "literal_search": 32502.0563,
+          "bm25_ids": 331.9828,
+          "semantic_coverage": 19.3437,
+          "embedding": 1212.8065,
+          "vector_rank": 5893.8975,
+          "source_verification": 206.9528,
+          "context_tokens": 460.0935
+        },
+        "literal_calls": [
+          {
+            "elapsed_ms": 15637.847,
+            "hits": 100,
+            "reason": "index_behind"
+          },
+          {
+            "elapsed_ms": 14420.461,
+            "hits": 100,
+            "reason": "index_behind"
+          },
+          {
+            "elapsed_ms": 2443.7483,
+            "hits": 100,
+            "reason": "index_behind"
+          }
+        ],
+        "evidence_ids": [
+          "37dce117-ad4c-40f7-b08c-21076b7ccd5d",
+          "1a170105-f27e-45a0-8663-2603cffba32f",
+          "4f60a179-13ad-431f-883d-21bb745a30d5",
+          "c881989c-7cd7-4d0e-9341-f0f53ce7e506",
+          "0713a707-089f-4e0d-956d-f8e83fafa685",
+          "69d97159-4702-4ee7-adda-736cef197a0b",
+          "53b0e081-a245-4095-8286-f9cc7c7f39cd",
+          "09114b15-ca0f-496f-8fe1-ca323e57c638",
+          "e5c3d9c8-e5a4-4385-a6c3-c8325aca230c",
+          "0d71f875-feb6-4605-b040-388b07e3595c"
+        ],
+        "lexical_coverage_path": "exact_pending_materialized"
+      },
+      "read_only_popular_sql_replay_at_124_pending": [
+        {
+          "mode": "lexical",
+          "recent": false,
+          "prefix": true,
+          "steps": {
+            "actual": {
+              "plan": [
+                "MATERIALIZE evernook_checkpoint_ordered",
+                "SCAN messages USING INDEX message_time",
+                "CORRELATED SCALAR SUBQUERY 1",
+                "SEARCH v USING INDEX sqlite_autoindex_visibility_1 (message_id=?)",
+                "CORRELATED SCALAR SUBQUERY 2",
+                "SEARCH generated USING INDEX sqlite_autoindex_captures_1 (message_id=?)",
+                "USE TEMP B-TREE FOR LAST 2 TERMS OF ORDER BY",
+                "SCAN candidate",
+                "SEARCH messages USING INDEX sqlite_autoindex_messages_1 (id=?)",
+                "CORRELATED SCALAR SUBQUERY 4",
+                "SEARCH x USING COVERING INDEX evernook_lexical_postings_by_id (message_id=?)",
+                "SCAN lexical VIRTUAL TABLE INDEX 0:=M2",
+                "USING INDEX sqlite_autoindex_evernook_lexical_read_overlay_1 FOR IN-OPERATOR",
+                "SEARCH v USING INDEX sqlite_autoindex_visibility_1 (message_id=?) LEFT-JOIN"
+              ],
+              "ms": 23.1693,
+              "count": 81
+            }
+          }
+        },
+        {
+          "mode": "lexical",
+          "recent": false,
+          "prefix": false,
+          "steps": {
+            "actual": {
+              "plan": [
+                "MULTI-INDEX OR",
+                "INDEX 1",
+                "LIST SUBQUERY 3",
+                "SCAN lexical VIRTUAL TABLE INDEX 0:M2",
+                "CREATE BLOOM FILTER",
+                "SEARCH messages USING INDEX sqlite_autoindex_messages_1 (id=?)",
+                "INDEX 2",
+                "USING INDEX sqlite_autoindex_evernook_lexical_read_overlay_1 FOR IN-OPERATOR",
+                "SEARCH messages USING INDEX sqlite_autoindex_messages_1 (id=?)",
+                "REUSE LIST SUBQUERY 3",
+                "USING INDEX sqlite_autoindex_evernook_lexical_read_overlay_1 FOR IN-OPERATOR",
+                "CORRELATED SCALAR SUBQUERY 1",
+                "SEARCH v USING INDEX sqlite_autoindex_visibility_1 (message_id=?)",
+                "CORRELATED SCALAR SUBQUERY 2",
+                "SEARCH generated USING INDEX sqlite_autoindex_captures_1 (message_id=?)",
+                "SEARCH v USING INDEX sqlite_autoindex_visibility_1 (message_id=?) LEFT-JOIN",
+                "USE TEMP B-TREE FOR ORDER BY"
+              ],
+              "ms": 13492.4107,
+              "count": 101
+            },
+            "time_index": {
+              "plan": [
+                "SCAN messages USING INDEX message_time",
+                "LIST SUBQUERY 3",
+                "SCAN lexical VIRTUAL TABLE INDEX 0:M2",
+                "CREATE BLOOM FILTER",
+                "USING INDEX sqlite_autoindex_evernook_lexical_read_overlay_1 FOR IN-OPERATOR",
+                "CORRELATED SCALAR SUBQUERY 1",
+                "SEARCH v USING INDEX sqlite_autoindex_visibility_1 (message_id=?)",
+                "CORRELATED SCALAR SUBQUERY 2",
+                "SEARCH generated USING INDEX sqlite_autoindex_captures_1 (message_id=?)",
+                "SEARCH v USING INDEX sqlite_autoindex_visibility_1 (message_id=?) LEFT-JOIN",
+                "USE TEMP B-TREE FOR LAST 2 TERMS OF ORDER BY"
+              ],
+              "ms": 3149.6579,
+              "count": 101
+            }
+          }
+        },
+        {
+          "mode": "exact",
+          "recent": false,
+          "prefix": true,
+          "steps": {
+            "actual": {
+              "plan": [
+                "MATERIALIZE evernook_checkpoint_ordered",
+                "SCAN messages USING INDEX message_time",
+                "CORRELATED SCALAR SUBQUERY 1",
+                "SEARCH v USING INDEX sqlite_autoindex_visibility_1 (message_id=?)",
+                "CORRELATED SCALAR SUBQUERY 2",
+                "SEARCH generated USING INDEX sqlite_autoindex_captures_1 (message_id=?)",
+                "USE TEMP B-TREE FOR LAST 2 TERMS OF ORDER BY",
+                "SCAN candidate",
+                "SEARCH messages USING INDEX sqlite_autoindex_messages_1 (id=?)",
+                "CORRELATED SCALAR SUBQUERY 4",
+                "SEARCH x USING COVERING INDEX evernook_lexical_postings_by_id (message_id=?)",
+                "SCAN lexical VIRTUAL TABLE INDEX 0:=M2",
+                "USING INDEX sqlite_autoindex_evernook_lexical_read_overlay_1 FOR IN-OPERATOR",
+                "SEARCH v USING INDEX sqlite_autoindex_visibility_1 (message_id=?) LEFT-JOIN"
+              ],
+              "ms": 25.5203,
+              "count": 81
+            }
+          }
+        },
+        {
+          "mode": "exact",
+          "recent": false,
+          "prefix": false,
+          "steps": {
+            "actual": {
+              "plan": [
+                "MULTI-INDEX OR",
+                "INDEX 1",
+                "LIST SUBQUERY 3",
+                "SCAN lexical VIRTUAL TABLE INDEX 0:M2",
+                "CREATE BLOOM FILTER",
+                "SEARCH messages USING INDEX sqlite_autoindex_messages_1 (id=?)",
+                "INDEX 2",
+                "USING INDEX sqlite_autoindex_evernook_lexical_read_overlay_1 FOR IN-OPERATOR",
+                "SEARCH messages USING INDEX sqlite_autoindex_messages_1 (id=?)",
+                "REUSE LIST SUBQUERY 3",
+                "USING INDEX sqlite_autoindex_evernook_lexical_read_overlay_1 FOR IN-OPERATOR",
+                "CORRELATED SCALAR SUBQUERY 1",
+                "SEARCH v USING INDEX sqlite_autoindex_visibility_1 (message_id=?)",
+                "CORRELATED SCALAR SUBQUERY 2",
+                "SEARCH generated USING INDEX sqlite_autoindex_captures_1 (message_id=?)",
+                "SEARCH v USING INDEX sqlite_autoindex_visibility_1 (message_id=?) LEFT-JOIN",
+                "USE TEMP B-TREE FOR ORDER BY"
+              ],
+              "ms": 12241.1637,
+              "count": 101
+            },
+            "time_index": {
+              "plan": [
+                "SCAN messages USING INDEX message_time",
+                "LIST SUBQUERY 3",
+                "SCAN lexical VIRTUAL TABLE INDEX 0:M2",
+                "CREATE BLOOM FILTER",
+                "USING INDEX sqlite_autoindex_evernook_lexical_read_overlay_1 FOR IN-OPERATOR",
+                "CORRELATED SCALAR SUBQUERY 1",
+                "SEARCH v USING INDEX sqlite_autoindex_visibility_1 (message_id=?)",
+                "CORRELATED SCALAR SUBQUERY 2",
+                "SEARCH generated USING INDEX sqlite_autoindex_captures_1 (message_id=?)",
+                "SEARCH v USING INDEX sqlite_autoindex_visibility_1 (message_id=?) LEFT-JOIN",
+                "USE TEMP B-TREE FOR LAST 2 TERMS OF ORDER BY"
+              ],
+              "ms": 3046.6539,
+              "count": 101
+            }
+          }
+        },
+        {
+          "mode": "lexical",
+          "recent": true,
+          "prefix": true,
+          "steps": {
+            "actual": {
+              "plan": [
+                "MATERIALIZE evernook_checkpoint_ordered",
+                "SCAN messages USING INDEX message_time",
+                "CORRELATED SCALAR SUBQUERY 1",
+                "SEARCH v USING INDEX sqlite_autoindex_visibility_1 (message_id=?)",
+                "CORRELATED SCALAR SUBQUERY 2",
+                "SEARCH generated USING INDEX sqlite_autoindex_captures_1 (message_id=?)",
+                "USE TEMP B-TREE FOR LAST 2 TERMS OF ORDER BY",
+                "SCAN candidate",
+                "SEARCH messages USING INDEX sqlite_autoindex_messages_1 (id=?)",
+                "CORRELATED SCALAR SUBQUERY 4",
+                "SEARCH x USING COVERING INDEX evernook_lexical_postings_by_id (message_id=?)",
+                "SCAN lexical VIRTUAL TABLE INDEX 0:=M2",
+                "USING INDEX sqlite_autoindex_evernook_lexical_read_overlay_1 FOR IN-OPERATOR",
+                "SEARCH v USING INDEX sqlite_autoindex_visibility_1 (message_id=?) LEFT-JOIN"
+              ],
+              "ms": 2575.5753,
+              "count": 101
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

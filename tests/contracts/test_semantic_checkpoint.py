@@ -113,6 +113,45 @@ class SemanticCheckpointTests(unittest.TestCase):
         with self.assertRaisesRegex(MemoryFailure, "semantic_checkpoint_conflict"):
             self.workflow.configure_coverage_checkpoint(self.actor, enabled=False)
 
+    def test_sparse_changes_across_pages_keep_exact_coverage_and_watermark(self) -> None:
+        first = self.runtime.submit_many(self.actor, tuple(self.event(f"合成{i}") for i in range(100)))
+        for _ in range(8):
+            self.runtime.submit_many(self.actor, tuple(self.event("合成旧来源") for _ in range(100)))
+        self.workflow.refresh(self.actor, limit=5)
+        self.workflow.configure_coverage_checkpoint(self.actor, enabled=True)
+        self.runtime.submit_many(self.actor, tuple(self.event("合成追加") for _ in range(100)))
+        evidence = self.save("合成备注")
+        self.runtime.change(self.actor, Change("hide-source", first[0].message_id, 1, "suppress", evidence, "合成"))
+        with self.runtime._connection() as db:
+            # Preserve the document acknowledgment, replacing a current vector
+            # with a failure for a different, still-visible source.
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("""SELECT space_id,message_id,start,state_version,content_version
+                FROM semantic_chunks_v1 WHERE message_id<>? LIMIT 1""", (first[0].message_id,)).fetchone()
+            db.execute("DELETE FROM semantic_chunks_v1 WHERE space_id=? AND message_id=? AND start=?", tuple(row[:3]))
+            db.execute("INSERT INTO semantic_failures_v1 VALUES(?,?,?,?,?,'token_limit')", tuple(row))
+            db.commit()
+        with self.runtime._connection() as db:
+            db.execute("BEGIN")
+            count = db.execute(f"SELECT count(*) FROM {cp._DIRTY}").fetchone()[0]
+            self.assertGreater(count, 100)
+            result = cp.status(db, self.backend.space.key)
+            self.assertIsNotNone(result)
+            self.save("合成快照之后")
+            actual = self.workflow._status(db)
+            with patch.object(cp, "status", return_value=None):
+                self.assertEqual(actual, self.workflow._status(db))
+            self.assertEqual((actual.stored_vectors, actual.failed_chunks), (4, 1))
+            self.assertEqual(db.execute(f"SELECT count(*) FROM {cp._DIRTY}").fetchone()[0], count)
+        self.parity(active=True)
+        with self.runtime._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE messages SET received=? WHERE id=?", (b"malformed", evidence))
+            self.assertIsNone(cp.status(db, self.backend.space.key))
+            db.rollback()
+        self.runtime.submit_many(self.actor, tuple(self.event("合成密集追加") for _ in range(40)))
+        self.parity(active=False)
+
     def test_legacy_missing_failures_remains_readable_and_build_requires_explicit_upgrade(self) -> None:
         self.save("合成旧库")
         with self.assertRaisesRegex(MemoryFailure, "semantic_checkpoint_requires_index"):

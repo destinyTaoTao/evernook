@@ -17,6 +17,9 @@ _DIRTY = _PREFIX + "dirty"
 _PENDING_INDEX = _PREFIX + "pending_received"
 _READ_LIMIT = 100
 _MAINTENANCE_LIMIT = 5000
+# Beyond a small page, each changed source costs several primary-key lookups.
+# Prefer the aggregate scan once the queue exceeds an eighth of the sealed base.
+_SPARSE_FACTOR = 8
 _SOURCES = ("messages", "visibility", "captures", "semantic_documents_v1",
             "semantic_chunks_v1", "semantic_failures_v1")
 _VECTOR_ONLY = f"""SELECT c.message_id,NULL,0,0,count(*) FROM semantic_chunks_v1 c
@@ -264,22 +267,36 @@ def acknowledge(db: sqlite3.Connection, space: str, ids: tuple[str, ...]) -> Non
 
 
 def status(db: sqlite3.Connection, space: str, *, maintenance: bool = False) -> tuple[int, int, int, int, str | None] | None:
-    limit = _MAINTENANCE_LIMIT if maintenance else _READ_LIMIT
-    return _optional_read(db, lambda: _status(db, space, limit))
+    return _optional_read(db, lambda: _status(db, space, maintenance=maintenance))
 
 
-def _status(db: sqlite3.Connection, space: str, limit: int) -> tuple[int, int, int, int, str | None] | None:
+def _status(db: sqlite3.Connection, space: str, *, maintenance: bool) -> tuple[int, int, int, int, str | None] | None:
     head = _space_head(db, space)
     if head is None:
         return None
-    ids = _dirty(db, limit + 1)
-    if len(ids) > limit:
-        return None
+    count = db.execute(f"SELECT count(*) FROM {_DIRTY}").fetchone()[0]
+    # Keep the original bounded maintenance window. Foreground reads can
+    # reconcile sparse changes in pages without collecting the queue in Python.
+    limit = _MAINTENANCE_LIMIT if maintenance else _READ_LIMIT
+    if count > limit:
+        if maintenance or count > head.sources // _SPARSE_FACTOR:
+            return None
+        # Preserve SQLite's type ordering on damaged historical watermarks by
+        # delegating to its authoritative aggregate before merging pages in Python.
+        if db.execute(f"""SELECT 1 FROM {_DIRTY} q CROSS JOIN messages ON messages.id=q.message_id
+                WHERE typeof(messages.received)<>'text' LIMIT 1""").fetchone():
+            return None
     clean = db.execute(f"""SELECT received FROM {_ROWS} WHERE received IS NOT NULL AND message_id NOT IN (SELECT message_id FROM {_DIRTY})
         ORDER BY received DESC LIMIT 1""").fetchone()
-    updated, newest = _reconcile(db, head, ids, persist=False)
-    if clean is not None:
-        newest = max(clean[0], newest) if newest is not None else clean[0]
+    newest = clean[0] if clean is not None else None
+    if newest is not None and not isinstance(newest, str):
+        return None
+    updated = head
+    changes = db.execute(f"SELECT message_id FROM {_DIRTY} ORDER BY message_id")
+    while page := changes.fetchmany(limit):
+        updated, watermark = _reconcile(db, updated, [row[0] for row in page], persist=False)
+        if watermark is not None:
+            newest = max(newest or watermark, watermark)
     return updated.sources, updated.covered, updated.failed, updated.vectors, newest
 
 

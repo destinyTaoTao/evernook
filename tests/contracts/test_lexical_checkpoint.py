@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 from evernook import Change, Event, MemoryFailure, MemoryRuntime, Receipt, Source, initialize, pair_client
 from evernook import lexical_checkpoint as checkpoint
+from evernook import lexical_overlay
+from evernook.lexical import query_expression
 from evernook.purge import PurgeDecision, PurgeWorkflow
 import evernook.runtime as implementation
 from tests.contracts import test_search
@@ -65,6 +67,93 @@ class LexicalCheckpointTests(unittest.TestCase):
     def prepare(self) -> None:
         self.runtime.configure_lexical_id_acceleration(self.actor, enabled=True)
         self.assertTrue(self.runtime.configure_lexical_checkpoint(self.actor, enabled=True))
+
+    def test_large_snapshot_overlay_matches_full_membership_and_keeps_queue(self) -> None:
+        def add(start: int, size: int) -> tuple[Receipt, ...]:
+            return self.runtime.submit_many(self.actor, tuple(replace(self.event,
+                source=replace(self.event.source, event=str(i)), sequence=i) for i in range(start, start + size)))
+
+        base = add(2, 100) + add(102, 60)
+        self.runtime.refresh_lexical_window(self.actor, limit=200, transaction_size=16)
+        self.prepare()
+        new = add(200, 100)
+        add(300, 12)
+        with self.runtime._connection() as db:
+            db.execute("UPDATE lexical_docs SET normalization_version=0 WHERE message_id=?", (base[0].message_id,))
+            db.execute("DELETE FROM lexical WHERE message_id=?", (base[1].message_id,))
+            db.execute("UPDATE lexical_docs SET content_version=content_version WHERE message_id=?", (base[2].message_id,))
+            left, right = base[3].message_id, base[4].message_id
+            # Retain both content rows but leave the original ID postings stale.
+            db.execute("UPDATE lexical_content SET c0=CASE c0 WHEN ? THEN ? ELSE ? END WHERE c0 IN (?,?)",
+                       (left, right, left, left, right))
+            # A shadow REPLACE can discard a clean indexed source without
+            # firing its delete trigger. The new content ID already exists.
+            lost, duplicate = base[5].message_id, base[6].message_id
+            db.execute("""INSERT OR REPLACE INTO lexical_content(id,c0,c1)
+                SELECT id,?,c1 FROM lexical_content WHERE c0=?""", (duplicate, lost))
+            self.assertIsNone(db.execute(f"SELECT 1 FROM {checkpoint._DIRTY} WHERE message_id=?", (lost,)).fetchone())
+            # SQLite preserves a malformed timestamp's storage class in MAX.
+            db.execute("UPDATE messages SET received=CAST(received AS BLOB) WHERE id=?", (new[0].message_id,))
+        self.runtime.change(self.actor, Change("hide-dirty", base[-1].message_id, 1, "suppress",
+                                              self.receipt.message_id, "合成"))
+        with self.runtime._connection() as db:
+            # Missing tracking for a capture, a visibility change, or a
+            # stale document must not make any one of them a clean member.
+            db.executemany(f"DELETE FROM {checkpoint._DIRTY} WHERE message_id=?",
+                           [(new[0].message_id,), (base[-1].message_id,), (base[0].message_id,)])
+            db.execute("BEGIN")
+            def dirty_count() -> int:
+                return int(db.execute(f"SELECT count(*) FROM {checkpoint._DIRTY}").fetchone()[0])
+            count = dirty_count()
+            self.assertGreater(count, 100)
+            state = lexical_overlay.search_state(db, lambda: None)
+            assert state is not None
+            self.assertEqual(db.execute("PRAGMA temp_store").fetchone()[0], 2)
+            add(400, 1)
+            self.assertEqual(state.status, self.runtime._lexical_status(db))
+            valid = {r[0] for r in db.execute(f"SELECT d.message_id {implementation._LEXICAL_VALID_ROWS} AND {implementation._RECALLABLE}")}
+            visible = {r[0] for r in db.execute(f"SELECT id FROM messages WHERE {implementation._RECALLABLE}")}
+            self.assertEqual({r[0] for r in db.execute(state.indexed_query)}, valid)
+            assert state.pending_query is not None
+            self.assertEqual({r[0] for r in db.execute(state.pending_query)}, visible - valid)
+            # An ID-specific MATCH would miss these swapped content IDs even
+            # though their term postings still qualify in the full query.
+            assert state.ordered_match is not None
+            expression = query_expression(("合成",))
+            bound_ids = (left, right, duplicate)
+            prefix = db.execute(f"""SELECT id FROM messages WHERE id IN (?,?,?)
+                AND ({state.ordered_match}) ORDER BY id""", (*bound_ids, expression)).fetchall()
+            full = db.execute("""SELECT id FROM messages WHERE id IN (?,?,?)
+                AND id IN (SELECT message_id FROM lexical WHERE lexical MATCH ?) ORDER BY id""",
+                (*bound_ids, expression)).fetchall()
+            self.assertEqual(len(full), 3)
+            self.assertEqual(prefix, full)
+            self.assertEqual(dirty_count(), count)
+        with patch.object(lexical_overlay, "search_state", return_value=None):
+            expected = self.runtime.search(self.actor, "合成", offset=5, limit=30)
+            late = self.runtime.search(self.actor, "合成", offset=260, limit=5)
+        self.assertEqual(self.runtime.search(self.actor, "合成", offset=5, limit=30), expected)
+        with patch.object(implementation, "_LEXICAL_QUERY_CANDIDATE_LIMIT", 2):
+            # The ordered probe must agree with the full query even when a
+            # posting's original ID no longer matches its current content ID.
+            self.assertEqual(self.runtime.search(self.actor, "合成", offset=5, limit=30), expected)
+            with patch.object(self.runtime, "_search_hits", wraps=self.runtime._search_hits) as scans:
+                self.assertEqual(self.runtime.search(self.actor, "合成", offset=260, limit=5), late)
+            self.assertEqual(scans.call_count, 2)
+            self.assertIn("FROM messages INDEXED BY message_time", scans.call_args_list[-1].args[1])
+        with self.runtime._connection() as db:
+            db.execute("BEGIN")
+            def cancel_during_overlay() -> None:
+                if db.execute("SELECT 1 FROM temp.sqlite_schema WHERE name='evernook_lexical_read_overlay'").fetchone():
+                    raise MemoryFailure("search_canceled")
+            with self.assertRaisesRegex(MemoryFailure, "search_canceled"):
+                lexical_overlay.search_state(db, cancel_during_overlay)
+            self.assertFalse(db.execute("SELECT 1 FROM temp.sqlite_schema WHERE name='evernook_lexical_read_overlay'").fetchone())
+            self.assertTrue(db.in_transaction)
+        with self.runtime._connection() as db:
+            db.execute(f"UPDATE {checkpoint._HEAD} SET policy_identity='unknown'")
+            db.execute("BEGIN")
+            self.assertIsNone(lexical_overlay.search_state(db, lambda: None))
 
     def objects(self) -> list[tuple[Any, ...]]:
         with closing(sqlite3.connect(self.database)) as db:

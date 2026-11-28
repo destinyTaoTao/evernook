@@ -64,6 +64,8 @@ class _SearchCoverage:
     status: LexicalStatus
     indexed_query: str
     pending_query: str | None
+    ordered_match: str | None = None
+    ordered_fallback: bool = False
 
 
 def _search_words(query: str, mode: str) -> tuple[str, ...]:
@@ -1337,10 +1339,10 @@ class MemoryRuntime:
                 budget=budget, current_input_id=current_input_id, memory_evidence_only=memory_evidence_only)
 
     def _search_coverage(self, db: sqlite3.Connection, check: Callable[[], object]) -> _SearchCoverage:
-        from .lexical_checkpoint import search_state
+        from .lexical_overlay import search_state
         checkpoint = search_state(db, check)
         if checkpoint is not None:
-            return _SearchCoverage(checkpoint.status, checkpoint.valid_query, checkpoint.pending_query)
+            return checkpoint
         status, indexed_query = self._search_index(db, check)
         return _SearchCoverage(status, indexed_query, None)
 
@@ -1393,7 +1395,8 @@ class MemoryRuntime:
                     else:
                         large_candidates = True
             hits = []
-            if pending_query is not None and large_candidates:
+            candidate_base = base
+            if coverage.ordered_match is not None and large_candidates:
                 ordered_scope = scope.replace("FROM messages LEFT JOIN", "FROM messages INDEXED BY message_time LEFT JOIN", 1)
                 probe = f"""WITH evernook_checkpoint_ordered AS MATERIALIZED (
                     SELECT messages.id,messages.occurred,messages.received {ordered_scope}
@@ -1401,15 +1404,18 @@ class MemoryRuntime:
                     SELECT messages.event,messages.receipt,COALESCE(v.version,1) AS state_version
                     FROM evernook_checkpoint_ordered candidate JOIN messages ON messages.id=candidate.id
                     LEFT JOIN visibility v ON v.message_id=messages.id WHERE
-                    (EXISTS (SELECT 1 FROM lexical WHERE lexical MATCH
-                        ('message_id:"'||replace(messages.id,'"','""')||'" AND ('||?||')')
-                        AND message_id=messages.id) OR {pending})
+                    ({coverage.ordered_match} OR {pending})
                     ORDER BY candidate.occurred,candidate.received,candidate.id"""
                 hits = self._search_hits(db, probe, parameters + (query_expression(words),), words, limit, offset, check=budget)
+                if coverage.ordered_fallback:
+                    # With a large posting list and a materialized pending set,
+                    # SQLite may expand both OR arms and sort a million hits.
+                    # Keep the full candidate range in chronological order.
+                    candidate_base = base.replace(scope, ordered_scope, 1)
             # A bounded lookahead proves a page only when its next hit also exists.
             # Inconclusive probes must read the complete original candidate range.
             if len(hits) <= limit:
-                hits = self._search_hits(db, base + condition + order,
+                hits = self._search_hits(db, candidate_base + condition + order,
                     search_parameters, words, limit, offset, check=budget)
         except sqlite3.Error:
             budget()

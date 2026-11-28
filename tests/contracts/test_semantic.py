@@ -171,8 +171,6 @@ class SemanticTests(unittest.TestCase):
         self.assertEqual(self.workflow.recall(self.access, "饮食偏好", as_of="2025-01-01T00:00:00Z"), baseline)
 
     def test_literal_channels_share_the_lexical_coverage_snapshot(self) -> None:
-        from evernook import lexical_checkpoint
-
         latest = self.save("合成 风铃", when="2025-01-01T00:00:00Z")
         self.save("合成的旧风铃")
         self.runtime.refresh_lexical(self.access)
@@ -181,7 +179,7 @@ class SemanticTests(unittest.TestCase):
                 if checkpoint_enabled:
                     self.runtime.configure_lexical_id_acceleration(self.access, enabled=True)
                     self.runtime.configure_lexical_checkpoint(self.access, enabled=True)
-                with patch.object(lexical_checkpoint, "search_state", wraps=lexical_checkpoint.search_state) as state:
+                with patch.object(self.runtime, "_search_coverage", wraps=self.runtime._search_coverage) as state:
                     page = self.workflow.recall(self.access, "合成 风铃", as_of="2025-01-02T00:00:00Z")
                 self.assertEqual(state.call_count, 1)
                 self.assertEqual(page.lexical.state, "ready")
