@@ -577,8 +577,7 @@ class SemanticRecall:
                 SELECT * FROM ranked WHERE occurred>=? AND occurred<?
                 ORDER BY distance,message_id LIMIT 100
             ) AS recent_top"""
-        if recent is not None:
-            parameters.extend(_time(boundary) for boundary in recent)
+        recent_parameters = tuple(_time(boundary) for boundary in recent) if recent is not None else ()
         global_hits: list[tuple[SearchHit, float]] = []
         recent_hits: list[tuple[SearchHit, float]] = []
         with self.runtime._connection(check=check) as db:
@@ -595,16 +594,37 @@ class SemanticRecall:
                     chunks = "json_each(?) chosen CROSS JOIN semantic_chunks_v1 c ON c.message_id=chosen.value"
                     parameters.insert(0, _json(shortlist))
                     engine = "sqlite-vec-0.1.9-int8-bound-exact"
+            single = (since is None and until is None and chunks == "semantic_chunks_v1 c"
+                      and recall_index.single_chunk_space(db, space.key))
+            if single:
+                chunks += " INDEXED BY " + recall_index.BY_CHUNK_VERSION
             base = f"""FROM {chunks}
                 JOIN {sources} ON messages.id=c.message_id LEFT JOIN visibility v ON v.message_id=messages.id
                 WHERE c.space_id=? AND (? IS NULL OR messages.id<>?) AND {_JOINED_ELIGIBLE} AND c.state_version=COALESCE(v.version,1)
                   AND c.content_version=json_extract(messages.receipt,'$.content_version') {condition}"""
             # Occurrence time belongs to the source. All its eligible chunks share the
             # same recent-window membership, so both rankings can use the same best span.
-            rows = db.execute(f"""WITH ranked AS MATERIALIZED (
+            ranking = f"""
                 SELECT c.message_id,c.start,c.end,c.state_version,occurred,
                     min(COALESCE({function}(c.vector,?),-2.0)) AS distance,count(*) AS chunk_count
-                {base} GROUP BY c.message_id
+                {base} GROUP BY c.message_id"""
+            if single:
+                # The covering indexes qualify chunks in source-ID order. Fetch only
+                # their vector rows in physical order, sharing each exact score between
+                # both channels. The read transaction covers the shape proof and scan.
+                ranking = f"""
+                    WITH eligible AS MATERIALIZED (
+                        SELECT c.rowid AS chunk_rowid,occurred {base} ORDER BY c.rowid
+                    )
+                    SELECT c.message_id,c.start,c.end,c.state_version,eligible.occurred,
+                        COALESCE({function}(c.vector,?),-2.0) AS distance,1 AS chunk_count
+                    FROM eligible
+                    CROSS JOIN semantic_chunks_v1 c ON c.rowid=eligible.chunk_rowid"""
+                parameters.append(encoded)
+            else:
+                parameters.insert(0, encoded)
+            rows = db.execute(f"""WITH ranked AS MATERIALIZED (
+                {ranking}
             ), scan_stats AS MATERIALIZED (
                 SELECT sum(chunk_count) AS scanned FROM ranked
             ), candidates AS (
@@ -615,7 +635,7 @@ class SemanticRecall:
             )
             SELECT is_recent,message_id,start,end,state_version,distance,scanned
             FROM candidates CROSS JOIN scan_stats
-            ORDER BY is_recent,distance,message_id""", [encoded, *parameters])
+            ORDER BY is_recent,distance,message_id""", [*parameters, *recent_parameters])
             candidates = list(rows)
             scanned = int(candidates[0]["scanned"]) if candidates else 0
             below_minimum = None

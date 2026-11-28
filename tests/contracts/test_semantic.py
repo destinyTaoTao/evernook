@@ -18,6 +18,7 @@ from unittest.mock import patch
 from evernook import Access, Capture, Change, EmbeddingSpace, Event, MemoryFailure, MemoryRuntime, SemanticRecall, Source, initialize
 from evernook.models import SearchHit
 from evernook.purge import PurgeDecision, PurgeWorkflow
+from evernook.semantic import _SemanticCandidates
 
 
 class SyntheticEmbedding:
@@ -779,6 +780,113 @@ class SemanticTests(unittest.TestCase):
                 hits = {hit.evidence.message_id: hit for hit in page.hits}
                 self.assertIn(recent, hits)
                 self.assertEqual(hits[recent].channels, ("recent_semantic",))
+
+    def test_physical_vector_scan_preserves_both_rankings_and_skips_ineligible_bad_blobs(self) -> None:
+        old, now, later = ("2021-01-01T00:00:00Z", "2025-01-01T00:00:00Z", "2026-01-01T00:00:00Z")
+        # More than 100 tied old sources fill the global list independently of
+        # insertion order. A weaker recent source must still win its own channel.
+        receipts = self.runtime.submit_many(self.access, tuple(
+            Event(Source("test", "tied", "main", str(i)), "user", i, old, "complete", "合成辛辣。")
+            for i in range(100)))
+        tied = [r.message_id for r in receipts] + [self.save("合成辛辣。", old)]
+        recent = self.save("合成账单。", now)
+        unknown = self.save("合成账单。", None)
+        hidden, stale, current = (self.save("合成辛辣。", now) for _ in range(3))
+        while self.workflow.status(self.access).pending_messages:
+            self.workflow.refresh(self.access)
+        self.runtime.change(self.access, Change("physical-hide", hidden, 1, "suppress", recent, "synthetic"))
+        with self.runtime._connection() as db:
+            db.execute("UPDATE semantic_chunks_v1 SET content_version=0 WHERE message_id=?", (stale,))
+            db.executemany("UPDATE semantic_chunks_v1 SET vector=x'00' WHERE message_id=?",
+                           [(hidden,), (stale,), (current,)])
+
+        def run(since: str | None, until: str | None) -> _SemanticCandidates:
+            return self.workflow._semantic(self.access, (1., 0., 0.), since=since, until=until,
+                                           recent=(now, later), minimum=-1, current_input_id=current)
+
+        before = [run(None, None), run(now, later)]
+        self.workflow.configure_candidate_index(self.access, enabled=True)
+        statements: list[str] = []
+        connection = self.runtime._connection
+
+        @contextmanager
+        def traced(**kwargs: Any) -> Iterator[sqlite3.Connection]:
+            with connection(**kwargs) as db:
+                db.set_trace_callback(statements.append)
+                yield db
+
+        with patch.object(self.runtime, "_connection", side_effect=traced):
+            self.assertEqual(run(None, None), before[0])
+            with patch("evernook.recall_index.single_chunk_space") as shape:
+                self.assertEqual(run(now, later), before[1])
+                run(now, None)
+                run(None, later)
+                shape.assert_not_called()
+        self.assertEqual(sum("c.rowid=eligible.chunk_rowid" in sql for sql in statements), 1)
+        all_time, focused = before
+        self.assertEqual(all_time.scanned, len(tied) + 2)
+        self.assertEqual([hit.message_id for hit, _ in all_time.global_hits], sorted(tied)[:100])
+        self.assertEqual([hit.message_id for hit, _ in all_time.recent_hits], [recent])
+        self.assertEqual(focused.scanned, 1)
+        self.assertEqual(focused.global_hits, all_time.recent_hits)
+        self.assertNotIn(unknown, [hit.message_id for hit, _ in focused.global_hits])
+
+        for reason in ("recall_canceled", "recall_timeout"):
+            statements.clear()
+
+            def interrupt() -> float:
+                if statements and "c.rowid=eligible.chunk_rowid" in statements[-1]:
+                    raise MemoryFailure(reason)
+                return 10.
+
+            with self.subTest(reason=reason), patch.object(self.runtime, "_connection", side_effect=traced):
+                with self.assertRaisesRegex(MemoryFailure, reason):
+                    self.workflow._semantic(self.access, (1., 0., 0.), since=None, until=None,
+                                            minimum=-1, check=interrupt)
+
+    def test_physical_scan_proves_uniqueness_on_a_repaired_table_without_primary_key(self) -> None:
+        from evernook import recall_index
+
+        target = self.save("合成辛辣。")
+        self.workflow.refresh(self.access)
+        with self.runtime._connection() as db:
+            db.execute("CREATE TABLE repaired_chunks AS SELECT * FROM semantic_chunks_v1")
+            db.execute("DROP TABLE semantic_chunks_v1")
+            db.execute("ALTER TABLE repaired_chunks RENAME TO semantic_chunks_v1")
+        self.workflow.configure_candidate_index(self.access, enabled=True)
+        with self.runtime._connection() as db:
+            db.execute("UPDATE semantic_chunks_v1 SET start=1 WHERE message_id=?", (target,))
+            self.assertTrue(recall_index.single_chunk_space(db, self.backend.space.key))
+            db.execute("INSERT INTO semantic_chunks_v1 SELECT * FROM semantic_chunks_v1")
+            self.assertFalse(recall_index.single_chunk_space(db, self.backend.space.key))
+
+    def test_repaired_chunk_table_without_implicit_rowid_retains_exact_fallback(self) -> None:
+        from evernook import recall_index
+
+        self.save("合成辛辣。")
+        self.save("合成账单。")
+        self.workflow.refresh(self.access)
+
+        def candidates() -> _SemanticCandidates:
+            return self.workflow._semantic(self.access, (1., 0., 0.), since=None, until=None, minimum=-1)
+
+        reference = candidates()
+        self.workflow.configure_candidate_index(self.access, enabled=True)
+        with self.runtime._connection() as db:
+            schema = db.execute("SELECT sql FROM sqlite_schema WHERE name='semantic_chunks_v1'").fetchone()[0]
+            db.execute("ALTER TABLE semantic_chunks_v1 ADD COLUMN RoWiD INTEGER DEFAULT 7")
+            self.assertFalse(recall_index.single_chunk_space(db, self.backend.space.key))
+        self.assertEqual(candidates(), reference)
+        with self.runtime._connection() as db:
+            db.execute(schema.replace("semantic_chunks_v1", "repaired_chunks") + " WITHOUT ROWID")
+            db.execute("""INSERT INTO repaired_chunks SELECT space_id,message_id,start,end,
+                state_version,content_version,vector FROM semantic_chunks_v1""")
+            db.execute("DROP TABLE semantic_chunks_v1")
+            db.execute("ALTER TABLE repaired_chunks RENAME TO semantic_chunks_v1")
+        self.workflow.configure_candidate_index(self.access, enabled=True)
+        with self.runtime._connection() as db:
+            self.assertFalse(recall_index.single_chunk_space(db, self.backend.space.key))
+        self.assertEqual(candidates(), reference)
 
     def test_sql_scan_rechecks_cancellation_and_preserves_its_error_code(self) -> None:
         self.save("辛辣" * 3300)

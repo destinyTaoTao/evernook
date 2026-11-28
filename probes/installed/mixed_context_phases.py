@@ -19,12 +19,21 @@ from types import CodeType
 from uuid import uuid4
 
 from evernook import Capture, Event, LocalMiniLM, Source
-from evernook import lexical_checkpoint, semantic_checkpoint, service
+from evernook import lexical_checkpoint, recall_index, semantic_checkpoint, service
 from evernook.context import ContextBuilder
 from evernook.host_context import HostContext
 from evernook.runtime import MemoryRuntime
 from evernook.semantic import SemanticRecall
 from evernook.tokenizer import _TokenSession
+
+
+_PHASE_GROUPS = {
+    "lexical_coverage": "lexical_coverage", "literal_search": "literal_search",
+    "bm25_ids": "bm25_ids", "semantic_coverage": "semantic_coverage",
+    "vector_rank": "vector_rank", "embedding": "embedding",
+    "source_read": "source_verification", "context_revalidate": "source_verification",
+    "recall_revalidate": "source_verification", "context_tokens": "context_tokens",
+}
 
 
 def install_trace(target: Path):
@@ -45,9 +54,15 @@ def install_trace(target: Path):
         (ContextBuilder._tokens, "context_tokens"), (MemoryRuntime.handshake, "handshake"),
     )}
     stages[nested] = "context_revalidate"
+    # Keep measurements runnable against the historical installed wheel as well.
+    single_chunk_space = getattr(recall_index, "single_chunk_space", None)
+    if single_chunk_space is not None:
+        stages[single_chunk_space.__code__] = "single_chunk_space"
     intervals = {}
     for fn, start_text, end_text, label in (
-        (SemanticRecall._semantic, 'rows = db.execute(f"""WITH ranked', 'scanned = int(', 'vector_sql'),
+        # Include all candidate generation, rejected fast paths, and exact fallback,
+        # up to (and excluding) materialization of the selected original passages.
+        (SemanticRecall._semantic, 'space = self.space', 'below_minimum = None', 'vector_rank'),
         (SemanticRecall._recall, 'if selected:', 'if source_changed:', 'recall_revalidate'),
     ):
         lines, first = inspect.getsourcelines(fn)
@@ -69,6 +84,11 @@ def install_trace(target: Path):
         if local.stack:
             local.stack[-1][2] += elapsed
         row = local.times[label]
+        # Charge each exclusive span to its outermost measured phase. In particular,
+        # a checkpoint consulted by ranking belongs to ranking, not public coverage.
+        group = next((_PHASE_GROUPS[item[0]] for item in local.stack if item[0] in _PHASE_GROUPS),
+                     _PHASE_GROUPS.get(label, "other_server"))
+        local.group_ns[group] += elapsed - children
         row[0] += 1
         row[1] += elapsed
         row[2] += elapsed - children
@@ -94,6 +114,8 @@ def install_trace(target: Path):
                     "elapsed_ms": elapsed_ms, "hits": len(result.hits), "reason": result.fallback_reason})
             if label in ("lexical_checkpoint", "semantic_checkpoint"):
                 local.coverage[label + "_used"] = result is not None
+            if label == "single_chunk_space":
+                local.coverage["single_chunk_rank"] = result
             if label == "recall" and hasattr(result, "semantic_scanned_chunks"):
                 local.coverage.update(backend=result.semantic_search_backend, scanned=result.semantic_scanned_chunks,
                                       scan_limited=result.semantic_scan_limited, lexical=asdict(result.lexical),
@@ -132,6 +154,7 @@ def install_trace(target: Path):
         if request.get("operation") != "context":
             return dispatch(runtime, request, **options)
         local.stack, local.times, local.coverage = [], defaultdict(lambda: [0, 0, 0]), {}
+        local.group_ns = defaultdict(int)
         local.active = True
         try:
             return dispatch(runtime, request, **options)
@@ -140,6 +163,7 @@ def install_trace(target: Path):
             if local.stack:
                 raise RuntimeError("phase timing left open spans")
             row = {"query": request["arguments"]["query"], **local.coverage,
+                   "phase_ms": {group: ns / 1e6 for group, ns in local.group_ns.items()},
                    "stages": {label: {"calls": calls, "inclusive_ms": elapsed / 1e6, "exclusive_ms": own / 1e6}
                               for label, (calls, elapsed, own) in local.times.items()}}
             with target.open("a", encoding="utf-8") as out:
@@ -226,16 +250,19 @@ def run(args):
                 dispatch_ms = phases["dispatch"]["inclusive_ms"]
                 if abs(dispatch_ms - sum(s["exclusive_ms"] for s in phases.values())) > .001:
                     raise RuntimeError("exclusive stages do not cover the dispatch interval")
+                if abs(dispatch_ms - sum(trace["phase_ms"].values())) > .001:
+                    raise RuntimeError("grouped phases do not cover the dispatch interval")
                 payload = json.loads(bundle["payload"]) if bundle["payload"] else {}
-                evidence = [item["data"] for item in payload.get("items", []) if item["kind"] == "evidence"]
+                evidence = [item for item in payload.get("items", []) if item["kind"] == "evidence"]
                 target = {"historical": 1, "recent": args.expected - 1}.get(case)
                 expected_source = asdict(Source("synthetic-scale", "zh-scale-v1", "main", f"m{target:07d}")) if target is not None else None
                 row = {"case": case, "client_ms": (r1-r0)*1000, "capture_ms": (w1-w0)*1000,
                        "outside_dispatch_ms": (r1-r0)*1000-dispatch_ms, "parallel_tokenizer_warmup_ms": warmup["elapsed_ms"],
                        "pair_timestamps": {"read_start": r0, "read_end": r1, "write_start": w0, "write_end": w1},
                        "complete": bundle["complete"], "degraded": bundle["degraded"], "evidence_items": len(evidence),
-                       "target_present": None if target is None else any(item["evidence"]["evidence"]["source"] == expected_source
-                                      and query in item["excerpt"]["text"] for item in evidence), **trace}
+                       "evidence_ids": [item["evidence_id"] for item in evidence],
+                       "target_present": None if target is None else any(item["data"]["evidence"]["evidence"]["source"] == expected_source
+                                      and query in item["data"]["excerpt"]["text"] for item in evidence), **trace}
                 rows.append(row)
                 report = {"installed_version": version("evernook"), "probe_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                           "host_model": model, "max_tokens": 4096, "samples": rows}

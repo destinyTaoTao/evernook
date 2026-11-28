@@ -43,6 +43,22 @@ def source_table(db: sqlite3.Connection, *, chronological: bool = False) -> str:
     return "messages INDEXED BY " + (BY_TIME if chronological else BY_SOURCE)
 
 
+def single_chunk_space(db: sqlite3.Connection, space: str) -> bool:
+    if _definitions(db) != _DEFINITIONS:
+        return False
+    # A rebuilt table may have the expected indexes but a different rowid
+    # contract. Only the implicit rowid identifies a physical vector row.
+    if db.execute("""SELECT 1 FROM pragma_table_list('semantic_chunks_v1')
+        WHERE schema='main' AND type='table' AND wr=0
+          AND NOT EXISTS (SELECT 1 FROM pragma_table_xinfo('semantic_chunks_v1','main')
+                          WHERE name='rowid' COLLATE NOCASE)""").fetchone() is None:
+        return False
+    # Walk the covering index in source order. Even a repaired table with a
+    # different primary key must prove uniqueness from the actual rows.
+    return db.execute(f"""SELECT 1 FROM semantic_chunks_v1 INDEXED BY {BY_CHUNK_VERSION}
+        WHERE space_id=? GROUP BY message_id HAVING count(*)>1 LIMIT 1""", (space,)).fetchone() is None
+
+
 def configure(db: sqlite3.Connection, *, enabled: bool, rebuild: bool) -> None:
     # All DDL runs in the caller's single write transaction. Refuse to remove
     # an object with the same name but a definition this version does not own.
