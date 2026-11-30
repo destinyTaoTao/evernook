@@ -50,6 +50,10 @@ evernook export $memoryRoot
 
 在可信终端运行 evernook backup <账本目录> <快照文件>，按提示输入独立快照口令。使用 evernook restore <全新账本目录> <快照文件> 恢复并重新配对宿主。恢复点以备份时刻为准，之后的撤回和删除需要重新核对。保险库仍用原保险库口令打开，ANN 文件可在恢复后重建。单个快照上限为 128 MiB。
 
+## dsh 试用入口
+
+安装 dsh 后，可以通过 evernook dsh-turn 使用同一账本完成单轮文本问答。它读取共享记忆、保存原问题和答复，再返回结果。使用专用配对身份，并从标准输入传入可交给云模型的文本。回滚对照可以加 --no-recall。具体命令见宿主接入文档。
+
 - [宿主协议与接线样例](docs/hosts.md)
 - [当前架构与运行边界](docs/current-architecture.md)
 - [验收要求](docs/requirements.md)

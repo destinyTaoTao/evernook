@@ -59,6 +59,7 @@ class Application:
     def dispatch(self, token: str, operation: str, arguments: dict[str, Any]) -> Any:
         methods: dict[str, Callable[..., Any]] = {
             "capture": self.capture,
+            "capture.receipt": self.ledger.capture_receipt,
             "stream.append": self.ledger.append_stream,
             "stream.read": self.ledger.read_stream,
             "pin": self.ledger.pin,

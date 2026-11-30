@@ -46,6 +46,12 @@ def _parser() -> argparse.ArgumentParser:
                 sub.add_argument("--daily", action="store_true")
             else:
                 sub.add_argument("--private", action="store_true")
+    dsh = commands.add_parser("dsh-turn")
+    dsh.add_argument("--dsh-entry", type=Path, required=True)
+    dsh.add_argument("--port", type=int, default=8764)
+    dsh.add_argument("--no-recall", action="store_true")
+    dsh.add_argument("session")
+    dsh.add_argument("turn")
     rpc = commands.add_parser("rpc")
     rpc.add_argument("operation")
     rpc.add_argument("--port", type=int, default=8764)
@@ -63,6 +69,12 @@ def _token() -> str:
 
 def _run(args: argparse.Namespace) -> Any:
     command = args.command
+    if command == "dsh-turn":
+        from .dsh import run_headless, run_turn
+        question = sys.stdin.buffer.read(4097).decode("utf-8")
+        entry = args.dsh_entry.absolute()
+        return run_turn(Client(args.port, _token()), args.session, args.turn, question,
+                        lambda prompt: run_headless(entry, prompt), recall=not args.no_recall)
     if command == "rpc":
         body = sys.stdin.buffer.read(524289)
         if len(body) > 524288:

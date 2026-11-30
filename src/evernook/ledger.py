@@ -222,6 +222,19 @@ class Ledger:
             return [str(row[0]) for row in db.execute("SELECT body FROM stream_chunks WHERE entry=? AND session=? "
                     "AND branch=? AND source=? ORDER BY part", key)]
 
+    def capture_receipt(self, token: str, session: str, source: str, *, branch: str = "main") -> dict[str, str] | None:
+        with self.transaction() as db:
+            entry, _ = self.authorize(db, token, "capture")
+            key = (entry, identifier(session), identifier(branch), identifier(source))
+            row = db.execute("SELECT id,hidden FROM evidence WHERE entry=? AND session=? AND branch=? AND source=?",
+                             key).fetchone()
+            if row is not None and row["hidden"]:
+                raise MemoryFailure("not_found")
+            if row is None and db.execute("SELECT 1 FROM purged_sources WHERE entry=? AND session=? AND branch=? AND source=?",
+                                          key).fetchone():
+                raise MemoryFailure("source_deleted")
+            return {"id": str(row["id"])} if row is not None else None
+
     def read(self, token: str, evidence: str) -> dict[str, Any]:
         with self.transaction() as db:
             _, scopes = self.authorize(db, token, "recall")

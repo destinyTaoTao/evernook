@@ -9,6 +9,7 @@ EverNook 服务在固定环回地址上运行。每个宿主使用独立令牌�
 | op | 参数 | 权限 |
 | --- | --- | --- |
 | capture | session、source、role、text。可选 occurred_at、branch、privacy、stream。确认事件额外指定 proposal 与 approve | capture |
+| capture.receipt | session、source，可选 branch。只查当前配对来源的已保存 ID | capture |
 | stream.append | session、source、part、text。可选 carry、final、branch | capture |
 | stream.read | session、source，可选 branch | capture |
 | session.end | session，可选 branch | capture |
@@ -22,7 +23,19 @@ EverNook 服务在固定环回地址上运行。每个宿主使用独立令牌�
 
 session 和 source 使用宿主稳定 ID。跨运行重试时保留 branch 和原始参数。occurred_at 是带时区 ISO 8601。未填写时保存时间用作发生时间。privacy 为 0（Normal）、1（Private）或 2（Secret）。Secret 默认拒收，须先在可信本机初始化保险库。
 
-### dsh 或其他 JavaScript/TypeScript 宿主
+### dsh Headless 文本试用
+
+已在 Windows 的 dsh 0.2.2-rc.5 验证。准备本机服务和具备 capture、recall 的专用配对令牌。dsh-turn 启动临时的 dsh 配置和工作目录，给每轮注入脱敏的记忆候选；工具执行由宿主 guard 拒绝。原问题和答复保存成功后才返回文本。相同 session、turn、问题重投返回原答复。dsh-turn 使用整个答复的持久化回执。
+
+~~~powershell
+$entry = Join-Path $env:APPDATA 'npm/node_modules/@deepseek-ai/dsh/lib/bin.js'
+$env:EVERNOOK_TOKEN = (evernook pair $memoryRoot dsh-pilot capture recall | ConvertFrom-Json).token
+'过几天要检查哪件事？' | evernook dsh-turn --dsh-entry $entry pilot turn-1
+~~~
+
+该入口使用 dsh 的 DeepSeek API 路由，需要在当前终端提供 DEEPSEEK_API_KEY。只提供可按 Normal 处理的问题。人设和画像的确认使用本机 evernook review。Web、TUI 和 Maneki 可经下面的协议接入。
+
+### JavaScript/TypeScript 宿主
 
 在读取用户输入的可靠回调保存一条消息，然后从另一入口查找。将独占令牌从宿主配置注入进程。不要把令牌或拥有写权限的客户端暴露给模型。
 
