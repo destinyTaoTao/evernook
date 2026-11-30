@@ -1,0 +1,66 @@
+# EverNook 0.2.0rc1 试用
+
+本次试用覆盖 Windows 上的本机记忆服务、独立宿主共享记忆和 dsh Headless 单轮文本。使用新的本机 NTFS 目录。Maneki 实装、dsh Web/TUI 和两周日用仍待验收。
+
+## 安装并启动本机服务
+
+在 PowerShell 7 中确认 `python --version` 输出 3.14.x。从 GitHub Releases 下载 `evernook-0.2.0rc1-py3-none-any.whl` 和 `SHA256SUMS`，用 `Get-FileHash` 核对 wheel。进入下载目录运行以下命令。第一段安装需要获取 Python 依赖，服务随后可以离线运行。
+
+~~~powershell
+$trial = Join-Path $env:LOCALAPPDATA 'EverNookTrial'
+$memoryRoot = Join-Path $trial 'memory'
+python -m venv (Join-Path $trial 'venv')
+& (Join-Path $trial 'venv/Scripts/python.exe') -m pip install .\evernook-0.2.0rc1-py3-none-any.whl
+$evernook = Join-Path $trial 'venv/Scripts/evernook.exe'
+& $evernook init $memoryRoot
+& $evernook serve $memoryRoot --port 18764
+~~~
+
+账本只需初始化一次。重启时直接运行 `serve`。若已经使用该端口，可换一个本机端口，并在下方命令中使用相同端口。
+
+## 离线验证两个宿主
+
+在第二个 PowerShell 7 窗口中，用仅采集身份写入一条合成证据，然后换成仅召回身份查询。同样的采集请求重试应返回相同的 `id`。本节无需模型密钥。
+
+~~~powershell
+$trial = Join-Path $env:LOCALAPPDATA 'EverNookTrial'
+$memoryRoot = Join-Path $trial 'memory'
+$evernook = Join-Path $trial 'venv/Scripts/evernook.exe'
+$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$env:EVERNOOK_TOKEN = (& $evernook pair $memoryRoot trial-writer capture | ConvertFrom-Json).token
+$event = '{"session":"yesterday","source":"box","role":"user","text":"合成记忆：蓝色纸样盒的唯一编号是 EVC-621。","occurred_at":"2026-01-01T10:00:00+08:00"}'
+$first = $event | & $evernook rpc capture --port 18764 | ConvertFrom-Json
+$again = $event | & $evernook rpc capture --port 18764 | ConvertFrom-Json
+if (-not $first.saved -or $first.id -ne $again.id) { throw '回执未通过核对' }
+$env:EVERNOOK_TOKEN = (& $evernook pair $memoryRoot trial-reader recall | ConvertFrom-Json).token
+$context = '{"query":"蓝色纸样盒的唯一编号","deep":true}' | & $evernook rpc context --port 18764 | ConvertFrom-Json
+$context.evidence | Where-Object id -eq $first.id
+~~~
+
+预期输出同一条原话和回执 ID。可停止并重启服务，再用同一个仅召回令牌查询。若想验证撤回，在完成下方可选 dsh 试用后运行 `& $evernook hide $memoryRoot $first.id`。再次查询时该证据应消失。[宿主协议](hosts.md)
+
+## 可选 dsh 文本试用
+
+已用 Node 24.12.0 和 dsh 0.2.2-rc.5 验证。dsh Headless 需要当前进程可用的 `DEEPSEEK_API_KEY`，会发起计费请求。请使用可以发给云端的合成问题。用独立配对令牌运行，答复保存后命令返回 JSON。
+
+~~~powershell
+$entry = Join-Path $env:APPDATA 'npm/node_modules/@deepseek-ai/dsh/lib/bin.js'
+$env:EVERNOOK_TOKEN = (& $evernook pair $memoryRoot trial-dsh capture recall | ConvertFrom-Json).token
+$question = '蓝色纸样盒的唯一编号是什么？仅从记忆证据复制该编号。没有证据就只答“未知”。'
+$question | & $evernook dsh-turn --dsh-entry $entry --port 18764 pilot turn-1
+$question | & $evernook dsh-turn --dsh-entry $entry --port 18764 pilot turn-1
+~~~
+
+预期第一轮答出 EVC-621，第二次调用返回同一个 `assistant_id` 和 `replayed: true`。模型临时失败时可用原参数重试，原问题回执会保留。要对照关闭召回，请在首次问答前运行同一问题并使用 `--no-recall`，在独立的新账本中做开启组，避免上一组问答成为下一组历史。关闭组仍会保存问答。
+
+同一轮请串行调用。若并发生成了不同的答复，其中一次可能返回 `source_conflict`，随后按原请求重试可取回已保存的答复。
+
+退出试用时，用 Ctrl+C 停止服务，在试用终端执行 `Remove-Item Env:EVERNOOK_TOKEN`。运行目录中有原始记录，保留备份后可自行处置。
+
+## 候选验证记录
+
+- Windows、Python 3.14.4、PowerShell 7.6.9。独立 wheel 安装包含可选 MCP 和 ANN，32 项测试通过，`pip check` 无依赖冲突，源码严格类型检查覆盖 20 个文件。
+- 从仓库外运行安装后的 CLI，用中文合成消息核对了跨身份读取、同源重投、服务进程重启、撤回与三份 Markdown 投影。
+- 两个独立账本分别运行真实 dsh 召回开关对照。关闭时答“未知”，开启时答出另一宿主前一日保存的合成编号。两组都核对了答复回执和重放。安装包也通过了真实 DeepSeek 的 20 条合成消息沉淀、每日任务及显式确认验证。
+
+真实模型验证使用预设合成输入。更广的中文问答质量、实际桌宠接入和日用稳定性仍需验收。[测试范围与既有本机测量](current-architecture.md)
