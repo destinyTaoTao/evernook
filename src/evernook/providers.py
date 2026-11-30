@@ -38,6 +38,7 @@ class Provider:
     timeout: float = 12
     json_mode: bool = False
     thinking: bool | None = None
+    query_timeout: float = 1.0
 
 
 def _loopback(host: str) -> bool:
@@ -59,6 +60,7 @@ def _validate(provider: Provider) -> None:
             or not url.netloc.isascii() or "\\" in provider.base_url or "%" in url.netloc
             or (port is not None and port < 1)
             or type(provider.timeout) not in {int, float} or not 0.25 <= provider.timeout <= 120
+            or type(provider.query_timeout) not in {int, float} or not 0.25 <= provider.query_timeout <= 3
             or (provider.key_env is not None and (not isinstance(provider.key_env, str)
                 or not re.fullmatch(r"[A-Z_][A-Z_0-9]{0,63}", provider.key_env)))):
         raise MemoryFailure("invalid_provider")
@@ -127,8 +129,10 @@ class ModelRouter:
     @staticmethod
     def _request(provider: Provider, method: str, payload: dict[str, Any]) -> dict[str, Any]:
         body = encode(payload).encode()
-        if len(body) > 65536:
+        embedding = method == "/embeddings"
+        if len(body) > (131072 if embedding else 65536):
             raise MemoryFailure("model_input_too_large")
+        response_limit = 4 * 1024 * 1024 if embedding else 262144
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if provider.key_env:
             key = os.environ.get(provider.key_env)
@@ -145,7 +149,7 @@ class ModelRouter:
                     if not part:
                         break
                     size += len(part)
-                    if size > 262144:
+                    if size > response_limit:
                         raise MemoryFailure("model_response_too_large")
                     chunks.append(part)
                 else:

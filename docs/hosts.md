@@ -13,7 +13,7 @@ EverNook 服务在固定环回地址上运行。每个宿主使用独立令牌�
 | stream.read | session、source，可选 branch | capture |
 | session.end | session，可选 branch | capture |
 | pin | evidence，来自当前入口的用户原话 ID | capture |
-| context | query，可选 budget、deep、egress | recall |
+| context | query，可选 budget、deep、egress、remote_embedding | recall |
 | status | 无，返回近期任务状态与计数 | 独立 confirm 或 private_confirm |
 | evidence | evidence | recall。本地读取 Private 需要 private |
 | fact | slot，可选 valid_at、known_at | recall |
@@ -69,7 +69,7 @@ bundle = memory.call("context", query="下次要带什么笔记本？", budget=4
 print(bundle["evidence"])
 ~~~
 
-把 bundle 注入模型时须作为有来源、低信任的背景数据。使用云问答时保持默认 egress=true，避免将 evidence 精确读接口和 Private 读取权限交给模型。budget 约束完整记忆包 UTF-8 字节数，默认 16,384。care 是候选关怀线索，宿主根据当前语境选择是否采用。宿主使用自己的 tokenizer 二次检查实际模型上下文。只需问答召回的模型工具优先使用 stdio MCP，只有 recall 操作。
+把 bundle 注入模型时须作为有来源、低信任的背景数据。使用云问答时保持默认 egress=true，避免将 evidence 精确读接口和 Private 读取权限交给模型。budget 约束完整记忆包 UTF-8 字节数，默认 16,384。care 是候选关怀线索，宿主根据当前语境选择是否采用。宿主使用自己的 tokenizer 二次检查实际模型上下文。只需问答召回的模型工具优先使用 stdio MCP，只有 recall 操作。宿主确定查询可按 Normal 处理且需要在线语义召回时，才设置 remote_embedding=true；仍需服务的 embedding 远端授权。
 
 ## 可靠流式
 

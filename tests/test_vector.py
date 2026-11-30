@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
 from unittest import TestCase, skipUnless
+from unittest.mock import patch
 
 from evernook import Event, EvidenceRef, Ledger
 from evernook.memory import Draft, Memory
@@ -30,6 +31,33 @@ class Embeddings(BaseHTTPRequestHandler):
 
 @skipUnless(find_spec("usearch"), "install the ann extra")
 class VectorTests(TestCase):
+    def test_remote_embedding_is_explicit_and_reuses_indexed_vectors(self):
+        with TemporaryDirectory() as tmp:
+            ledger = Ledger.create(Path(tmp) / "store")
+            owner = ledger.pair("owner", {"capture", "recall"})
+            confirm = ledger.pair("commit", {"confirm"})
+            text = "合成笔记，联系 synth@example.net"
+            source = ledger.capture(owner, Event("s", "original", "user", text))
+            memory = Memory(ledger)
+            key = memory.propose(Draft("experience", "notes", text, (EvidenceRef(source, 0, len(text), text),)))
+            approval = ledger.capture(owner, Event("s", "accept", "user", "确认", proposal=key, approve=True))
+            memory.decide(confirm, key, approval)
+            provider = Provider("https://embedding.invalid/v1", "synthetic", remote=True)
+            router = ModelRouter({"embedding": {"remote": provider}}, remote_tasks=frozenset({"embedding"}))
+            fixture = {"data": [{"index": 0, "embedding": [1, 0, 0]}]}
+            with patch.object(ModelRouter, "_request", return_value=fixture) as request:
+                app = Application(ledger, router)
+                self.assertEqual(app.vectors.rebuild(max_new=16), 1)
+                request_text = request.call_args.args[2]["input"][0]
+                self.assertNotIn("synth@example.net", request_text)
+                self.assertEqual(VectorSearch(ledger, router).rebuild(max_new=16), 1)
+                self.assertEqual(request.call_count, 1)
+                self.assertEqual(app.context(owner, "notebook")["retrieval"], "lexical")
+                self.assertEqual(request.call_count, 1)
+                bundle = app.context(owner, "notebook", remote_embedding=True)
+                self.assertEqual(bundle["memories"][0]["id"], key)
+                self.assertEqual(request.call_count, 2)
+
     def test_rebuilt_ann_is_used_and_rechecks_revocation(self):
         with TemporaryDirectory() as temp, ThreadingHTTPServer(("127.0.0.1", 0), Embeddings) as provider:
             thread = Thread(target=provider.serve_forever, daemon=True)

@@ -1,5 +1,6 @@
 """Local Markdown snapshots and optimistic write-back of the editable section."""
 
+import hashlib
 from pathlib import Path
 import re
 import sqlite3
@@ -15,6 +16,21 @@ from .safety import credential_signal
 FILES = {"SOUL": "soul", "USER": "user", "ACTIVE": "active"}
 EDIT_START = "<!-- edit -->"
 EDIT_END = "<!-- end edit -->"
+EXPORT_STATE = {"view_exports": """CREATE TABLE IF NOT EXISTS view_exports(
+    name TEXT PRIMARY KEY, digest TEXT NOT NULL)"""}
+
+
+def _prior_bytes(path: Path) -> bytes | None:
+    if path.is_symlink() or path.is_junction():
+        raise MemoryFailure("unsafe_view_path")
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(262145)
+    except FileNotFoundError:
+        return None
+    if len(data) > 262144:
+        raise MemoryFailure("invalid_view")
+    return data
 
 
 def _directory(memory: Memory) -> Path:
@@ -30,10 +46,11 @@ def _rows(memory: Memory, db: sqlite3.Connection, kind: str) -> tuple[str, list[
     return memory.view_version([owner["id"] if owner else None, [r["id"] for r in rows]]), rows
 
 
-def export(memory: Memory) -> dict[str, Path]:
+def export(memory: Memory, *, automatic: bool = False) -> dict[str, Path]:
     directory = _directory(memory)
     result = {}
-    with memory.ledger.transaction() as db:
+    memory.ledger.ensure_tables(EXPORT_STATE)
+    with memory.ledger.transaction(write=True) as db:
         for name, kind in FILES.items():
             version, rows = _rows(memory, db, kind)
             lines = [f"# {name}", "", f"<!-- revision {version} -->", ""]
@@ -51,14 +68,25 @@ def export(memory: Memory) -> dict[str, Path]:
                     lines.append(f"来源 {sources}")
                 lines.append("")
             path = directory / f"{name}.md"
-            with NamedTemporaryFile("w", encoding="utf-8", newline="\n", dir=directory, delete=False) as f:
-                temporary = Path(f.name)
-                f.write("\n".join(lines) + "\n")
-            try:
-                temporary.replace(path)
-            finally:
-                temporary.unlink(missing_ok=True)
             result[name] = path
+            data = ("\n".join(lines) + "\n").encode()
+            before = _prior_bytes(path)
+            digest = hashlib.sha256(data).hexdigest()
+            if automatic and before is not None and before != data:
+                owned = db.execute("SELECT digest FROM view_exports WHERE name=?", (name,)).fetchone()
+                if owned is None or owned[0] != hashlib.sha256(before).hexdigest():
+                    continue
+            if data != before:
+                with NamedTemporaryFile(dir=directory, delete=False) as stream:
+                    temporary = Path(stream.name)
+                    stream.write(data)
+                try:
+                    if automatic and _prior_bytes(path) != before:
+                        continue
+                    temporary.replace(path)
+                finally:
+                    temporary.unlink(missing_ok=True)
+            db.execute("INSERT OR REPLACE INTO view_exports VALUES (?,?)", (name, digest))
     return result
 
 
@@ -66,12 +94,14 @@ def import_file(memory: Memory, name: str) -> str:
     if name not in {"SOUL", "USER"}:
         raise MemoryFailure("view_not_editable")
     path = _directory(memory) / f"{name}.md"
-    if path.is_symlink() or path.is_junction():
-        raise MemoryFailure("unsafe_view_path")
-    with path.open(encoding="utf-8") as f:
-        document = f.read(262145)
-    if len(document) > 262144:
-        raise MemoryFailure("invalid_view")
+    before = _prior_bytes(path)
+    if before is None:
+        raise MemoryFailure("view_not_found")
+    try:
+        document = before.decode("utf-8").replace("\r\n", "\n")
+    except UnicodeError:
+        raise MemoryFailure("invalid_view") from None
+    memory.ledger.ensure_tables(EXPORT_STATE)
     revision = re.search(r"^<!-- revision ([a-f0-9]{64}) -->$", document, re.M)
     chunks = document.split(EDIT_START)
     if not revision or len(chunks) != 2 or chunks[1].count(EDIT_END) != 1:
@@ -89,4 +119,5 @@ def import_file(memory: Memory, name: str) -> str:
                    VALUES (?,?,'owner',?,'assert',0,?,?,'active',?)""", (key, kind, text, now, now, now))
         db.execute("INSERT INTO controls VALUES (?, 'view_edit', ?, ?)", (uuid4().hex, key, now))
         db.execute("INSERT INTO memory_search VALUES (?,?)", (key, index_terms(text)))
+        db.execute("INSERT OR REPLACE INTO view_exports VALUES (?,?)", (name, hashlib.sha256(before).hexdigest()))
     return key

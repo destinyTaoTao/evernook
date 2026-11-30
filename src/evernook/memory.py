@@ -21,6 +21,8 @@ from .safety import credential_signal
 KINDS = frozenset({"soul", "user", "active", "episode", "fact", "experience", "insight", "care"})
 MAX_BASIS = 96
 DEFAULT_BUDGET = 16384
+RECALL_HEAT = {"recall_heat": """CREATE TABLE IF NOT EXISTS recall_heat(
+    id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE, hits INTEGER NOT NULL, seen TEXT NOT NULL)"""}
 SAFE_SLOTS = {
     "soul": frozenset({"owner", "tone", "voice", "identity", "boundary", "boundaries", "address", "greeting", "order"}),
     "user": frozenset({"owner", "answer_detail", "answer_format", "technology_tool", "general_interest"}),
@@ -51,6 +53,7 @@ class Memory:
         self.ledger = ledger
         self._accesses: dict[str, int] = {}
         self._access_lock = Lock()
+        self.ledger.ensure_tables(RECALL_HEAT)
 
     @staticmethod
     def _head(db: sqlite3.Connection, kind: str, slot: str) -> sqlite3.Row | None:
@@ -244,14 +247,15 @@ class Memory:
             row = self._fact(db, identifier(slot), effective, known, int("private" in scopes))
             return self._item(db, row) if row is not None else None
 
-    def _fact(self, db: sqlite3.Connection, slot: str, valid: str, known: str, ceiling: int) -> sqlite3.Row | None:
+    @staticmethod
+    def _fact(db: sqlite3.Connection, slot: str, valid: str, known: str, ceiling: int) -> sqlite3.Row | None:
         rows = db.execute("""SELECT m.* FROM memories m WHERE kind='fact' AND slot=? AND state='active'
             AND seq>coalesce((SELECT max(cutoff) FROM fact_blocks WHERE slot=m.slot AND valid<=? AND known<=?),0)
             AND decided<=? ORDER BY valid DESC,decided DESC,seq DESC""", (slot, valid, known, known)).fetchall()
         voided = {row["target"] for row in rows if row["action"] == "correct"}
         for row in rows:
             if row["valid"] <= valid and row["id"] not in voided:
-                return row if self._visible(db, row, ceiling) else None
+                return row if Memory._visible(db, row, ceiling) else None
         return None
 
     @staticmethod
@@ -308,7 +312,7 @@ class Memory:
                 self._add(bundle, "evidence", self._original_item(row, pinned=True), budget, min(budget // 4, 2048),
                           egress=egress)
             candidates = self._memory_candidates(db, expression, vector_ids, ceiling)
-            for row in self._rank(candidates):
+            for row in self._rank(db, candidates):
                 if not self._visible(db, row, ceiling) or (row["expires"] and row["expires"] <= now):
                     continue
                 if row["kind"] == "fact":
@@ -331,15 +335,40 @@ class Memory:
                 self._accesses[item["id"]] = min(64, self._accesses.get(item["id"], 0) + 1)
         return bundle
 
-    def _rank(self, candidates: list[sqlite3.Row]) -> list[sqlite3.Row]:
+    def flush_heat(self) -> None:
+        with self._access_lock:
+            pending, self._accesses = self._accesses, {}
+        if not pending:
+            return
+        try:
+            with self.ledger.transaction(write=True) as db:
+                now = timestamp()
+                db.executemany("""INSERT INTO recall_heat SELECT ?,?,? WHERE EXISTS (SELECT 1 FROM memories WHERE id=?)
+                    ON CONFLICT(id) DO UPDATE SET hits=min(64,hits+excluded.hits),seen=excluded.seen""",
+                               [(key, hits, now, key) for key, hits in pending.items()])
+        except sqlite3.Error:
+            with self._access_lock:
+                for key, hits in pending.items():
+                    self._accesses[key] = min(64, hits + self._accesses.get(key, 0))
+            raise
+
+    def _rank(self, db: sqlite3.Connection, candidates: list[sqlite3.Row]) -> list[sqlite3.Row]:
+        if not candidates:
+            return []
         now = datetime.now(UTC)
+        marks = ",".join("?" for _ in candidates)
+        heat = {row["id"]: row for row in db.execute(
+            f"SELECT * FROM recall_heat WHERE id IN ({marks})", tuple(row["id"] for row in candidates))}
         with self._access_lock:
             ranked = []
             for position, row in enumerate(candidates):
                 age = max(0, (now - datetime.fromisoformat(row["known"])).days)
                 relevance = 1 / (1 + position)
                 recency = 0.08 / (1 + age / 7)
-                frequency = 0.012 * log1p(self._accesses.get(row["id"], 0))
+                recorded = heat.get(row["id"])
+                seen_age = max(0, (now - datetime.fromisoformat(recorded["seen"])).days) if recorded else 0
+                recent = recorded["hits"] / (1 + seen_age / 7) if recorded else 0
+                frequency = 0.012 * log1p(min(64, recent + self._accesses.get(row["id"], 0)))
                 ranked.append((relevance + recency + frequency, position, row))
         return [row for _, _, row in sorted(ranked, key=lambda value: (-value[0], value[1]))]
 
@@ -390,9 +419,9 @@ class Memory:
             (head := Memory._head(db, row["kind"], row["slot"])) is not None and row["id"] == head["id"]
         )][:48]
 
-    def export_views(self) -> dict[str, Path]:
+    def export_views(self, *, automatic: bool = False) -> dict[str, Path]:
         from .views import export
-        return export(self)
+        return export(self, automatic=automatic)
 
     def import_view(self, name: str) -> str:
         from .views import import_file

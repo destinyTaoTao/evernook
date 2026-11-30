@@ -10,6 +10,7 @@ import sqlite3
 import sys
 from typing import Any
 
+from .backup import backup, restore
 from .ledger import Ledger, SCOPES
 from .meditation import Meditation
 from .memory import Memory
@@ -23,10 +24,12 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="evernook")
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("init", "pair", "review", "vault-init", "vault-reveal", "hide", "purge", "export", "import",
-                 "run-jobs", "ann-rebuild", "status", "serve"):
+                 "run-jobs", "ann-rebuild", "status", "backup", "restore", "serve"):
         sub = commands.add_parser(name)
         sub.add_argument("root", type=Path)
-        if name == "pair":
+        if name in {"backup", "restore"}:
+            sub.add_argument("snapshot", type=Path)
+        elif name == "pair":
             sub.add_argument("entry")
             sub.add_argument("scopes", choices=sorted(SCOPES), nargs="+")
         elif name in {"vault-reveal", "hide", "purge", "review"}:
@@ -76,6 +79,17 @@ def _run(args: argparse.Namespace) -> Any:
     if command == "init":
         ledger = Ledger.create(root)
         return {"root": str(ledger.root)}
+    if command in {"backup", "restore"}:
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            raise MemoryFailure("trusted_terminal_required")
+        password = getpass("Snapshot passphrase: ")
+        snapshot = args.snapshot.absolute()
+        if command == "backup":
+            if password != getpass("Repeat passphrase: "):
+                raise MemoryFailure("passphrase_mismatch")
+            backup(Ledger(root), snapshot, password)
+            return {"snapshot": str(snapshot)}
+        return {"root": str(restore(snapshot, root, password).root)}
     if command == "serve":
         serve(root, args.port, args.models)
         return None

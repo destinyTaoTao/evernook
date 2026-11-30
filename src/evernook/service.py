@@ -33,16 +33,19 @@ class Application:
         self.vectors = VectorSearch(ledger, self.router)
 
     def context(self, token: str, query: str, *, budget: int = DEFAULT_BUDGET, deep: bool = False,
-                egress: bool = True) -> dict[str, Any]:
+                egress: bool = True, remote_embedding: bool = False) -> dict[str, Any]:
         bounded_text(query, 4096, empty=True)
         if type(egress) is not bool or (egress and credential_signal(query)):
             raise MemoryFailure("unsafe_query")
+        if type(remote_embedding) is not bool or (remote_embedding and not egress):
+            raise MemoryFailure("invalid_remote_embedding")
         with self.ledger.transaction() as db:
             _, scopes = self.ledger.authorize(db, token, "recall")
         # A query from an explicitly local-only request must never use a remote provider.
         # The ANN itself only uses providers attested as local by trusted configuration.
         # Private queries do not target the normal index.
-        vector_ids = (self.vectors.search(query, private=not egress and "private" in scopes)
+        vector_ids = (self.vectors.search(query, private=not egress and "private" in scopes,
+                                          allow_remote=remote_embedding)
                       if not credential_signal(query) else [])
         return self.memory.context(token, query, budget=budget, deep=deep, vector_ids=vector_ids, egress=egress)
 
@@ -185,7 +188,7 @@ def serve(root: Path, port: int, config: Path | None = None) -> None:
     router = ModelRouter.from_file(config) if config else ModelRouter()
     app = Application(Ledger(root), router)
     stop = StopEvent()
-    worker = None
+    workers: list[Thread] = []
 
     def background() -> None:
         while not stop.is_set():
@@ -198,13 +201,38 @@ def serve(root: Path, port: int, config: Path | None = None) -> None:
                 pass
             stop.wait(5)
 
+    def maintenance() -> None:
+        while not stop.is_set():
+            try:
+                app.memory.flush_heat()
+                app.memory.export_views(automatic=True)
+            except (MemoryFailure, sqlite3.Error, OSError):
+                pass
+            stop.wait(15)
+
+    def maintain_ann() -> None:
+        while not stop.is_set():
+            for privacy in (Privacy.NORMAL, Privacy.PRIVATE):
+                if stop.is_set() or router.selected("embedding", privacy) is None:
+                    continue
+                try:
+                    app.vectors.rebuild(privacy, max_new=32)
+                except (MemoryFailure, sqlite3.Error, OSError, RuntimeError, ValueError):
+                    pass
+            stop.wait(30)
+
     with server_for(app, port) as server:
+        workers.append(Thread(target=maintenance, name="evernook-maintenance", daemon=True))
         if {"micro", "dream"} & router.providers.keys():
-            worker = Thread(target=background, name="evernook-meditation", daemon=True)
+            workers.append(Thread(target=background, name="evernook-meditation", daemon=True))
+        if "embedding" in router.providers:
+            workers.append(Thread(target=maintain_ann, name="evernook-ann", daemon=True))
+        for worker in workers:
             worker.start()
         try:
             server.serve_forever()
         finally:
             stop.set()
-            if worker:
+            for worker in workers:
                 worker.join(timeout=1)
+            app.memory.flush_heat()

@@ -1,10 +1,11 @@
-"""A replaceable local ANN projection of eligible L2/L3 rows."""
+"""Privacy-partitioned ANN with reusable embeddings and bounded background batches."""
 
 from dataclasses import replace
 import hashlib
-import sqlite3
 from importlib import import_module
 from pathlib import Path
+import sqlite3
+import struct
 from tempfile import NamedTemporaryFile
 from threading import Lock
 from typing import Any
@@ -15,7 +16,10 @@ from .models import MemoryFailure, Privacy, encode, timestamp
 from .platform.paths import verify_private_directory
 from .providers import ModelRouter, Provider
 
-_INDEXED_KINDS = "('episode','fact','experience','insight','care')"
+_KINDS = "('episode','fact','experience','insight')"
+_EMBEDDINGS = {"ann_embeddings": """CREATE TABLE IF NOT EXISTS ann_embeddings(
+    space TEXT NOT NULL, seq INTEGER NOT NULL REFERENCES memories(seq) ON DELETE CASCADE,
+    vector BLOB NOT NULL, PRIMARY KEY(space,seq))"""}
 
 
 class VectorSearch:
@@ -24,9 +28,12 @@ class VectorSearch:
         self.router = router
         self._lock = Lock()
         self._cache: dict[Path, tuple[tuple[int, int, int], Any]] = {}
+        self._built: dict[Path, tuple[tuple[int, ...], int]] = {}
+        self.ledger.ensure_tables(_EMBEDDINGS)
 
     def _path(self, provider: Provider, privacy: Privacy) -> Path:
-        key = hashlib.sha256(encode([provider.base_url, provider.model, self.ledger.identity, int(privacy)]).encode()).hexdigest()
+        key = hashlib.sha256(encode([provider.base_url, provider.model, provider.remote,
+                                     self.ledger.identity, int(privacy)]).encode()).hexdigest()
         return self.ledger.root / f"ann-{key}.usearch"
 
     @staticmethod
@@ -41,57 +48,98 @@ class VectorSearch:
         row = db.execute("SELECT rowid FROM controls WHERE kind='purge' ORDER BY rowid DESC LIMIT 1").fetchone()
         return int(row[0]) if row else 0
 
-    def rebuild(self, privacy: Privacy = Privacy.NORMAL) -> int:
-        provider = self.router.selected("embedding", privacy, local_only=True)
-        if provider is None or privacy == Privacy.SECRET:
-            raise MemoryFailure("local_embedding_required")
-        library = self._library()
+    def rebuild(self, privacy: Privacy = Privacy.NORMAL, *, max_new: int | None = None) -> int:
+        provider = self.router.selected("embedding", privacy)
+        if provider is None:
+            raise MemoryFailure("embedding_unconfigured")
+        lib = self._library()
         numpy = import_module("numpy")
         path = self._path(provider, privacy)
         with self.ledger.transaction() as db:
             epoch = self._purge_epoch(db)
-            rows = db.execute(f"""SELECT * FROM memories WHERE state='active' AND privacy=? AND kind IN {_INDEXED_KINDS}
+            rows = db.execute(f"""SELECT * FROM memories WHERE state='active' AND privacy=? AND kind IN {_KINDS}
                 AND (expires IS NULL OR expires>?) ORDER BY seq DESC LIMIT 10000""", (int(privacy), timestamp())).fetchall()
-            values = [(r["seq"], r["body"]) for r in rows if Memory._visible(db, r, int(privacy))]
-        if not values:
-            with self._lock:
-                path.unlink(missing_ok=True)
-                self._cache.pop(path, None)
-            return 0
+            now = timestamp()
+            values = {}
+            for row in rows:
+                if row["kind"] == "fact":
+                    current = Memory._fact(db, row["slot"], now, now, int(privacy))
+                    if current is None or current["seq"] != row["seq"] or row["action"] in {"retract", "dispute"}:
+                        continue
+                elif not Memory._visible(db, row, int(privacy)):
+                    continue
+                values[row["seq"]] = row["body"]
+            existing = {row[0]: row[1] for row in db.execute("SELECT seq,vector FROM ann_embeddings WHERE space=?",
+                        (path.stem,)) if row[0] in values}
+        ordered = tuple(values)
+        try:
+            if ordered and self._built.get(path) == (ordered, path.stat().st_mtime_ns):
+                return len(ordered)
+        except FileNotFoundError:
+            pass
+        missing = [key for key in ordered if key not in existing][:max_new]
+        for offset in range(0, len(missing), 16):
+            batch = missing[offset:offset + 16]
+            with self.ledger.transaction() as db:
+                if self._purge_epoch(db) != epoch:
+                    raise MemoryFailure("ann_rebuild_interrupted_by_purge")
+                still_visible = []
+                for key in batch:
+                    row = db.execute("SELECT * FROM memories WHERE seq=?", (key,)).fetchone()
+                    if row is not None and Memory._visible(db, row, int(privacy)):
+                        still_visible.append(key)
+            if not still_visible:
+                continue
+            vectors = self.router.embeddings(privacy, [values[key] for key in still_visible], local_only=not provider.remote)
+            additions = [(path.stem, key, struct.pack(f"<{len(vector)}f", *vector))
+                         for key, vector in zip(still_visible, vectors, strict=True)]
+            with self.ledger.transaction(write=True) as db:
+                if self._purge_epoch(db) != epoch:
+                    raise MemoryFailure("ann_rebuild_interrupted_by_purge")
+                db.executemany("INSERT OR REPLACE INTO ann_embeddings VALUES (?,?,?)", additions)
+                existing.update((key, vector) for _, key, vector in additions)
+        picked = [key for key in ordered if key in existing]
+        sizes = {len(existing[key]) // 4 for key in picked}
+        if len(sizes) > 1:
+            raise MemoryFailure("embedding_space_changed")
         index = None
-        dimensions = 0
-        for start in range(0, len(values), 16):
-            batch = values[start:start + 16]
-            vectors = self.router.embeddings(privacy, [text for _, text in batch], local_only=True)
-            if index is None:
-                dimensions = len(vectors[0])
-                index = library.Index(ndim=dimensions, metric="cos", dtype="f32")
-            if len(vectors[0]) != dimensions:
-                raise MemoryFailure("embedding_space_changed")
-            index.add(numpy.asarray([key for key, _ in batch], dtype=numpy.uint64),
-                      numpy.asarray(vectors, dtype=numpy.float32))
-        if index is None:
-            raise MemoryFailure("ann_build_failed")
+        if picked and sizes:
+            index = lib.Index(ndim=sizes.pop(), metric="cos", dtype="f32")
+            for offset in range(0, len(picked), 256):
+                batch = picked[offset:offset + 256]
+                vectors = numpy.stack([numpy.frombuffer(existing[key], dtype="<f4") for key in batch])
+                index.add(numpy.asarray(batch, dtype=numpy.uint64), vectors)
         with self.ledger.transaction(write=True) as db:
             if self._purge_epoch(db) != epoch:
                 raise MemoryFailure("ann_rebuild_interrupted_by_purge")
-            with NamedTemporaryFile(dir=path.parent, delete=False) as f:
-                scratch = Path(f.name)
-            try:
-                index.save(str(scratch))
-                with self._lock:
+            if ordered:
+                db.execute("DELETE FROM ann_embeddings WHERE space=? AND seq<?", (path.stem, min(ordered)))
+            else:
+                db.execute("DELETE FROM ann_embeddings WHERE space=?", (path.stem,))
+            if index is None:
+                path.unlink(missing_ok=True)
+            else:
+                with NamedTemporaryFile(dir=path.parent, delete=False) as f:
+                    scratch = Path(f.name)
+                try:
+                    index.save(str(scratch))
                     scratch.replace(path)
-                    self._cache.pop(path, None)
-            finally:
-                scratch.unlink(missing_ok=True)
-        return len(values)
+                finally:
+                    scratch.unlink(missing_ok=True)
+            with self._lock:
+                self._cache.pop(path, None)
+                if index is None:
+                    self._built.pop(path, None)
+                else:
+                    self._built[path] = (tuple(picked), path.stat().st_mtime_ns)
+        return len(picked)
 
-    def search(self, query: str, *, private: bool = False) -> list[str]:
+    def search(self, query: str, *, private: bool = False, allow_remote: bool = False) -> list[str]:
         if not query.strip():
             return []
         result = []
         for privacy in (Privacy.NORMAL, Privacy.PRIVATE) if private else (Privacy.NORMAL,):
-            provider = self.router.selected("embedding", privacy, local_only=True)
+            provider = self.router.selected("embedding", privacy, local_only=not allow_remote or private)
             if provider is None:
                 continue
             path = self._path(provider, privacy)
@@ -103,8 +151,11 @@ class VectorSearch:
                 verify_private_directory(self.ledger.root, extra_files=(path,))
                 lib = self._library()
                 numpy = import_module("numpy")
-                caller = ModelRouter({"embedding": {"local": replace(provider, timeout=min(provider.timeout, 0.35))}})
-                query_vector = caller.embeddings(privacy, [query], local_only=True)[0]
+                route = "remote" if provider.remote else "local"
+                timeout = min(provider.timeout, provider.query_timeout)
+                caller = ModelRouter({"embedding": {route: replace(provider, timeout=timeout)}},
+                                     remote_tasks=frozenset({"embedding"}) if provider.remote else frozenset())
+                query_vector = caller.embeddings(privacy, [query], local_only=not provider.remote)[0]
                 with self._lock:
                     stat = path.stat()
                     version = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
@@ -124,6 +175,5 @@ class VectorSearch:
                         if row is not None:
                             result.append(str(row["id"]))
             except (MemoryFailure, OSError, ImportError, RuntimeError, ValueError):
-                # The SQLite layers remain authoritative and available without an index.
                 continue
         return result

@@ -116,6 +116,32 @@ class MemoryTests(TestCase):
         local = self.ledger.pair("local", {"recall", "private"})
         self.assertEqual(self.memory.context(local, private_text)["user"][0]["text"], private_text)
 
+    def test_automatic_view_refresh_preserves_pending_local_edit(self):
+        path = self.memory.export_views(automatic=True)["SOUL"]
+        edited = path.read_text(encoding="utf-8").replace("<!-- end edit -->", "我的草稿\n<!-- end edit -->")
+        path.write_text(edited, encoding="utf-8")
+        self.memory.export_views(automatic=True)
+        self.assertEqual(path.read_text(encoding="utf-8"), edited)
+        self.memory.import_view("SOUL")
+        new_persona = self.accept(Draft("soul", "tone", "不催促", (self.evidence("请不要催促"),)))
+        self.memory.export_views(automatic=True)
+        self.assertIn("不催促", path.read_text(encoding="utf-8"))
+        self.assertIn("我的草稿", path.read_text(encoding="utf-8"))
+        self.assertIn(new_persona, {item["id"] for item in self.memory.context(self.reader, "")["soul"]})
+
+    def test_heat_flush_persists_and_purge_removes(self):
+        source = self.evidence("记事办法")
+        key = self.accept(Draft("experience", "notes", source.quote, (source,)))
+        for _ in range(3):
+            self.memory.context(self.reader, "记事办法")
+        self.memory.flush_heat()
+        reopened = Ledger(self.ledger.root)
+        with reopened.transaction() as db:
+            self.assertEqual(db.execute("SELECT hits FROM recall_heat WHERE id=?", (key,)).fetchone()[0], 3)
+        reopened.hide(source.id, purge=True)
+        with reopened.transaction() as db:
+            self.assertIsNone(db.execute("SELECT hits FROM recall_heat WHERE id=?", (key,)).fetchone())
+
     def test_views_round_trip_and_conflict(self):
         paths = self.memory.export_views()
         soul = paths["SOUL"]

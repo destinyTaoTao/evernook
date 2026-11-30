@@ -23,7 +23,7 @@ $env:EVERNOOK_TOKEN = (evernook pair $memoryRoot dsh capture recall | ConvertFro
 evernook export $memoryRoot
 ~~~
 
-目录内 views/ 下生成 SOUL.md、USER.md 和 ACTIVE.md。修改前两份的「用户设定」区后，通过 evernook import 导入，发生并发更新时重新导出并核对。ACTIVE.md 按生效状态生成。
+服务自动维护账本目录 views/ 下的 SOUL.md、USER.md 和 ACTIVE.md。自动刷新会绕开已编辑文件。修改前两份的「用户设定」区后，通过 evernook import 导入，发生版本冲突时保留草稿并重新导出核对。手动 evernook export 会按当前账本重新生成文件。
 
 ## 模型与隔离
 
@@ -44,7 +44,11 @@ evernook export $memoryRoot
 
 服务在本机时间 21:00 后为当天有新证据的账本排每日任务。也可用 evernook run-jobs --daily 手动安排，evernook status 查看近几次处理、草案丢弃和错误码。提供方支持时可设置 json_mode=true。DeepSeek 等支持 thinking 参数的提供方可以设置 thinking=false，将输出预算留给 JSON 草案。
 
-安装 .[ann] 后，可用 ann-rebuild --models 构建由本机嵌入生成的可重建 ANN 索引。没有模型、依赖或索引时使用 SQLite FTS。安装 .[mcp] 后，evernook mcp 以只读 stdio MCP 提供召回。
+安装 .[ann] 并配置 embedding 后，服务后台分批更新可重建索引。ann-rebuild --models 也可手工执行。普通召回保持本地。为 embedding 授权远端后，Normal 的查询还需宿主显式传入 remote_embedding=true 才会脱敏出机。没有模型、依赖或索引时使用 SQLite FTS。安装 .[mcp] 后，evernook mcp 以只读 stdio MCP 提供召回。
+
+## 备份和恢复
+
+在可信终端运行 evernook backup <账本目录> <快照文件>，按提示输入独立快照口令。使用 evernook restore <全新账本目录> <快照文件> 恢复并重新配对宿主。恢复点以备份时刻为准，之后的撤回和删除需要重新核对。保险库仍用原保险库口令打开，ANN 文件可在恢复后重建。单个快照上限为 128 MiB。
 
 - [宿主协议与接线样例](docs/hosts.md)
 - [当前架构与运行边界](docs/current-architecture.md)
