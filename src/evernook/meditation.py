@@ -1,0 +1,291 @@
+"""Durable, source-fenced micro and daily model jobs."""
+
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+import re
+import unicodedata
+import hashlib
+import sqlite3
+from typing import Any
+from uuid import uuid4
+
+from .ledger import Ledger
+from .memory import Draft, MAX_BASIS, Memory
+from .models import EvidenceRef, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
+from .providers import ModelRouter, model_preview
+
+IDLE = timedelta(minutes=3)
+DIAGNOSTICS = {"job_outcomes": """CREATE TABLE IF NOT EXISTS job_outcomes(
+    id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+    state TEXT NOT NULL, at TEXT NOT NULL, cutoff TEXT NOT NULL,
+    accepted INTEGER NOT NULL, rejected INTEGER NOT NULL, error TEXT)"""}
+
+
+def _quote_bounds(original: str, quote: str, preview: str) -> tuple[int, int]:
+    if not quote.strip() or "[redacted]" in quote:
+        raise MemoryFailure("invalid_evidence")
+    start = original.find(quote)
+    if start >= 0 and quote in preview and original.find(quote, start + 1) < 0:
+        return start, start + len(quote)
+
+    def normalized(value: str) -> tuple[str, list[int]]:
+        offsets = []
+        parts = []
+        for index, char in enumerate(value):
+            for piece in unicodedata.normalize("NFKC", char).casefold():
+                if not piece.isspace() and not unicodedata.category(piece).startswith("P"):
+                    parts.append(piece)
+                    offsets.append(index)
+        return "".join(parts), offsets
+
+    wanted, _ = normalized(quote)
+    visible, _ = normalized(preview)
+    # Refuse fuzzy references to a name or a short repeated fragment.
+    if len(wanted) < 4 or visible.count(wanted) != 1:
+        raise MemoryFailure("invalid_evidence")
+    text, offsets = normalized(original)
+    start = text.find(wanted)
+    if start < 0 or text.find(wanted, start + 1) >= 0:
+        raise MemoryFailure("invalid_evidence")
+    return offsets[start], offsets[start + len(wanted) - 1] + 1
+
+
+def _key(prefix: str, *parts: str) -> str:
+    return prefix + ":" + hashlib.sha256(encode(parts).encode()).hexdigest()[:40]
+
+
+def schedule_micro(db: sqlite3.Connection, entry: str, session: str, branch: str, now: str,
+                   *, idle: bool) -> str:
+    job = _key("micro", entry, session, branch)
+    due = timestamp((datetime.fromisoformat(now) + IDLE).isoformat()) if idle else now
+    earlier = db.execute("SELECT finished,cutoff,due,retry FROM jobs WHERE id=?", (job,)).fetchone()
+    occurrence = db.execute("SELECT max(recorded) FROM evidence WHERE entry=? AND session=? AND branch=? AND privacy<2",
+                            (entry, session, branch)).fetchone()[0]
+    if occurrence is None:
+        raise MemoryFailure("session_empty")
+    if earlier is not None and earlier["cutoff"] == occurrence and (
+        earlier["finished"] or earlier["due"] <= now or (idle and earlier["due"] == due)
+    ):
+        return job
+    db.execute("""INSERT INTO jobs (id,kind,entry,session,branch,due,cutoff) VALUES (?,'micro',?,?,?,?,?)
+               ON CONFLICT(id) DO UPDATE SET due=excluded.due,cutoff=excluded.cutoff,finished=NULL,
+               failures=0,retry=NULL,lease=NULL,lease_until=NULL""", (job, entry, session, branch, due, occurrence))
+    return job
+
+
+class Meditation:
+    def __init__(self, ledger: Ledger, router: ModelRouter):
+        self.ledger, self.memory, self.router = ledger, Memory(ledger), router
+        self.ledger.ensure_tables(DIAGNOSTICS)
+
+    def end_session(self, token: str, session: str, *, branch: str = "main") -> str:
+        with self.ledger.transaction(write=True) as db:
+            entry, _ = self.ledger.authorize(db, token, "capture")
+            return schedule_micro(db, entry, identifier(session), identifier(branch), timestamp(), idle=False)
+
+    def queue_daily(self, *, scheduled: bool = False, now: datetime | None = None) -> str | None:
+        local = now or datetime.now().astimezone()
+        if scheduled and local.hour < 21:
+            return None
+        job = "dream:" + local.date().isoformat()
+        due = timestamp(local.isoformat())
+        earliest = timestamp((local - timedelta(days=7)).isoformat())
+        with self.ledger.transaction() as db:
+            cutoff = db.execute("""SELECT max(recorded) FROM evidence WHERE hidden=0 AND privacy<2
+                AND recorded BETWEEN ? AND ? AND NOT EXISTS (
+                SELECT 1 FROM approval_intents a WHERE a.evidence=evidence.id)""", (earliest, due)).fetchone()[0]
+            previous = db.execute("""SELECT max(o.cutoff) FROM job_outcomes o JOIN jobs j ON j.id=o.id
+                WHERE j.kind='dream' AND o.state='completed'""").fetchone()[0]
+            if cutoff is None or (previous and cutoff <= previous):
+                return None
+        with self.ledger.transaction(write=True) as db:
+            db.execute("""INSERT INTO jobs (id,kind,due,cutoff) VALUES (?,'dream',?,?)
+                ON CONFLICT(id) DO UPDATE SET cutoff=excluded.cutoff,due=excluded.due,retry=NULL
+                WHERE jobs.finished IS NULL AND jobs.lease IS NULL AND jobs.cutoff<excluded.cutoff""", (job, due, cutoff))
+        return job
+
+    @staticmethod
+    def _outcome(db: sqlite3.Connection, job: sqlite3.Row, state: str, accepted: int = 0,
+                 rejected: int = 0, error: str | None = None) -> None:
+        db.execute("""INSERT OR REPLACE INTO job_outcomes VALUES (?,?,?,?,?,?,?)""",
+                   (job["id"], state, timestamp(), job["cutoff"], accepted, rejected, error))
+
+    def status(self, token: str | None = None) -> dict[str, Any]:
+        with self.ledger.transaction() as db:
+            if token is not None:
+                self.ledger.authorize(db, token, "confirm")
+            counts = {row[0]: row[1] for row in db.execute(
+                "SELECT CASE WHEN finished IS NOT NULL THEN 'finished' WHEN lease_until>? THEN 'leased' "
+                "WHEN retry>? THEN 'retry' ELSE 'queued' END AS stage,count(*) FROM jobs GROUP BY stage",
+                (timestamp(), timestamp()))}
+            recent = [dict(row) for row in db.execute("""SELECT j.kind,o.state,o.at,o.accepted,o.rejected,o.error
+                FROM job_outcomes o JOIN jobs j ON j.id=o.id ORDER BY o.at DESC LIMIT 10""")]
+            return {"jobs": counts, "recent": recent}
+
+    def run_due(self) -> str:
+        now = timestamp()
+        lease = uuid4().hex
+        expires = timestamp((datetime.now(UTC) + timedelta(minutes=10)).isoformat())
+        with self.ledger.transaction(write=True) as db:
+            job = db.execute("""SELECT * FROM jobs WHERE finished IS NULL AND due<=? AND (retry IS NULL OR retry<=?)
+                              AND (lease_until IS NULL OR lease_until<=?) ORDER BY due LIMIT 1""", (now, now, now)).fetchone()
+            if job is None:
+                return "idle"
+            db.execute("UPDATE jobs SET lease=?,lease_until=? WHERE id=?", (lease, expires, job["id"]))
+            sources = self._sources(db, job)
+        drafts: list[tuple[Draft, frozenset[str]]] = []
+        rejected = 0
+        processed = False
+        try:
+            for privacy in (Privacy.NORMAL, Privacy.PRIVATE):
+                batch = [row for row in sources if row["privacy"] == privacy]
+                provider = self.router.selected(job["kind"], privacy)
+                if not batch or provider is None:
+                    continue
+                with self.ledger.transaction() as db:
+                    if db.execute("SELECT lease FROM jobs WHERE id=?", (job["id"],)).fetchone()[0] != lease:
+                        return "stale"
+                    current = {row["id"] for row in self._sources(db, job)}
+                    heads = db.execute("""SELECT * FROM memories m WHERE kind='fact' AND state='active'
+                        AND privacy=? AND seq=(SELECT max(seq) FROM memories WHERE kind=m.kind
+                        AND slot=m.slot AND state='active')
+                        AND seq>coalesce((SELECT cutoff FROM memory_blocks WHERE kind=m.kind AND slot=m.slot),0)
+                        ORDER BY decided DESC LIMIT 12""", (int(privacy),)).fetchall()
+                    eligible_heads = [row for row in heads if self.memory._visible(db, row, int(privacy))]
+                    active_rows = [row for row in self.memory._current(db, "active", now, int(privacy))
+                                   if row["privacy"] == int(privacy)][:12]
+                    dependencies: set[str] = set()
+                    facts, active = [], []
+                    history = []
+                    historical_sources: set[str] = set()
+                    historical = db.execute("""SELECT * FROM memories WHERE kind IN ('episode','experience') AND state='active'
+                        AND privacy=? AND decided BETWEEN ? AND ? ORDER BY decided DESC, seq DESC LIMIT 16""",
+                        (int(privacy), timestamp((datetime.fromisoformat(job["cutoff"]) - timedelta(days=7)).isoformat()), now)).fetchall() if job["kind"] == "dream" else []
+                    historical = [row for row in historical if self.memory._visible(db, row, int(privacy))][:8]
+                    for row in [*eligible_heads, *active_rows, *historical]:
+                        linked = {item[0] for item in db.execute(
+                            "SELECT evidence FROM refs WHERE memory=? UNION SELECT evidence FROM memory_basis WHERE memory=?",
+                            (row["id"], row["id"]))}
+                        if row["approval"]:
+                            linked.add(row["approval"])
+                        if len(dependencies | linked) > MAX_BASIS - 24:
+                            continue
+                        dependencies.update(linked)
+                        if row["kind"] == "fact":
+                            facts.append({"id": row["id"], "slot": row["slot"], "text": row["body"]})
+                        elif row["kind"] == "active":
+                            active.append({"slot": row["slot"].removeprefix(f"{privacy.name.lower()}:"),
+                                           "text": row["body"]})
+                        else:
+                            anchors = db.execute("""SELECT e.id,e.occurred FROM refs r JOIN evidence e ON e.id=r.evidence
+                                WHERE r.memory=? ORDER BY e.occurred DESC,e.id LIMIT 2""", (row["id"],)).fetchall()
+                            history.append({"kind": row["kind"], "day": (anchors[0]["occurred"] if anchors else row["valid"])[:10],
+                                            "text": row["body"]})
+                            historical_sources.update(ref["id"] for ref in anchors)
+                    if historical_sources:
+                        marks = ",".join("?" for _ in historical_sources)
+                        older = db.execute(f"""SELECT id,role,body,privacy,recorded,occurred FROM evidence
+                            WHERE id IN ({marks}) AND hidden=0 AND privacy=? AND recorded<=?
+                            ORDER BY recorded DESC LIMIT 10""", (*sorted(historical_sources), int(privacy), job["cutoff"])).fetchall()
+                        selected = [row for row in batch if row["id"] in current and row["id"] not in historical_sources][:14]
+                        batch = [*selected, *older]
+                        current.update(row["id"] for row in older)
+                batch_inputs = [{"id": row["id"], "role": row["role"], "text": row["body"],
+                              "day": row["occurred"][:10]}
+                             for row in reversed(batch) if row["id"] in current][:24]
+                if not batch_inputs:
+                    continue
+                output = self.router.summarize(job["kind"], privacy, batch_inputs, facts=facts, active=active, background=history)
+                processed = True
+                basis = frozenset(dependencies | {row["id"] for row in batch_inputs})
+                converted = self._convert(job, privacy, batch_inputs, output, provider.remote)
+                rejected += len(output) - len(converted)
+                drafts.extend((draft, basis) for draft in converted)
+        except MemoryFailure as failure:
+            with self.ledger.transaction(write=True) as db:
+                next_retry = timestamp((datetime.now(UTC) + timedelta(seconds=min(3600, 30 * 2 ** min(job["failures"], 7)))).isoformat())
+                updated = db.execute("UPDATE jobs SET failures=failures+1,retry=?,lease=NULL,lease_until=NULL "
+                                     "WHERE id=? AND lease=? AND finished IS NULL", (next_retry, job["id"], lease))
+                if updated.rowcount:
+                    error = str(failure)
+                    self._outcome(db, job, "retry", rejected=rejected,
+                                  error=error if re.fullmatch(r"[a-z_]{1,48}", error) else "model_failed")
+            raise
+        with self.ledger.transaction(write=True) as db:
+            latest = db.execute("SELECT * FROM jobs WHERE id=?", (job["id"],)).fetchone()
+            if latest["finished"] or latest["lease"] != lease:
+                return "stale"
+            if sources and not any(self.router.selected(job["kind"], Privacy(row["privacy"])) for row in sources):
+                # Keep the task for a future model configuration while allowing unrelated work.
+                retry = timestamp((datetime.now(UTC) + timedelta(hours=1)).isoformat())
+                db.execute("UPDATE jobs SET retry=?,lease=NULL,lease_until=NULL WHERE id=?", (retry, job["id"]))
+                self._outcome(db, job, "model_unconfigured")
+                return "model_unconfigured"
+            if job["kind"] == "dream" and not processed:
+                retry = timestamp((datetime.now(UTC) + timedelta(minutes=15)).isoformat())
+                db.execute("UPDATE jobs SET retry=?,lease=NULL,lease_until=NULL WHERE id=?", (retry, job["id"]))
+                self._outcome(db, job, "no_evidence")
+                return "no_evidence"
+            accepted = 0
+            for index, (draft, basis) in enumerate(drafts):
+                try:
+                    self.memory._propose(db, draft, materialize=True,
+                                         draft_id=_key("memory", job["id"], job["cutoff"], str(index)), basis=basis)
+                    accepted += 1
+                except MemoryFailure:
+                    # Reject only the invalid claim. Source edits and competing proposals can change eligibility.
+                    rejected += 1
+            db.execute("UPDATE jobs SET finished=?,lease=NULL,lease_until=NULL WHERE id=?", (timestamp(), job["id"]))
+            self._outcome(db, job, "completed", accepted, rejected)
+        return "completed"
+
+    @staticmethod
+    def _sources(db: sqlite3.Connection, job: sqlite3.Row) -> list[sqlite3.Row]:
+        common = """SELECT id,role,body,privacy,recorded,occurred FROM evidence WHERE hidden=0 AND privacy<2 AND recorded<=?
+                    AND NOT EXISTS (SELECT 1 FROM approval_intents WHERE approval_intents.evidence=evidence.id)"""
+        if job["kind"] == "micro":
+            return db.execute(common + " AND entry=? AND session=? AND branch=? ORDER BY recorded DESC LIMIT 48",
+                              (job["cutoff"], job["entry"], job["session"], job["branch"])).fetchall()
+        earliest = timestamp((datetime.fromisoformat(job["cutoff"]) - timedelta(days=7)).isoformat())
+        return db.execute(common + " AND recorded>=? ORDER BY recorded DESC LIMIT 48",
+                          (job["cutoff"], earliest)).fetchall()
+
+    @staticmethod
+    def _convert(job: sqlite3.Row, privacy: Privacy, rows: list[dict[str, str]],
+                 output: list[dict[str, Any]], remote: bool) -> list[Draft]:
+        source = {row["id"]: row for row in rows}
+        result = []
+        slots = set()
+        for item in output:
+            try:
+                kind = item["kind"]
+                allowed = {"episode", "active", "fact", "user"} if job["kind"] == "micro" else {
+                    "insight", "care", "experience", "soul", "user", "fact"
+                }
+                if not isinstance(kind, str) or kind not in allowed:
+                    continue
+                slot = identifier(item["slot"])
+                if kind == "episode":
+                    slot = _key("session", job["id"], str(privacy))
+                elif kind in {"active", "care", "insight"}:
+                    slot = f"{privacy.name.lower()}:{slot}"
+                if (kind, slot) in slots or slot == "owner":
+                    continue
+                citations = item["sources"]
+                if not isinstance(citations, list) or not 1 <= len(citations) <= 12:
+                    continue
+                refs = []
+                for ref in citations:
+                    row = source[ref["id"]]
+                    quote = bounded_text(ref["quote"], 4096)
+                    start, end = _quote_bounds(row["text"], quote, model_preview(row["text"], remote, 560))
+                    refs.append(EvidenceRef(row["id"], start, end, row["text"][start:end]))
+                draft = Draft(kind, slot, item["text"], tuple(refs), item.get("action", "assert"),
+                              item.get("target"), item.get("valid_at"), item.get("expires_at"))
+                if kind == "user" and isinstance(draft.text, str):
+                    draft = replace(draft, text=draft.text.strip())
+                result.append(draft)
+                slots.add((kind, slot))
+            except (KeyError, TypeError, MemoryFailure):
+                continue
+        return result

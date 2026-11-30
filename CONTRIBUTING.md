@@ -1,12 +1,11 @@
-# Contributing
+# 参与 EverNook
 
-EverNook 已有初始普通文本底座，其他能力仍按阶段实现。请先阅读 README、需求与路线，围绕具体问题提出最小变更。
+使用 Python 3.14 的隔离虚拟环境。运行资料保存在仓库外，无真实对话、模型密钥或凭据测试样本。
 
-- 技术事实引用一手资料；区分已验证、推断、建议和待决定项。
-- 实现前明确输入输出、失败状态、幂等与验收，沿用已有契约，不增加未经需要的服务层。
-- 记忆相关修复优先提供失败样例；测试覆盖原文往返、来源有效性、时间/更正语义及故障恢复。
-- 性能报告附环境、数据规模、冷热缓存、p50/p95 和完整耗时边界。
-- 提交只使用合成对话。不要上传私人聊天、人设、数据库、向量、备份、密钥或可识别个人的截图。
-- 后续引入第三方代码、模型、素材时保留必要归属和许可证信息。
+~~~powershell
+python -m pip install -e ".[dev,mcp,ann]"
+python -m unittest discover -s tests -v
+python -m mypy
+~~~
 
-本地库安装与测试见 [Python 文本契约](docs/contracts/python-text-v1.md)，本地命令行初始化、配对与使用见 [CLI 契约](docs/contracts/cli-v1.md)，可选 stdio 启动见 [MCP 契约](docs/contracts/mcp-v1.md)，显式本地模型候选与自适应近期范围见 [语义召回契约](docs/contracts/semantic-v1.md)。MCP 默认仅查询，可信宿主使用采集工具需显式配置 `--profile trusted-host`。独立服务使用本机 loopback 上的认证协议，激活后的调用端须连接该服务。[服务与切换契约](docs/contracts/service-v1.md)
+可选 ANN 用例要求 ann 依赖。模型测试使用本机合成端点或确定性响应，无需真实模型账号。修改授权、账本和更正时，覆盖故障和重试路径并报告对应命令。

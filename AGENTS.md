@@ -1,6 +1,6 @@
 # Engineering guidance
 
-This repository has a local implementation and staged SDK adapters. Read docs/current-architecture.md and docs/handoff-2026-10-31.md for verified scope. Do not describe planned features as implemented or benchmark targets as measured results.
+For ledger, model, or retrieval changes, read docs/current-architecture.md. For integration changes, read docs/hosts.md. Report benchmark targets, measured results, and acceptance boundaries separately.
 
 - Read README.md and the relevant docs before changes. Respect the user's explicitly authorized scope.
 - Keep the implementation small and local-first; evaluate reuse before introducing frameworks or extra services.

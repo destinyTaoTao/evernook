@@ -1,0 +1,127 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+
+from evernook import Event, EvidenceRef, Ledger, MemoryFailure
+from evernook.memory import Draft, Memory
+
+
+class MemoryTests(TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.ledger = Ledger.create(Path(temporary.name) / "memory")
+        self.memory = Memory(self.ledger)
+        self.writer = self.ledger.pair("dsh", {"capture"})
+        self.reader = self.ledger.pair("maneki", {"recall"})
+        self.confirm = self.ledger.pair("human-ui", {"confirm"})
+        self.counter = 0
+
+    def evidence(self, text="我喜欢简洁", role="user", *, proposal=None):
+        self.counter += 1
+        key = self.ledger.capture(self.writer, Event("s", str(self.counter), role, text,
+                                  proposal=proposal, approve=True if proposal else None))
+        return EvidenceRef(key, 0, len(text), text)
+
+    def accept(self, draft):
+        key = self.memory.propose(draft)
+        self.memory.decide(self.confirm, key, self.evidence("确认此提案", proposal=key).id)
+        return key
+
+    def test_persona_requires_originating_confirmation_and_loses_hidden_source(self):
+        origin = self.evidence()
+        key = self.memory.propose(Draft("soul", "voice", "先说结论", (origin,)))
+        self.assertEqual(self.memory.context(self.reader, "先说结论")["soul"], [])
+        consent = self.evidence("确认修改", proposal=key)
+        with self.assertRaisesRegex(MemoryFailure, "permission_denied"):
+            self.memory.decide(self.writer, key, consent.id)
+        self.memory.decide(self.confirm, key, consent.id)
+        self.assertEqual(self.memory.context(self.reader, "先说结论")["soul"][0]["text"], "先说结论")
+        self.ledger.hide(origin.id)
+        self.assertEqual(self.memory.context(self.reader, "先说结论")["soul"], [])
+
+    def test_fact_change_and_correction_keep_both_time_axes(self):
+        first = self.accept(Draft("fact", "city", "旧地点", (self.evidence("旧地点"),),
+                                  valid_at="2025-01-01T00:00:00Z"))
+        second = self.accept(Draft("fact", "city", "后来地点", (self.evidence("后来地点"),),
+                                   action="change", target=first, valid_at="2025-06-01T00:00:00Z"))
+        before_correction = self.memory.fact(self.reader, "city", valid_at="2025-07-01T00:00:00Z")["known_at"]
+        third = self.accept(Draft("fact", "city", "修正地点", (self.evidence("修正地点"),),
+                                  action="correct", target=second, valid_at="2025-06-01T00:00:00Z"))
+        self.assertEqual(self.memory.fact(self.reader, "city", valid_at="2025-02-01T00:00:00Z")["id"], first)
+        self.assertEqual(self.memory.fact(self.reader, "city", valid_at="2025-07-01T00:00:00Z",
+                                          known_at=before_correction)["id"], second)
+        self.assertEqual(self.memory.fact(self.reader, "city", valid_at="2025-07-01T00:00:00Z")["id"], third)
+
+    def test_fact_purge_keeps_earlier_valid_time_and_blocks_later_revival(self):
+        old = self.accept(Draft("fact", "route", "旧路线", (self.evidence("旧路线"),),
+                                valid_at="2025-01-01T00:00:00Z"))
+        new = self.evidence("新路线")
+        self.accept(Draft("fact", "route", new.quote, (new,), action="change", target=old,
+                          valid_at="2025-06-01T00:00:00Z"))
+        self.ledger.hide(new.id, purge=True)
+        self.assertEqual(self.memory.fact(self.reader, "route", valid_at="2025-02-01T00:00:00Z")["id"], old)
+        self.assertIsNone(self.memory.fact(self.reader, "route", valid_at="2025-07-01T00:00:00Z"))
+
+    def test_purge_of_latest_confirmation_does_not_revive_previous_profile(self):
+        first = self.accept(Draft("user", "style", "普通语气", (self.evidence("普通语气"),)))
+        later = self.memory.propose(Draft("user", "style", "温和语气", (self.evidence("温和语气"),)))
+        consent = self.evidence("同意用新语气", proposal=later)
+        self.memory.decide(self.confirm, later, consent.id)
+        self.ledger.hide(consent.id, purge=True)
+        self.assertEqual(self.memory.context(self.reader, "")["user"], [])
+        with self.ledger.transaction() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM memories WHERE id=?", (later,)).fetchone())
+            self.assertIsNotNone(db.execute("SELECT 1 FROM memories WHERE id=?", (first,)).fetchone())
+
+    def test_old_or_reused_confirmation_is_rejected(self):
+        old = self.evidence("此前同意")
+        key = self.memory.propose(Draft("soul", "tone", "温和", (self.evidence("希望温和"),)))
+        with self.assertRaisesRegex(MemoryFailure, "invalid_confirmation"):
+            self.memory.decide(self.confirm, key, old.id)
+        second = self.memory.propose(Draft("soul", "greeting", "轻声", (self.evidence("希望轻声"),)))
+        unrelated = self.evidence("同意讨论别的主题")
+        with self.assertRaisesRegex(MemoryFailure, "invalid_confirmation"):
+            self.memory.decide(self.confirm, key, unrelated.id)
+        consent = self.evidence("现在同意", proposal=key)
+        self.memory.decide(self.confirm, key, consent.id)
+        with self.assertRaisesRegex(MemoryFailure, "invalid_confirmation"):
+            self.memory.decide(self.confirm, second, consent.id)
+
+    def test_conflicting_direct_preference_waits_for_clarification(self):
+        first = self.evidence("我喜欢简洁")
+        self.memory.propose(Draft("user", "answer_detail", first.quote, (first,)))
+        self.assertEqual(self.memory.context(self.reader, "")["user"][0]["text"], first.quote)
+        second = self.evidence("我更喜欢详细")
+        key = self.memory.propose(Draft("user", "answer_detail", second.quote, (second,)))
+        self.assertEqual(self.memory.context(self.reader, "")["user"], [])
+        self.memory.decide(self.confirm, key, self.evidence("改用详细回答", proposal=key).id)
+        self.assertEqual(self.memory.context(self.reader, "")["user"][0]["text"], second.quote)
+
+    def test_private_proposal_requires_dedicated_scope_or_local_owner(self):
+        from evernook import Privacy
+        private_text = "本地偏好详情"
+        source = self.ledger.capture(self.writer, Event("s", "private", "user", private_text, privacy=Privacy.PRIVATE))
+        key = self.memory.propose(Draft("user", "local_preference", private_text,
+                                        (EvidenceRef(source, 0, len(private_text), private_text),)))
+        self.assertEqual(self.memory.proposals(self.confirm), [])
+        private_confirm = self.ledger.pair("private-ui", {"private_confirm"})
+        self.assertEqual(self.memory.proposals(private_confirm)[0]["id"], key)
+        consent = self.evidence("同意保存到本机")
+        with self.assertRaisesRegex(MemoryFailure, "proposal_unavailable"):
+            self.memory.decide(self.confirm, key, consent.id)
+        self.assertEqual(self.memory.owner_proposal(key)["text"], private_text)
+        self.memory.owner_decide(key, accept=True)
+        self.assertEqual(self.memory.context(self.reader, private_text)["user"], [])
+        local = self.ledger.pair("local", {"recall", "private"})
+        self.assertEqual(self.memory.context(local, private_text)["user"][0]["text"], private_text)
+
+    def test_views_round_trip_and_conflict(self):
+        paths = self.memory.export_views()
+        soul = paths["SOUL"]
+        old = soul.read_text(encoding="utf-8")
+        soul.write_text(old.replace("<!-- end edit -->", "保留口吻\n<!-- end edit -->"), encoding="utf-8")
+        self.memory.import_view("SOUL")
+        self.assertEqual(self.memory.context(self.reader, "")["soul"][0]["text"], "保留口吻")
+        with self.assertRaisesRegex(MemoryFailure, "view_revision_conflict"):
+            self.memory.import_view("SOUL")

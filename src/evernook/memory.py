@@ -1,0 +1,403 @@
+"""Evidence-backed layers, time queries, proposals and bounded context."""
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+import hashlib
+from math import log1p
+from pathlib import Path
+import re
+import sqlite3
+from threading import Lock
+from typing import Any, cast
+from uuid import uuid4
+
+from .ledger import Ledger
+from .lexical import index_terms, normalize, query_expression
+from .models import EvidenceRef, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
+from .providers import redact_for_egress
+from .safety import credential_signal
+
+KINDS = frozenset({"soul", "user", "active", "episode", "fact", "experience", "insight", "care"})
+MAX_BASIS = 96
+DEFAULT_BUDGET = 16384
+SAFE_SLOTS = {
+    "soul": frozenset({"owner", "tone", "voice", "identity", "boundary", "boundaries", "address", "greeting", "order"}),
+    "user": frozenset({"owner", "answer_detail", "answer_format", "technology_tool", "general_interest"}),
+}
+FACT_ACTIONS = frozenset({"assert", "change", "correct", "retract", "dispute"})
+SAFE_PREFERENCES = {
+    "answer_detail": re.compile(r"(?:我喜欢|我更喜欢|我偏好)(?:简洁|简短|详细|精简)(?:的回答)?[。！!]?"),
+    "answer_format": re.compile(r"(?:我喜欢|我偏好)(?:列表|表格|Markdown)(?:格式)?[。！!]?"),
+    "technology_tool": re.compile(r"(?:我喜欢|我偏好)使用(?:Python|Java|Git|VS Code|TypeScript)[。！!]?"),
+    "general_interest": re.compile(r"(?:我喜欢|我对)(?:阅读|散步|绘画|摄影|音乐)(?:感兴趣)?[。！!]?"),
+}
+
+
+@dataclass(frozen=True)
+class Draft:
+    kind: str
+    slot: str
+    text: str
+    refs: tuple[EvidenceRef, ...]
+    action: str = "assert"
+    target: str | None = None
+    valid_at: str | None = None
+    expires_at: str | None = None
+
+
+class Memory:
+    def __init__(self, ledger: Ledger):
+        self.ledger = ledger
+        self._accesses: dict[str, int] = {}
+        self._access_lock = Lock()
+
+    @staticmethod
+    def _head(db: sqlite3.Connection, kind: str, slot: str) -> sqlite3.Row | None:
+        return cast(sqlite3.Row | None, db.execute("""SELECT m.* FROM memories m WHERE kind=? AND slot=? AND state='active'
+            AND seq>coalesce((SELECT cutoff FROM memory_blocks WHERE kind=m.kind AND slot=m.slot),0)
+            ORDER BY seq DESC LIMIT 1""", (kind, slot)).fetchone())
+
+    @staticmethod
+    def _check_refs(db: sqlite3.Connection, refs: tuple[EvidenceRef, ...]) -> tuple[Privacy, set[str]]:
+        if not 1 <= len(refs) <= 24:
+            raise MemoryFailure("invalid_evidence")
+        privacy, roles = Privacy.NORMAL, set()
+        for ref in refs:
+            row = db.execute("SELECT role,body,privacy,hidden FROM evidence WHERE id=?", (identifier(ref.id),)).fetchone()
+            if (row is None or row["hidden"] or row["privacy"] == Privacy.SECRET
+                    or type(ref.start) is not int or type(ref.end) is not int
+                    or not 0 <= ref.start < ref.end <= len(row["body"])
+                    or row["body"][ref.start:ref.end] != ref.quote):
+                raise MemoryFailure("invalid_evidence")
+            roles.add(str(row["role"]))
+            privacy = max(privacy, Privacy(row["privacy"]))
+        return privacy, roles
+
+    @staticmethod
+    def _visible(db: sqlite3.Connection, row: sqlite3.Row, ceiling: int) -> bool:
+        if row["privacy"] > ceiling:
+            return False
+        return db.execute("""SELECT 1 FROM refs r JOIN evidence e ON e.id=r.evidence
+            WHERE r.memory=? AND (e.hidden=1 OR e.privacy>?)
+            UNION ALL SELECT 1 FROM memory_basis b JOIN evidence e ON e.id=b.evidence
+            WHERE b.memory=? AND (e.hidden=1 OR e.privacy>?)
+            UNION ALL SELECT 1 FROM evidence WHERE id=? AND (hidden=1 OR privacy>?) LIMIT 1""",
+            (row["id"], ceiling, row["id"], ceiling, row["approval"], ceiling)).fetchone() is None
+
+    @staticmethod
+    def _index(db: sqlite3.Connection, memory_id: str, text: str) -> None:
+        db.execute("INSERT INTO memory_search VALUES (?,?)", (memory_id, index_terms(text)))
+
+    def propose(self, draft: Draft) -> str:
+        """Trusted local or worker entry point. Drafts do not confer write authority."""
+        with self.ledger.transaction(write=True) as db:
+            return self._propose(db, draft)
+
+    def _propose(self, db: sqlite3.Connection, draft: Draft, *, materialize: bool = False,
+                 draft_id: str | None = None, basis: frozenset[str] = frozenset()) -> str:
+        if (not isinstance(draft.kind, str) or draft.kind not in KINDS or not isinstance(draft.action, str)
+                or draft.action not in FACT_ACTIONS | {"close"}):
+            raise MemoryFailure("invalid_draft")
+        identifier(draft.slot)
+        body = bounded_text(draft.text, 4096)
+        if credential_signal(body):
+            raise MemoryFailure("sensitive_draft")
+        if draft.kind == "fact" and draft.action not in FACT_ACTIONS:
+            raise MemoryFailure("invalid_draft")
+        if draft.kind != "fact" and (draft.target is not None or (
+                draft.action != "assert" and (draft.kind, draft.action) != ("active", "close"))):
+            raise MemoryFailure("invalid_draft")
+        privacy, roles = self._check_refs(db, draft.refs)
+        if len(basis) > MAX_BASIS:
+            raise MemoryFailure("too_many_model_sources")
+        for evidence in basis:
+            row = db.execute("SELECT privacy,hidden FROM evidence WHERE id=?", (evidence,)).fetchone()
+            if row is None or row["hidden"] or row["privacy"] == Privacy.SECRET:
+                raise MemoryFailure("invalid_evidence")
+            privacy = max(privacy, Privacy(row["privacy"]))
+        head = self._head(db, draft.kind, draft.slot)
+        base = head["id"] if head else None
+        now = timestamp()
+        valid = timestamp(draft.valid_at) if draft.valid_at else now
+        expires = timestamp(draft.expires_at) if draft.expires_at else None
+        if draft.kind in {"active", "care"} and expires is None:
+            expires = timestamp((datetime.now(UTC) + timedelta(days=7 if draft.kind == "active" else 2)).isoformat())
+        if expires and expires <= valid:
+            raise MemoryFailure("invalid_timestamp")
+        if draft.kind == "active" and draft.action == "close" and head is None:
+            raise MemoryFailure("active_item_missing")
+        if draft.kind == "fact":
+            if roles != {"user"}:
+                raise MemoryFailure("fact_user_source_required")
+            if draft.action == "assert":
+                if base is not None or draft.target is not None:
+                    raise MemoryFailure("fact_already_exists")
+            elif head is None or draft.target != base:
+                raise MemoryFailure("fact_revision_conflict")
+            elif draft.action == "correct":
+                if draft.valid_at and valid != head["valid"]:
+                    raise MemoryFailure("invalid_correction_date")
+                valid = head["valid"]
+            elif valid < head["valid"]:
+                raise MemoryFailure("invalid_change_date")
+            if head is not None:
+                privacy = max(privacy, Privacy(head["privacy"]))
+        can_auto = self._automatic_user(db, draft, privacy, head)
+        publish = can_auto or (materialize and draft.kind in {"active", "episode", "insight", "care"})
+        state = "active" if publish else "pending"
+        memory_id = draft_id or uuid4().hex
+        db.execute("""INSERT INTO memories (id,kind,slot,body,action,privacy,valid,known,expires,target,state,base,decided)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   (memory_id, draft.kind, draft.slot, body, draft.action, int(privacy), valid, now, expires,
+                    draft.target, state, base, now if publish else None))
+        db.executemany("INSERT OR IGNORE INTO refs VALUES (?,?,?,?)",
+                       [(memory_id, r.id, r.start, r.end) for r in draft.refs])
+        db.executemany("INSERT INTO memory_basis VALUES (?,?)", [(memory_id, evidence) for evidence in sorted(basis)])
+        if publish:
+            self._index(db, memory_id, body)
+        return memory_id
+
+    @staticmethod
+    def _automatic_user(db: sqlite3.Connection, draft: Draft, privacy: Privacy, head: sqlite3.Row | None) -> bool:
+        pattern = SAFE_PREFERENCES.get(draft.slot)
+        if draft.kind != "user" or privacy != Privacy.NORMAL or not pattern or len(draft.refs) != 1:
+            return False
+        quote = draft.refs[0]
+        row = db.execute("SELECT role,body FROM evidence WHERE id=?", (quote.id,)).fetchone()
+        original = row["body"].strip()
+        if row["role"] != "user" or original != quote.quote.strip() or draft.text.strip() != original:
+            return False
+        if not pattern.fullmatch(original):
+            return False
+        if head and normalize(head["body"]) != normalize(draft.text):
+            return False
+        return db.execute("SELECT 1 FROM memories WHERE kind='user' AND slot=? AND state='pending' AND base IS ?",
+                          (draft.slot, head["id"] if head else None)).fetchone() is None
+
+    def decide(self, token: str, memory_id: str, approval_id: str, *, accept: bool = True) -> None:
+        if type(accept) is not bool:
+            raise MemoryFailure("invalid_decision")
+        with self.ledger.transaction(write=True) as db:
+            _, scopes = self.ledger.authorize(db, token, "confirm")
+            self._decide(db, memory_id, approval_id, accept, int("private_confirm" in scopes))
+
+    def owner_proposal(self, memory_id: str) -> dict[str, Any]:
+        with self.ledger.transaction() as db:
+            row = db.execute("SELECT * FROM memories WHERE id=? AND state='pending'", (identifier(memory_id),)).fetchone()
+            if row is None or not self._visible(db, row, 1):
+                raise MemoryFailure("proposal_unavailable")
+            return self._item(db, row)
+
+    def owner_decide(self, memory_id: str, *, accept: bool) -> None:
+        """Use only after the trusted local terminal confirms the displayed proposal."""
+        if type(accept) is not bool:
+            raise MemoryFailure("invalid_decision")
+        with self.ledger.transaction(write=True) as db:
+            proposal = db.execute("SELECT privacy FROM memories WHERE id=?", (identifier(memory_id),)).fetchone()
+            if proposal is None:
+                raise MemoryFailure("proposal_unavailable")
+            approval, now = uuid4().hex, timestamp()
+            text = f"Local user {'approved' if accept else 'rejected'} {memory_id}"
+            db.execute("INSERT INTO evidence VALUES (?,?,?,?,?,?,?,?,?,?,?,0)",
+                       (approval, "@owner", "review", "main", approval, "user", now, now,
+                        proposal["privacy"], text, Ledger._fingerprint(db, [text, now])))
+            db.execute("INSERT INTO approval_intents VALUES (?,?,?)", (approval, memory_id, int(accept)))
+            self._decide(db, memory_id, approval, accept, 1)
+
+    def _decide(self, db: sqlite3.Connection, memory_id: str, approval_id: str, accept: bool, ceiling: int) -> None:
+        memory = db.execute("SELECT * FROM memories WHERE id=?", (identifier(memory_id),)).fetchone()
+        if memory is None or memory["privacy"] > ceiling:
+            raise MemoryFailure("proposal_unavailable")
+        ev = db.execute("""SELECT e.role,e.recorded,e.privacy,e.hidden,a.proposal,a.accepted
+            FROM evidence e JOIN approval_intents a ON a.evidence=e.id WHERE e.id=?""", (identifier(approval_id),)).fetchone()
+        expected = "active" if accept else "rejected"
+        if memory and memory["state"] == expected and memory["approval"] == approval_id:
+            return
+        if memory["state"] != "pending" or not self._visible(db, memory, ceiling):
+            raise MemoryFailure("proposal_unavailable")
+        if (ev is None or ev["role"] != "user" or ev["hidden"] or ev["privacy"] > memory["privacy"]
+                or ev["proposal"] != memory_id or ev["accepted"] != int(accept) or ev["recorded"] < memory["known"]
+                or db.execute("SELECT 1 FROM memories WHERE approval=?", (approval_id,)).fetchone()):
+            raise MemoryFailure("invalid_confirmation")
+        head = self._head(db, memory["kind"], memory["slot"])
+        if accept and (head["id"] if head else None) != memory["base"]:
+            raise MemoryFailure("proposal_revision_conflict")
+        db.execute("UPDATE memories SET state=?,approval=?,decided=? WHERE id=?",
+                   (expected, approval_id, timestamp(), memory_id))
+        if accept:
+            self._index(db, memory_id, memory["body"])
+
+    def proposals(self, token: str) -> list[dict[str, Any]]:
+        with self.ledger.transaction() as db:
+            _, scopes = self.ledger.authorize(db, token, "confirm")
+            ceiling = int("private_confirm" in scopes)
+            rows = db.execute("SELECT * FROM memories WHERE state='pending' AND privacy<=? ORDER BY seq LIMIT 30",
+                              (ceiling,)).fetchall()
+            return [self._item(db, row) for row in rows if self._visible(db, row, ceiling)]
+
+    def fact(self, token: str, slot: str, *, valid_at: str | None = None,
+             known_at: str | None = None) -> dict[str, Any] | None:
+        effective, known = timestamp(valid_at), timestamp(known_at)
+        with self.ledger.transaction() as db:
+            _, scopes = self.ledger.authorize(db, token, "recall")
+            row = self._fact(db, identifier(slot), effective, known, int("private" in scopes))
+            return self._item(db, row) if row is not None else None
+
+    def _fact(self, db: sqlite3.Connection, slot: str, valid: str, known: str, ceiling: int) -> sqlite3.Row | None:
+        rows = db.execute("""SELECT m.* FROM memories m WHERE kind='fact' AND slot=? AND state='active'
+            AND seq>coalesce((SELECT max(cutoff) FROM fact_blocks WHERE slot=m.slot AND valid<=? AND known<=?),0)
+            AND decided<=? ORDER BY valid DESC,decided DESC,seq DESC""", (slot, valid, known, known)).fetchall()
+        voided = {row["target"] for row in rows if row["action"] == "correct"}
+        for row in rows:
+            if row["valid"] <= valid and row["id"] not in voided:
+                return row if self._visible(db, row, ceiling) else None
+        return None
+
+    @staticmethod
+    def _item(db: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+        sources = [{"id": ref[0], "start": ref[1], "end": ref[2]} for ref in db.execute(
+            "SELECT evidence,start,end FROM refs WHERE memory=? ORDER BY evidence,start,end", (row["id"],))]
+        return {"id": row["id"], "kind": row["kind"], "slot": row["slot"], "text": row["body"],
+                "valid_at": row["valid"], "known_at": row["decided"], "expires_at": row["expires"],
+                "action": row["action"], "privacy": row["privacy"], "sources": sources}
+
+    def _current(self, db: sqlite3.Connection, kind: str, now: str, ceiling: int) -> list[sqlite3.Row]:
+        rows = db.execute("""SELECT a.* FROM memories a WHERE kind=? AND state='active'
+            AND (expires IS NULL OR expires>?) AND seq=(SELECT max(b.seq) FROM memories b
+            WHERE b.kind=a.kind AND b.slot=a.slot AND b.state='active') ORDER BY seq DESC LIMIT 40""",
+            (kind, now)).fetchall()
+        blocked = {row["slot"]: row["cutoff"] for row in db.execute(
+            "SELECT slot,cutoff FROM memory_blocks WHERE kind=?", (kind,))}
+        return [r for r in rows if r["body"] and r["action"] != "close" and r["seq"] > blocked.get(r["slot"], 0)
+                and self._visible(db, r, ceiling) and (kind != "user" or not db.execute(
+            """SELECT 1 FROM memories WHERE kind='user' AND slot=? AND state='pending' AND base=?
+            AND body<>? AND privacy<=? AND NOT EXISTS (
+                SELECT 1 FROM refs x JOIN evidence e ON e.id=x.evidence WHERE x.memory=memories.id AND e.hidden=1
+                UNION ALL SELECT 1 FROM memory_basis x JOIN evidence e ON e.id=x.evidence WHERE x.memory=memories.id AND e.hidden=1
+            ) LIMIT 1""", (r["slot"], r["id"], r["body"], ceiling)).fetchone())]
+
+    def context(self, token: str, query: str, *, budget: int = DEFAULT_BUDGET, deep: bool = False,
+                vector_ids: Sequence[str] = (), egress: bool = False) -> dict[str, Any]:
+        bounded_text(query, 4096, empty=True)
+        if type(budget) is not int or not 512 <= budget <= 65536 or type(deep) is not bool:
+            raise MemoryFailure("invalid_budget")
+        if egress and credential_signal(query):
+            raise MemoryFailure("unsafe_query")
+        expression = query_expression(query)
+        bundle: dict[str, Any] = {"budget_unit": "utf8_bytes", "soul": [], "user": [], "active": [],
+                  "care": [], "memories": [], "evidence": [], "truncated": False,
+                  "retrieval": "hybrid" if vector_ids else "lexical"}
+        now = timestamp()
+        with self.ledger.transaction() as db:
+            _, scopes = self.ledger.authorize(db, token, "recall")
+            ceiling = int("private" in scopes and not egress)
+            for layer in ("soul", "user", "active"):
+                limit = budget // (3 if layer == "soul" else 4)
+                rows = self._current(db, layer, now, ceiling)
+                for row in rows:
+                    self._add(bundle, layer, self._item(db, row), budget, limit, egress=egress)
+            recent = timestamp((datetime.now(UTC) - timedelta(days=2)).isoformat())
+            care = [row for row in self._current(db, "care", now, ceiling) if row["known"] >= recent]
+            for row in care[:3]:
+                self._add(bundle, "care", self._item(db, row), budget, budget // 8, egress=egress)
+            pinned = db.execute("""SELECT e.id,e.body,e.entry,e.session,e.branch,e.occurred,e.privacy FROM evidence e
+                JOIN pins p ON p.id=e.id WHERE e.hidden=0 AND e.privacy<=? ORDER BY e.recorded DESC LIMIT 8""",
+                (ceiling,)).fetchall()
+            for row in pinned:
+                self._add(bundle, "evidence", self._original_item(row, pinned=True), budget, min(budget // 4, 2048),
+                          egress=egress)
+            candidates = self._memory_candidates(db, expression, vector_ids, ceiling)
+            for row in self._rank(candidates):
+                if not self._visible(db, row, ceiling) or (row["expires"] and row["expires"] <= now):
+                    continue
+                if row["kind"] == "fact":
+                    current = self._fact(db, row["slot"], now, now, ceiling)
+                    if current is None or current["id"] != row["id"] or row["action"] in {"retract", "dispute"}:
+                        continue
+                self._add(bundle, "memories", self._item(db, row), budget, budget, egress=egress)
+            if expression and (deep or len(bundle["memories"]) < 2):
+                found = db.execute("""SELECT e.id,e.body,e.entry,e.session,e.branch,e.occurred,e.privacy FROM original_search s
+                   JOIN evidence e ON e.id=s.id WHERE original_search MATCH ? AND e.hidden=0 AND e.privacy<=?
+                   ORDER BY rank,e.recorded DESC LIMIT 12""", (expression, ceiling)).fetchall()
+                skip = {item["id"] for item in bundle["evidence"]}
+                for row in found:
+                    if row["id"] not in skip:
+                        self._add(bundle, "evidence", self._original_item(row), budget, budget, egress=egress)
+        with self._access_lock:
+            if len(self._accesses) > 4096:
+                self._accesses.clear()
+            for item in bundle["memories"]:
+                self._accesses[item["id"]] = min(64, self._accesses.get(item["id"], 0) + 1)
+        return bundle
+
+    def _rank(self, candidates: list[sqlite3.Row]) -> list[sqlite3.Row]:
+        now = datetime.now(UTC)
+        with self._access_lock:
+            ranked = []
+            for position, row in enumerate(candidates):
+                age = max(0, (now - datetime.fromisoformat(row["known"])).days)
+                relevance = 1 / (1 + position)
+                recency = 0.08 / (1 + age / 7)
+                frequency = 0.012 * log1p(self._accesses.get(row["id"], 0))
+                ranked.append((relevance + recency + frequency, position, row))
+        return [row for _, _, row in sorted(ranked, key=lambda value: (-value[0], value[1]))]
+
+    @staticmethod
+    def _original_item(row: sqlite3.Row, *, pinned: bool = False) -> dict[str, Any]:
+        return {"id": row["id"], "kind": "original", "text": row["body"], "entry": row["entry"], "branch": row["branch"],
+                "session": row["session"], "occurred_at": row["occurred"], "pinned": pinned, "privacy": row["privacy"]}
+
+    @staticmethod
+    def _add(bundle: dict[str, Any], layer: str, item: dict[str, Any], total: int, limit: int,
+             *, egress: bool) -> None:
+        if egress:
+            try:
+                item["text"] = redact_for_egress(item["text"])
+            except MemoryFailure:
+                bundle["truncated"] = True
+                return
+            for field in ("entry", "session", "branch"):
+                item.pop(field, None)
+            if item.get("slot") not in SAFE_SLOTS.get(layer, frozenset()):
+                item.pop("slot", None)
+        bundle[layer].append(item)
+        if len(encode(bundle[layer]).encode()) > limit or len(encode(bundle).encode()) > total - 1:
+            bundle[layer].pop()
+            bundle["truncated"] = True
+
+    @staticmethod
+    def _memory_candidates(db: sqlite3.Connection, expression: str, vector_ids: Sequence[str],
+                           ceiling: int) -> list[sqlite3.Row]:
+        found: dict[str, sqlite3.Row] = {}
+        if expression:
+            for row in db.execute("""SELECT m.* FROM memory_search s JOIN memories m ON m.id=s.id
+                WHERE memory_search MATCH ? AND m.state='active' AND m.privacy<=?
+                AND m.kind IN ('episode','fact','experience','insight')
+                ORDER BY rank,m.seq DESC LIMIT 32""", (expression, ceiling)):
+                found[row["id"]] = row
+        for candidate in vector_ids[:24]:
+            row = db.execute("""SELECT * FROM memories WHERE id=? AND state='active' AND privacy<=?
+                AND kind IN ('episode','fact','experience','insight')""", (candidate, ceiling)).fetchone()
+            if row is not None:
+                found.setdefault(row["id"], row)
+        # Interleave semantic candidates with lexical hits before applying the context budget.
+        fused = [key for key in vector_ids[:24] if key in found]
+        for position, key in enumerate(found):
+            if key not in fused:
+                fused.insert(min(2 * position, len(fused)), key)
+        return [row for key in fused if (row := found[key])["kind"] == "fact" or (
+            (head := Memory._head(db, row["kind"], row["slot"])) is not None and row["id"] == head["id"]
+        )][:48]
+
+    def export_views(self) -> dict[str, Path]:
+        from .views import export
+        return export(self)
+
+    def import_view(self, name: str) -> str:
+        from .views import import_file
+        return import_file(self, name)
+
+    @staticmethod
+    def view_version(items: object) -> str:
+        return hashlib.sha256(encode(items).encode()).hexdigest()

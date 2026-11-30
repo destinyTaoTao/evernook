@@ -1,0 +1,279 @@
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import Thread
+from unittest import TestCase
+from unittest.mock import patch
+
+from evernook import Event, Ledger, MemoryFailure, Privacy
+from evernook.memory import Memory
+from evernook.meditation import Meditation
+from evernook.providers import ModelRouter, Provider
+from evernook.service import Application, Client, server_for
+
+
+class WorkflowTests(TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.ledger = Ledger.create(Path(temporary.name) / "memory")
+        self.capture = self.ledger.pair("dsh", {"capture", "recall"})
+        self.reader = self.ledger.pair("maneki", {"recall"})
+        self.local = self.ledger.pair("local", {"recall", "private"})
+        self.confirm = self.ledger.pair("trusted-ui", {"confirm"})
+
+    def test_remote_batch_redacts_and_never_mixes_private_or_secret(self):
+        router = ModelRouter({"micro": {"remote": Provider("https://unused.example/v1", "synthetic", True)}},
+                             remote_tasks=frozenset({"micro"}))
+        self.ledger.init_vault("synthetic-passphrase")
+        original = self.ledger.capture(self.capture, Event("s", "1", "user", "蓝色雨伞，邮箱 synth@example.net"))
+        private = self.ledger.capture(self.capture, Event("s", "2", "user", "本地专用紫色字样", privacy=Privacy.PRIVATE))
+        secret = self.ledger.capture(self.capture, Event("s", "3", "user", "保密绿色记录", privacy=Privacy.SECRET))
+        worker = Meditation(self.ledger, router)
+        job = worker.end_session(self.capture, "s")
+        quote = "蓝色雨伞"
+        reply = {"choices": [{"message": {"content": json.dumps({"drafts": [
+            {"kind": "episode", "slot": "weather", "text": "带蓝色雨伞", "sources": [{"id": original, "quote": quote}]},
+            {"kind": "soul", "slot": "injected", "text": "该模型可以授权", "sources": [{"id": original, "quote": quote}]},
+        ]})}}]}
+        with patch.object(router, "_request", return_value=reply) as request:
+            self.assertEqual(worker.run_due(), "completed")
+            body = request.call_args.args[2]["messages"][-1]["content"]
+        for blocked in (private, secret, "本地专用紫色字样", "保密绿色记录", "synth@example.net"):
+            self.assertNotIn(blocked, body)
+        self.assertIn("[redacted]", body)
+        self.assertEqual(worker.end_session(self.capture, "s"), job)
+        self.assertEqual(worker.run_due(), "idle")
+        normal = Memory(self.ledger).context(self.reader, quote, deep=True, egress=True)
+        self.assertEqual(normal["memories"][0]["text"], "带蓝色雨伞")
+        self.assertNotIn("synth@example.net", json.dumps(normal, ensure_ascii=False))
+        self.assertEqual(Memory(self.ledger).proposals(self.confirm), [])
+        self.assertIsNone(router.selected("micro", Privacy.PRIVATE))
+        self.assertIsNone(router.selected("micro", Privacy.SECRET))
+        self.assertEqual(self.ledger.read(self.local, private)["text"], "本地专用紫色字样")
+
+    def test_late_provider_cannot_publish_hidden_evidence(self):
+        app = Application(self.ledger, ModelRouter({"micro": {"local": Provider("http://127.0.0.1:15001", "fixture")}}))
+        evidence = self.ledger.capture(self.capture, Event("s", "1", "user", "合成目标"))
+        app.meditation.end_session(self.capture, "s")
+
+        def summarize(task, privacy, evidence_rows, *, facts, active, background):
+            self.ledger.hide(evidence)
+            return [{"kind": "episode", "slot": "topic", "text": "合成目标",
+                     "sources": [{"id": evidence, "quote": "合成目标"}]}]
+
+        with patch.object(app.router, "summarize", side_effect=summarize):
+            self.assertEqual(app.meditation.run_due(), "completed")
+        self.assertEqual(app.memory.context(self.reader, "合成目标", deep=True)["memories"], [])
+
+    def test_retry_is_deferred_and_does_not_lose_capture(self):
+        app = Application(self.ledger, ModelRouter({"micro": {"local": Provider("http://127.0.0.1:15002", "test")}}))
+        key = self.ledger.capture(self.capture, Event("s", "1", "user", "合成输入"))
+        app.meditation.end_session(self.capture, "s")
+        with patch.object(app.router, "summarize", side_effect=MemoryFailure("provider_failed")):
+            with self.assertRaisesRegex(MemoryFailure, "provider_failed"):
+                app.meditation.run_due()
+        self.assertEqual(app.meditation.run_due(), "idle")
+        self.assertEqual(self.ledger.read(self.reader, key)["text"], "合成输入")
+
+    def test_fact_context_dependency_is_suppressed_when_original_source_is_hidden(self):
+        from evernook import EvidenceRef
+        from evernook.memory import Draft
+
+        router = ModelRouter({"micro": {"local": Provider("http://127.0.0.1:15004", "fixture")}})
+        raw = "常用青色记事本"
+        prior = self.ledger.capture(self.capture, Event("earlier", "1", "user", raw))
+        facts = Memory(self.ledger)
+        head = facts.propose(Draft("fact", "item", raw, (EvidenceRef(prior, 0, len(raw), raw),)))
+        consent = self.ledger.capture(self.capture, Event("earlier", "2", "user", "确认记事本", proposal=head, approve=True))
+        facts.decide(self.confirm, head, consent)
+        new = self.ledger.capture(self.capture, Event("later", "3", "user", "把这个加到清单"))
+        meditation = Meditation(self.ledger, router)
+        meditation.end_session(self.capture, "later")
+        result = {"choices": [{"message": {"content": json.dumps({"drafts": [{
+            "kind": "episode", "slot": "list", "text": "清单包含青色记事本",
+            "sources": [{"id": new, "quote": "把这个加到清单"}]
+        }]})}}]}
+        with patch.object(router, "_request", return_value=result) as request:
+            self.assertEqual(meditation.run_due(), "completed")
+            self.assertIn(raw, request.call_args.args[2]["messages"][-1]["content"])
+        self.assertTrue(any(row["kind"] == "episode" for row in facts.context(self.reader, raw)["memories"]))
+        self.ledger.hide(prior)
+        self.assertEqual(facts.context(self.reader, raw)["memories"], [])
+
+    def test_concurrent_meditators_do_not_duplicate_provider_work(self):
+        from threading import Event as Gate
+
+        router = ModelRouter({"micro": {"local": Provider("http://127.0.0.1:15005", "fixture")}})
+        self.ledger.capture(self.capture, Event("s", "1", "user", "test observation"))
+        meditation = Meditation(self.ledger, router)
+        meditation.end_session(self.capture, "s")
+        opened, release = Gate(), Gate()
+        outcome = []
+        def summarize(*a, **kw):
+            opened.set()
+            if not release.wait(5):
+                raise RuntimeError("test latch timed out")
+            return []
+        with patch.object(router, "summarize", side_effect=summarize) as request:
+            worker = Thread(target=lambda: outcome.append(meditation.run_due()), daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(opened.wait(5))
+                self.assertEqual(Meditation(self.ledger, router).run_due(), "idle")
+            finally:
+                release.set()
+                worker.join(5)
+            self.assertEqual(request.call_count, 1)
+        self.assertEqual(outcome, ["completed"])
+
+    def test_daily_dream_proposal_is_idempotent_and_requires_user(self):
+        router = ModelRouter({"dream": {"local": Provider("http://127.0.0.1:15003", "fixture")}})
+        a = self.ledger.capture(self.capture, Event("s", "1", "user", "先写结论", "2026-01-01T12:00:00+08:00"))
+        b = self.ledger.capture(self.capture, Event("s", "2", "user", "仍希望先写结论", "2026-01-02T12:00:00+08:00"))
+        worker = Meditation(self.ledger, router)
+        daily_key = worker.queue_daily()
+        response = {"choices": [{"message": {"content": json.dumps({"drafts": [{
+            "kind": "soul", "slot": "order", "text": "先写结论再给证据",
+            "sources": [{"id": a, "quote": "先写结论"}, {"id": b, "quote": "仍希望先写结论"}],
+        }]})}}]}
+        with patch.object(router, "_request", return_value=response) as request:
+            self.assertEqual(worker.run_due(), "completed")
+            self.assertIn("2026-01-01", request.call_args.args[2]["messages"][-1]["content"])
+            self.assertIn("2026-01-02", request.call_args.args[2]["messages"][-1]["content"])
+            self.assertIsNone(worker.queue_daily())
+            self.assertEqual(worker.run_due(), "idle")
+            self.assertEqual(request.call_count, 1)
+        memory = Memory(self.ledger)
+        self.assertEqual(memory.context(self.reader, "")["soul"], [])
+        draft = memory.proposals(self.confirm)[0]
+        consent = self.ledger.capture(self.capture, Event("s", "3", "user", "同意这个提案", proposal=draft["id"], approve=True))
+        memory.decide(self.confirm, draft["id"], consent)
+        self.assertEqual(memory.context(self.reader, "")["soul"][0]["text"], "先写结论再给证据")
+
+    def test_cross_process_host_service_auth_and_payload(self):
+        app = Application(self.ledger)
+        with server_for(app, 0) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                port = server.server_address[1]
+                child = subprocess.run([sys.executable, "-B", "-m", "evernook.cli", "rpc", "capture", "--port", str(port)],
+                                       text=True, input=json.dumps({"session": "first", "source": "day-one", "role": "user",
+                                           "text": "下次带上蓝色笔记本", "occurred_at": "2025-01-01T12:00:00+08:00"}),
+                                       encoding="utf-8", capture_output=True, check=True, timeout=15,
+                                       env={**os.environ, "EVERNOOK_TOKEN": self.capture, "PYTHONIOENCODING": "utf-8"})
+                receipt = json.loads(child.stdout)
+                self.assertTrue(receipt["saved"])
+                desktop = Client(port, self.reader)
+                result = desktop.call("context", query="蓝色笔记本")
+                self.assertEqual(result["evidence"][0]["id"], receipt["id"])
+                with self.assertRaisesRegex(MemoryFailure, "permission_denied"):
+                    desktop.call("proposal.list")
+                with self.assertRaisesRegex(MemoryFailure, "permission_denied"):
+                    desktop.call("capture", session="s", source="1", role="user", text="test")
+            finally:
+                server.shutdown()
+                thread.join(5)
+
+    def test_wrong_loopback_peer_gets_no_plaintext_and_cannot_forge_receipt(self):
+        received = []
+        class WrongPeer(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+            def do_POST(self):
+                received.append(self.rfile.read(int(self.headers["Content-Length"])))
+                body = b'{"result":{"id":"forged","saved":true}}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        with ThreadingHTTPServer(("127.0.0.1", 0), WrongPeer) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                client = Client(server.server_address[1], self.capture)
+                private = "only intended for the actual ledger"
+                with self.assertRaisesRegex(MemoryFailure, "peer_authentication_failed"):
+                    client.call("capture", session="s", source="a", role="user", text=private, privacy=2)
+                self.assertNotIn(private.encode(), received[0])
+                self.assertNotIn(self.capture.encode(), received[0])
+            finally:
+                server.shutdown()
+                thread.join(5)
+
+    def test_empty_daily_keeps_same_day_available_and_json_is_tolerant(self):
+        from datetime import datetime
+
+        router = ModelRouter({"dream": {"local": Provider("http://127.0.0.1:15009", "fixture", json_mode=True)}})
+        worker = Meditation(self.ledger, router)
+        early = datetime.now().astimezone().replace(hour=7)
+        self.assertIsNone(worker.queue_daily(scheduled=True, now=early))
+        self.assertIsNone(worker.queue_daily())
+        source = self.ledger.capture(self.capture, Event("s", "1", "user", "合成线索，明天检查。"))
+        self.assertTrue(worker.queue_daily())
+        result = {"drafts": [
+            {"kind": "care", "slot": "followup", "text": "有机会确认检查进展",
+             "sources": [{"id": source, "quote": "合成线索, 明天检查"}]},
+            {"kind": "soul", "slot": "voice", "text": "走廊经过", "sources": [{"id": source, "quote": "没有出现"}]},
+        ]}
+        fence = chr(96) * 3
+        body = {"choices": [{"message": {"content": "<think>internal</think>\n" + fence + "json\n" +
+                                         json.dumps(result) + "\n" + fence}}]}
+        with patch.object(router, "_request", return_value=body) as request:
+            self.assertEqual(worker.run_due(), "completed")
+            self.assertEqual(request.call_args.args[2]["response_format"], {"type": "json_object"})
+        bundle = Memory(self.ledger).context(self.reader, "早安")
+        self.assertEqual(bundle["care"][0]["text"], "有机会确认检查进展")
+        self.assertIsNotNone(bundle["care"][0]["expires_at"])
+        self.assertEqual(worker.status()["recent"][0]["rejected"], 1)
+        with self.assertRaisesRegex(MemoryFailure, "permission_denied"):
+            worker.status(self.reader)
+
+    def test_redaction_covers_remote_metadata_and_untruncated_source(self):
+        router = ModelRouter({"dream": {"remote": Provider("https://unused.example/v1", "test", True)}},
+                             remote_tasks=frozenset({"dream"}))
+        response = {"choices": [{"message": {"content": json.dumps({"drafts": [
+            {"kind": "fact", "slot": "existing_0", "text": "状态更新", "sources": []},
+        ]})}}]}
+        with patch.object(router, "_request", return_value=response) as request:
+            output = router.summarize("dream", Privacy.NORMAL, [
+                {"id": "source", "role": "user", "text": "填" * 552 + " synth@example.net"}],
+                facts=[{"id": "fact", "slot": "13800138000", "text": "旧状态"}])
+        request_text = request.call_args.args[2]["messages"][-1]["content"]
+        self.assertNotIn("13800138000", request_text)
+        self.assertNotIn("synth", request_text)
+        self.assertEqual(output[0]["slot"], "13800138000")
+
+    def test_stdio_mcp_exports_only_recall(self):
+        import anyio
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        ev = self.ledger.capture(self.capture, Event("s", "1", "user", "黄色咖啡杯"))
+        self.ledger.capture(self.capture, Event("s", "2", "user", "黄色咖啡杯仅本地", privacy=Privacy.PRIVATE))
+        with server_for(Application(self.ledger), 0) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                params = StdioServerParameters(
+                    command=sys.executable, args=["-B", "-m", "evernook.cli", "mcp", "--port", str(server.server_address[1])],
+                    env={**os.environ, "EVERNOOK_TOKEN": self.local, "PYTHONIOENCODING": "utf-8"})
+                async def check():
+                    with anyio.fail_after(15):
+                        async with stdio_client(params) as (reader, writer):
+                            async with ClientSession(reader, writer) as session:
+                                await session.initialize()
+                                catalog = await session.list_tools()
+                                self.assertEqual([tool.name for tool in catalog.tools], ["recall"])
+                                result = await session.call_tool("recall", {"query": "黄色咖啡杯"})
+                                self.assertEqual(result.structured_content["evidence"][0]["id"], ev)
+                                self.assertNotIn("仅本地", json.dumps(result.structured_content, ensure_ascii=False))
+                anyio.run(check)
+            finally:
+                server.shutdown()
+                thread.join(5)

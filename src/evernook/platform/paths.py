@@ -55,8 +55,8 @@ def provision_private_directory(root: Path) -> None:
 
 def verify_private_directory(root: Path, *, extra_files: tuple[Path, ...] = ()) -> None:
     """Inspect fresh DACLs before loading secrets; never repair existing grants."""
-    journals = (root / "memory.sqlite3-wal", root / "memory.sqlite3-shm")
-    paths = [root, *(root / name for name in ("runtime.json", "client.json", "idempotency.key", "memory.sqlite3")),
+    journals = (root / "evernook.sqlite3-wal", root / "evernook.sqlite3-shm")
+    paths = [root, *(root / name for name in ("evernook.sqlite3",)),
              *journals]
     for path in extra_files:
         resolved = external(path)

@@ -1,0 +1,290 @@
+"""SQLite authority for evidence, capture identity and the single sealed vault."""
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import asdict
+import hashlib
+import hmac
+from importlib.resources import files
+import json
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+from typing import Any
+from uuid import uuid4
+
+from .lexical import index_terms
+from .models import Event, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
+from .platform.paths import external, provision_private_directory, verify_private_directory
+from .safety import credential_signal, stream_safe_prefix
+from .wire import shared_key
+
+LIMIT = 64 * 1024
+SCOPES = frozenset({"capture", "recall", "private", "confirm", "private_confirm"})
+DATABASE = "evernook.sqlite3"
+
+
+class Ledger:
+    def __init__(self, root: Path):
+        self.root = external(root)
+        self.path = self.root / DATABASE
+        if not self.path.is_file():
+            raise MemoryFailure("unsupported_layout")
+        verify_private_directory(self.root, extra_files=(self.path,))
+        with self.transaction() as db:
+            try:
+                row = db.execute("SELECT identity FROM ledger").fetchone()
+                if (db.execute("PRAGMA user_version").fetchone()[0] != 1
+                        or db.execute("PRAGMA application_id").fetchone()[0] != 0x45564e4b or row is None):
+                    raise MemoryFailure("unsupported_layout")
+                self.identity = str(row[0])
+            except sqlite3.DatabaseError:
+                raise MemoryFailure("unsupported_layout") from None
+
+    def ensure_tables(self, tables: dict[str, str]) -> None:
+        with self.transaction() as db:
+            present = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        missing = tables.keys() - present
+        if missing:
+            with self.transaction(write=True) as db:
+                for name in sorted(missing):
+                    db.execute(tables[name])
+
+    @classmethod
+    def create(cls, root: Path) -> "Ledger":
+        root = external(root)
+        provision_private_directory(root)
+        db = sqlite3.connect(root / DATABASE)
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript(files("evernook").joinpath("schema.sql").read_text(encoding="utf-8"))
+            db.execute("INSERT INTO ledger VALUES (?,?)", (uuid4().hex, secrets.token_bytes(32)))
+            db.commit()
+        finally:
+            db.close()
+        return cls(root)
+
+    @contextmanager
+    def transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+        # rw mode refuses a missing file rather than silently switching to an empty ledger.
+        db = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=5, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("PRAGMA secure_delete=ON")
+            if write:
+                db.execute("PRAGMA synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield db
+            db.commit()
+        finally:
+            db.close()
+
+    def pair(self, entry: str, scopes: set[str]) -> str:
+        identifier(entry)
+        if not scopes or not scopes <= SCOPES:
+            raise MemoryFailure("invalid_scopes")
+        if "private" in scopes and "recall" not in scopes:
+            raise MemoryFailure("invalid_scopes")
+        if scopes & {"confirm", "private_confirm"} and scopes not in ({"confirm"}, {"private_confirm"}):
+            raise MemoryFailure("confirmation_identity_required")
+        if scopes == {"private_confirm"}:
+            scopes = {"confirm", "private_confirm"}
+        token = secrets.token_urlsafe(32)
+        with self.transaction(write=True) as db:
+            db.execute("INSERT INTO clients VALUES (?,?,?,?) ON CONFLICT(entry) DO UPDATE SET "
+                       "token_hash=excluded.token_hash, scopes=excluded.scopes, rpc_key=excluded.rpc_key",
+                       (self._token_hash(token), entry, encode(sorted(scopes)), shared_key(token)))
+        return token
+
+    @staticmethod
+    def _token_hash(token: str) -> bytes:
+        return hashlib.sha256(bounded_text(token, 128).encode()).digest()
+
+    def authorize(self, db: sqlite3.Connection, token: str, scope: str) -> tuple[str, frozenset[str]]:
+        record = db.execute("SELECT entry,scopes FROM clients WHERE token_hash=?", (self._token_hash(token),)).fetchone()
+        scopes = frozenset(json.loads(record["scopes"])) if record else frozenset()
+        if scope not in scopes:
+            raise MemoryFailure("permission_denied")
+        return str(record["entry"]), scopes
+
+    @staticmethod
+    def _fingerprint(db: sqlite3.Connection, value: object) -> bytes:
+        key = db.execute("SELECT fingerprint_key FROM ledger").fetchone()[0]
+        return hmac.digest(key, encode(value).encode(), "sha256")
+
+    def capture(self, token: str, event: Event) -> str:
+        identifier(event.session)
+        identifier(event.branch)
+        identifier(event.source)
+        text = bounded_text(event.text, LIMIT)
+        if event.role not in {"user", "assistant", "tool"} or type(event.privacy) is not Privacy or type(event.stream) is not bool:
+            raise MemoryFailure("invalid_event")
+        occurred = timestamp(event.occurred_at) if event.occurred_at is not None else None
+        privacy = Privacy.SECRET if credential_signal(text) else event.privacy
+        if event.proposal is not None:
+            identifier(event.proposal)
+            if event.role != "user" or type(event.approve) is not bool or privacy == Privacy.SECRET:
+                raise MemoryFailure("invalid_confirmation")
+        elif event.approve is not None:
+            raise MemoryFailure("invalid_confirmation")
+        with self.transaction(write=True) as db:
+            entry, _ = self.authorize(db, token, "capture")
+            source = (entry, event.session, event.branch, event.source)
+            if db.execute("SELECT 1 FROM purged_sources WHERE entry=? AND session=? AND branch=? AND source=?", source).fetchone():
+                raise MemoryFailure("source_deleted")
+            details = {**asdict(event), "occurred_at": occurred, "privacy": int(privacy)}
+            if privacy == Privacy.SECRET:
+                # The ledger stores a token verifier, never the key used to test guesses for a secret receipt.
+                fingerprint = hmac.digest(token.encode(), b"evernook secret receipt\0" + encode(details).encode(), "sha256")
+            else:
+                fingerprint = self._fingerprint(db, details)
+            earlier = db.execute("SELECT id,fingerprint FROM evidence WHERE entry=? AND session=? AND branch=? AND source=?",
+                                 source).fetchone()
+            if earlier:
+                if not hmac.compare_digest(earlier["fingerprint"], fingerprint):
+                    raise MemoryFailure("source_conflict")
+                return str(earlier["id"])
+            chunks = db.execute("SELECT body,finished FROM stream_chunks WHERE entry=? AND session=? AND branch=? "
+                                "AND source=? ORDER BY part", source).fetchall()
+            if chunks or event.stream:
+                if (not event.stream or not chunks or not chunks[-1]["finished"] or privacy != Privacy.NORMAL
+                        or event.role != "assistant" or "".join(row["body"] for row in chunks) != text):
+                    raise MemoryFailure("stream_conflict")
+            event_id, now = uuid4().hex, timestamp()
+            db.execute("INSERT INTO evidence VALUES (?,?,?,?,?,?,?,?,?,?,?,0)",
+                       (event_id, *source, event.role, occurred or now, now, int(privacy),
+                        None if privacy == Privacy.SECRET else text, fingerprint))
+            if privacy == Privacy.SECRET:
+                from .vault import seal
+                seal(db, event_id, text)
+            elif event.proposal is not None:
+                db.execute("INSERT INTO approval_intents VALUES (?,?,?)",
+                           (event_id, event.proposal, int(bool(event.approve))))
+            else:
+                db.execute("INSERT INTO original_search VALUES (?,?)", (event_id, index_terms(text)))
+                from .meditation import schedule_micro
+                schedule_micro(db, entry, event.session, event.branch, now, idle=True)
+        return event_id
+
+    def append_stream(self, token: str, session: str, source: str, part: int, text: str, *,
+                      carry: str = "", final: bool = True, branch: str = "main") -> str:
+        identifier(session)
+        identifier(source)
+        identifier(branch)
+        bounded_text(text, LIMIT, empty=True)
+        bounded_text(carry, LIMIT, empty=True)
+        if type(part) is not int or not 0 <= part < 1024 or type(final) is not bool:
+            raise MemoryFailure("invalid_stream_part")
+        combined = bounded_text(carry + text, LIMIT, empty=True)
+        with self.transaction(write=True) as db:
+            entry, _ = self.authorize(db, token, "capture")
+            key = (entry, session, branch, source)
+            if db.execute("SELECT 1 FROM purged_sources WHERE entry=? AND session=? AND branch=? AND source=?", key).fetchone():
+                raise MemoryFailure("source_deleted")
+            fingerprint = self._fingerprint(db, [carry, text, final])
+            old = db.execute("SELECT body,fingerprint FROM stream_chunks WHERE entry=? AND session=? AND branch=? AND source=? AND part=?",
+                             (*key, part)).fetchone()
+            if old:
+                if not hmac.compare_digest(old["fingerprint"], fingerprint):
+                    raise MemoryFailure("source_conflict")
+                return str(old["body"])
+            if db.execute("SELECT 1 FROM evidence WHERE entry=? AND session=? AND branch=? AND source=?", key).fetchone():
+                raise MemoryFailure("stream_conflict")
+            previous = db.execute("SELECT part,finished,hold FROM stream_chunks WHERE entry=? AND session=? AND branch=? "
+                                  "AND source=? ORDER BY part DESC LIMIT 1", key).fetchone()
+            if previous is None:
+                if part or carry:
+                    raise MemoryFailure("stream_order")
+            elif previous["finished"] or previous["part"] + 1 != part or not hmac.compare_digest(
+                    previous["hold"], self._fingerprint(db, carry)):
+                raise MemoryFailure("stream_order")
+            if credential_signal(combined):
+                raise MemoryFailure("secret_stream_rejected")
+            cut = stream_safe_prefix(combined, complete=final)
+            released, held = combined[:cut], combined[cut:]
+            size = db.execute("SELECT coalesce(sum(length(CAST(body AS BLOB))),0) FROM stream_chunks "
+                              "WHERE entry=? AND session=? AND branch=? AND source=?", key).fetchone()[0]
+            if size + len(combined.encode()) > LIMIT:
+                raise MemoryFailure("invalid_text")
+            db.execute("INSERT INTO stream_chunks VALUES (?,?,?,?,?,?,?,?,?)",
+                       (*key, part, released, fingerprint, self._fingerprint(db, held), int(final)))
+            return released
+
+    def read_stream(self, token: str, session: str, source: str, *, branch: str = "main") -> list[str]:
+        with self.transaction() as db:
+            entry, _ = self.authorize(db, token, "capture")
+            key = (entry, identifier(session), identifier(branch), identifier(source))
+            if db.execute("SELECT 1 FROM evidence WHERE entry=? AND session=? AND branch=? AND source=? AND hidden=1",
+                          key).fetchone():
+                raise MemoryFailure("not_found")
+            return [str(row[0]) for row in db.execute("SELECT body FROM stream_chunks WHERE entry=? AND session=? "
+                    "AND branch=? AND source=? ORDER BY part", key)]
+
+    def read(self, token: str, evidence: str) -> dict[str, Any]:
+        with self.transaction() as db:
+            _, scopes = self.authorize(db, token, "recall")
+            row = db.execute("SELECT id,entry,session,branch,source,role,occurred,recorded,privacy,body AS text "
+                             "FROM evidence WHERE id=? AND hidden=0 AND privacy<=?",
+                             (identifier(evidence), int("private" in scopes))).fetchone()
+            if row is None:
+                raise MemoryFailure("not_found")
+            return dict(row)
+
+    def pin(self, token: str, evidence: str) -> None:
+        with self.transaction(write=True) as db:
+            entry, _ = self.authorize(db, token, "capture")
+            if not db.execute("""SELECT 1 FROM evidence WHERE id=? AND entry=? AND role='user' AND hidden=0 AND privacy<2
+                              AND NOT EXISTS (SELECT 1 FROM approval_intents WHERE approval_intents.evidence=evidence.id)""",
+                              (identifier(evidence), entry)).fetchone():
+                raise MemoryFailure("not_found")
+            db.execute("INSERT OR IGNORE INTO pins VALUES (?)", (evidence,))
+
+    def hide(self, evidence: str, *, purge: bool = False) -> None:
+        """Trusted local operation. External copies are governed by their owners."""
+        with self.transaction(write=True) as db:
+            row = db.execute("SELECT entry,session,branch,source FROM evidence WHERE id=?", (identifier(evidence),)).fetchone()
+            if row is None:
+                raise MemoryFailure("not_found")
+            db.execute("INSERT INTO controls VALUES (?,?,?,?)",
+                       (uuid4().hex, "purge" if purge else "hide", evidence, timestamp()))
+            db.execute("DELETE FROM original_search WHERE id=?", (evidence,))
+            affected = """WITH RECURSIVE affected(id) AS (
+                SELECT memory FROM refs WHERE evidence=?
+                UNION SELECT memory FROM memory_basis WHERE evidence=?
+                UNION SELECT id FROM memories WHERE approval=?
+                UNION SELECT m.id FROM memories m JOIN affected a ON m.target=a.id
+            ) """
+            if purge:
+                db.execute(affected + """INSERT INTO fact_blocks
+                    SELECT m.slot,m.valid,m.decided,m.seq FROM memories m JOIN affected a ON a.id=m.id
+                    WHERE m.kind='fact' AND m.state='active'""", (evidence, evidence, evidence))
+                db.execute(affected + """INSERT INTO memory_blocks
+                    SELECT m.kind,m.slot,m.seq FROM memories m JOIN affected a ON a.id=m.id
+                    WHERE m.state='active' AND m.seq=(SELECT max(seq) FROM memories
+                      WHERE kind=m.kind AND slot=m.slot AND state='active')
+                    ON CONFLICT(kind,slot) DO UPDATE SET cutoff=max(cutoff,excluded.cutoff)""", (evidence, evidence, evidence))
+                db.execute("INSERT INTO purged_sources VALUES (?,?,?,?)", tuple(row))
+                db.execute("DELETE FROM stream_chunks WHERE entry=? AND session=? AND branch=? AND source=?", tuple(row))
+                db.execute(affected + "DELETE FROM memory_search WHERE id IN (SELECT id FROM affected)",
+                           (evidence, evidence, evidence))
+                db.execute(affected + "DELETE FROM memories WHERE id IN (SELECT id FROM affected)",
+                           (evidence, evidence, evidence))
+                db.execute("DELETE FROM evidence WHERE id=?", (evidence,))
+                # Derived files share the ledger's purge lock with index publication.
+                for candidate in self.root.glob("ann-*.usearch"):
+                    if re.fullmatch(r"ann-[0-9a-f]{64}\.usearch", candidate.name):
+                        candidate.unlink()
+            else:
+                db.execute("UPDATE evidence SET hidden=1 WHERE id=?", (evidence,))
+
+    def init_vault(self, passphrase: str) -> None:
+        from .vault import initialize
+        with self.transaction(write=True) as db:
+            initialize(db, passphrase)
+
+    def reveal(self, evidence: str, passphrase: str) -> str:
+        from .vault import reveal
+        with self.transaction() as db:
+            return reveal(db, identifier(evidence), passphrase)
