@@ -15,7 +15,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 from .ledger import Ledger
 from .meditation import Meditation
 from .memory import DEFAULT_BUDGET, Memory
-from .models import Event, MemoryFailure, Privacy, bounded_text, encode
+from .models import Event, MemoryFailure, Privacy, bounded_text, encode, identifier
 from .providers import ModelRouter, NoRedirect
 from .safety import credential_signal
 from .vector import VectorSearch
@@ -33,12 +33,15 @@ class Application:
         self.vectors = VectorSearch(ledger, self.router)
 
     def context(self, token: str, query: str, *, budget: int = DEFAULT_BUDGET, deep: bool = False,
-                egress: bool = True, remote_embedding: bool = False) -> dict[str, Any]:
+                egress: bool = True, remote_embedding: bool = False,
+                exclude_evidence: str | None = None) -> dict[str, Any]:
         bounded_text(query, 4096, empty=True)
         if type(egress) is not bool or (egress and credential_signal(query)):
             raise MemoryFailure("unsafe_query")
         if type(remote_embedding) is not bool or (remote_embedding and not egress):
             raise MemoryFailure("invalid_remote_embedding")
+        if exclude_evidence is not None:
+            identifier(exclude_evidence)
         with self.ledger.transaction() as db:
             _, scopes = self.ledger.authorize(db, token, "recall")
         # A query from an explicitly local-only request must never use a remote provider.
@@ -47,7 +50,8 @@ class Application:
         vector_ids = (self.vectors.search(query, private=not egress and "private" in scopes,
                                           allow_remote=remote_embedding)
                       if not credential_signal(query) else [])
-        return self.memory.context(token, query, budget=budget, deep=deep, vector_ids=vector_ids, egress=egress)
+        return self.memory.context(token, query, budget=budget, deep=deep, vector_ids=vector_ids, egress=egress,
+                                   exclude_evidence=exclude_evidence)
 
     def capture(self, token: str, **payload: Any) -> dict[str, Any]:
         tier = payload.get("privacy", 0)

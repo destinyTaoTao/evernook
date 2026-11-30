@@ -14,14 +14,14 @@ EverNook 服务在固定环回地址上运行。每个宿主使用独立令牌�
 | stream.read | session、source，可选 branch | capture |
 | session.end | session，可选 branch | capture |
 | pin | evidence，来自当前入口的用户原话 ID | capture |
-| context | query，可选 budget、deep、egress、remote_embedding | recall |
+| context | query，可选 budget、deep、egress、remote_embedding、exclude_evidence | recall |
 | status | 无，返回近期任务状态与计数 | 独立 confirm 或 private_confirm |
 | evidence | evidence | recall。本地读取 Private 需要 private |
 | fact | slot，可选 valid_at、known_at | recall |
 | proposal.list | 无 | 独立 confirm。私密提案使用独立 private_confirm |
 | proposal.decide | memory_id、approval_id，可选 accept | 独立 confirm。私密提案使用独立 private_confirm |
 
-session 和 source 使用宿主稳定 ID。跨运行重试时保留 branch 和原始参数。occurred_at 是带时区 ISO 8601。未填写时保存时间用作发生时间。privacy 为 0（Normal）、1（Private）或 2（Secret）。Secret 默认拒收，须先在可信本机初始化保险库。
+session 和 source 使用宿主稳定 ID。跨运行重试时保留 branch 和原始参数。occurred_at 是带时区 ISO 8601。未填写时保存时间用作发生时间。privacy 为 0（Normal）、1（Private）或 2（Secret）。Secret 默认拒收，须先在可信本机初始化保险库。宿主已保存本轮问题时，可将其回执 ID 作为 exclude_evidence。上下文跳过这条原文和依赖它的派生记忆，版本、确认与撤回仍按当前账本状态判断。
 
 ### dsh Headless 文本试用
 

@@ -78,15 +78,16 @@ class Memory:
         return privacy, roles
 
     @staticmethod
-    def _visible(db: sqlite3.Connection, row: sqlite3.Row, ceiling: int) -> bool:
+    def _visible(db: sqlite3.Connection, row: sqlite3.Row, ceiling: int, exclude_evidence: str | None = None) -> bool:
         if row["privacy"] > ceiling:
             return False
         return db.execute("""SELECT 1 FROM refs r JOIN evidence e ON e.id=r.evidence
-            WHERE r.memory=? AND (e.hidden=1 OR e.privacy>?)
+            WHERE r.memory=? AND (e.hidden=1 OR e.privacy>? OR e.id=?)
             UNION ALL SELECT 1 FROM memory_basis b JOIN evidence e ON e.id=b.evidence
-            WHERE b.memory=? AND (e.hidden=1 OR e.privacy>?)
-            UNION ALL SELECT 1 FROM evidence WHERE id=? AND (hidden=1 OR privacy>?) LIMIT 1""",
-            (row["id"], ceiling, row["id"], ceiling, row["approval"], ceiling)).fetchone() is None
+            WHERE b.memory=? AND (e.hidden=1 OR e.privacy>? OR e.id=?)
+            UNION ALL SELECT 1 FROM evidence WHERE id=? AND (hidden=1 OR privacy>? OR id=?) LIMIT 1""",
+            (row["id"], ceiling, exclude_evidence, row["id"], ceiling, exclude_evidence,
+             row["approval"], ceiling, exclude_evidence)).fetchone() is None
 
     @staticmethod
     def _index(db: sqlite3.Connection, memory_id: str, text: str) -> None:
@@ -266,7 +267,8 @@ class Memory:
                 "valid_at": row["valid"], "known_at": row["decided"], "expires_at": row["expires"],
                 "action": row["action"], "privacy": row["privacy"], "sources": sources}
 
-    def _current(self, db: sqlite3.Connection, kind: str, now: str, ceiling: int) -> list[sqlite3.Row]:
+    def _current(self, db: sqlite3.Connection, kind: str, now: str, ceiling: int,
+                 exclude_evidence: str | None = None) -> list[sqlite3.Row]:
         rows = db.execute("""SELECT a.* FROM memories a WHERE kind=? AND state='active'
             AND (expires IS NULL OR expires>?) AND seq=(SELECT max(b.seq) FROM memories b
             WHERE b.kind=a.kind AND b.slot=a.slot AND b.state='active') ORDER BY seq DESC LIMIT 40""",
@@ -274,7 +276,7 @@ class Memory:
         blocked = {row["slot"]: row["cutoff"] for row in db.execute(
             "SELECT slot,cutoff FROM memory_blocks WHERE kind=?", (kind,))}
         return [r for r in rows if r["body"] and r["action"] != "close" and r["seq"] > blocked.get(r["slot"], 0)
-                and self._visible(db, r, ceiling) and (kind != "user" or not db.execute(
+                and self._visible(db, r, ceiling, exclude_evidence) and (kind != "user" or not db.execute(
             """SELECT 1 FROM memories WHERE kind='user' AND slot=? AND state='pending' AND base=?
             AND body<>? AND privacy<=? AND NOT EXISTS (
                 SELECT 1 FROM refs x JOIN evidence e ON e.id=x.evidence WHERE x.memory=memories.id AND e.hidden=1
@@ -282,7 +284,8 @@ class Memory:
             ) LIMIT 1""", (r["slot"], r["id"], r["body"], ceiling)).fetchone())]
 
     def context(self, token: str, query: str, *, budget: int = DEFAULT_BUDGET, deep: bool = False,
-                vector_ids: Sequence[str] = (), egress: bool = False) -> dict[str, Any]:
+                vector_ids: Sequence[str] = (), egress: bool = False,
+                exclude_evidence: str | None = None) -> dict[str, Any]:
         bounded_text(query, 4096, empty=True)
         if type(budget) is not int or not 512 <= budget <= 65536 or type(deep) is not bool:
             raise MemoryFailure("invalid_budget")
@@ -298,22 +301,22 @@ class Memory:
             ceiling = int("private" in scopes and not egress)
             for layer in ("soul", "user", "active"):
                 limit = budget // (3 if layer == "soul" else 4)
-                rows = self._current(db, layer, now, ceiling)
+                rows = self._current(db, layer, now, ceiling, exclude_evidence)
                 for row in rows:
                     self._add(bundle, layer, self._item(db, row), budget, limit, egress=egress)
             recent = timestamp((datetime.now(UTC) - timedelta(days=2)).isoformat())
-            care = [row for row in self._current(db, "care", now, ceiling) if row["known"] >= recent]
+            care = [row for row in self._current(db, "care", now, ceiling, exclude_evidence) if row["known"] >= recent]
             for row in care[:3]:
                 self._add(bundle, "care", self._item(db, row), budget, budget // 8, egress=egress)
             pinned = db.execute("""SELECT e.id,e.body,e.entry,e.session,e.branch,e.occurred,e.privacy FROM evidence e
-                JOIN pins p ON p.id=e.id WHERE e.hidden=0 AND e.privacy<=? ORDER BY e.recorded DESC LIMIT 8""",
-                (ceiling,)).fetchall()
+                JOIN pins p ON p.id=e.id WHERE e.hidden=0 AND e.privacy<=? AND e.id IS NOT ?
+                ORDER BY e.recorded DESC LIMIT 8""", (ceiling, exclude_evidence)).fetchall()
             for row in pinned:
                 self._add(bundle, "evidence", self._original_item(row, pinned=True), budget, min(budget // 4, 2048),
                           egress=egress)
             candidates = self._memory_candidates(db, expression, vector_ids, ceiling)
             for row in self._rank(db, candidates):
-                if not self._visible(db, row, ceiling) or (row["expires"] and row["expires"] <= now):
+                if not self._visible(db, row, ceiling, exclude_evidence) or (row["expires"] and row["expires"] <= now):
                     continue
                 if row["kind"] == "fact":
                     current = self._fact(db, row["slot"], now, now, ceiling)
@@ -323,7 +326,8 @@ class Memory:
             if expression and (deep or len(bundle["memories"]) < 2):
                 found = db.execute("""SELECT e.id,e.body,e.entry,e.session,e.branch,e.occurred,e.privacy FROM original_search s
                    JOIN evidence e ON e.id=s.id WHERE original_search MATCH ? AND e.hidden=0 AND e.privacy<=?
-                   ORDER BY rank,e.recorded DESC LIMIT 12""", (expression, ceiling)).fetchall()
+                   AND e.id IS NOT ? ORDER BY rank,e.recorded DESC LIMIT 12""",
+                   (expression, ceiling, exclude_evidence)).fetchall()
                 skip = {item["id"] for item in bundle["evidence"]}
                 for row in found:
                     if row["id"] not in skip:
