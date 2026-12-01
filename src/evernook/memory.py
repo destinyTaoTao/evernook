@@ -223,6 +223,15 @@ class Memory:
         db.executemany("INSERT INTO memory_basis VALUES (?,?)", [(memory_id, evidence) for evidence in sorted(basis)])
         if draft.kind in ACTION_KINDS:
             _link_citations(db, item=memory_id)
+            if materialize and len(draft.refs) == 1:
+                # Reprocessing the same literal request in a later job must retain its fact dependencies.
+                ref = draft.refs[0]
+                db.execute("""INSERT OR IGNORE INTO action_facts
+                    SELECT ?,d.fact FROM refs r JOIN memories m ON m.id=r.memory
+                    JOIN action_facts d ON d.item=m.id
+                    WHERE r.evidence=? AND r.start=? AND r.end=? AND m.state='active'
+                    AND m.kind IN ('active','care') AND m.privacy<=? AND m.body=? AND m.id<>?""",
+                           (memory_id, ref.id, ref.start, ref.end, int(privacy), body, memory_id))
             db.executemany("INSERT OR IGNORE INTO action_facts VALUES (?,?)",
                            [(memory_id, fact) for fact in draft.fact_versions])
             if materialize and not draft.review_required and self._literal_action(db, memory_id, draft.action, body):

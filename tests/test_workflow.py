@@ -17,6 +17,32 @@ from evernook.service import Application, Client, server_for
 
 
 class WorkflowTests(TestCase):
+    def test_model_revision_can_repeat_its_target_in_fact_versions(self):
+        from evernook import EvidenceRef
+        from evernook.memory import Draft
+
+        router = ModelRouter({"micro": {"remote": Provider("https://unused.example/v1", "fixture", True)}},
+                             remote_tasks=frozenset({"micro"}))
+        worker = Meditation(self.ledger, router)
+        old = "周末活动的集合地点是东门。"
+        source = self.ledger.capture(self.capture, Event("place", "1", "user", old))
+        fact = worker.memory.propose(Draft("fact", "gate", old, (EvidenceRef(source, 0, len(old), old),)))
+        worker.memory.owner_decide(fact, accept=True)
+        new = "周末活动从现在起改到西门集合"
+        source = self.ledger.capture(self.capture, Event("move", "1", "user", new))
+        worker.end_session(self.capture, "move")
+        revision = {"kind": "fact", "slot": "existing_0", "text": new, "sources": [{"id": source, "quote": new}],
+                    "action": "change", "target": fact, "fact_versions": [fact]}
+        invalid = {**revision, "fact_versions": ["unrelated"]}
+        reply = {"choices": [{"message": {"content": json.dumps({"drafts": [invalid, revision]})}}]}
+        with patch.object(router, "_request", return_value=reply):
+            self.assertEqual(worker.run_due(), "completed")
+        proposal, = worker.memory.proposals(self.confirm)
+        self.assertEqual((proposal["slot"], proposal["action"], proposal["text"]), ("gate", "change", new))
+        self.assertEqual(worker.memory.fact(self.reader, "gate")["id"], fact)
+        worker.memory.owner_decide(proposal["id"], accept=True)
+        self.assertEqual(worker.memory.fact(self.reader, "gate")["id"], proposal["id"])
+
     def test_model_actions_must_account_for_fact_heads_from_other_turns(self):
         from evernook import EvidenceRef
         from evernook.memory import Draft
@@ -47,6 +73,15 @@ class WorkflowTests(TestCase):
                                                 action="correct", target=fact))
         worker.memory.owner_decide(correction, accept=True)
         self.assertEqual([row["text"] for row in worker.memory.context(self.reader, "")["active"]], [drafts[2]["text"]])
+        # Daily consolidation can quote both old requests verbatim while declaring no dependencies.
+        dream = ModelRouter({"dream": {"local": Provider("http://127.0.0.1:19001", "fixture")}})
+        nightly = Meditation(self.ledger, dream)
+        self.assertTrue(nightly.queue_daily())
+        with patch.object(dream, "summarize", return_value=[
+                {**draft, "kind": "care", "fact_versions": []} for draft in drafts[1:]]):
+            self.assertEqual(nightly.run_due(), "completed")
+        care = nightly.memory.context(self.reader, "")["care"]
+        self.assertEqual([row["text"] for row in care], [drafts[2]["text"]])
 
     def test_negated_user_request_cannot_be_materialized_as_a_positive_action(self):
         router = ModelRouter({"micro": {"local": Provider("http://127.0.0.1:19001", "fixture")}})

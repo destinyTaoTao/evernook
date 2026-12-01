@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -11,6 +12,37 @@ from evernook.service import Application, Client, server_for
 
 
 class DshTurnTests(TestCase):
+    def test_current_only_answer_excludes_history_while_originals_remain_available(self):
+        with TemporaryDirectory() as temporary:
+            ledger = Ledger.create(Path(temporary) / "memory")
+            token = ledger.pair("dsh", {"capture", "recall"})
+            app = Application(ledger)
+            old, new = "集合地点是东门", "集合地点改为西门"
+            first = ledger.capture(token, Event("old", "1", "user", old))
+            second = ledger.capture(token, Event("new", "1", "user", new))
+            head = app.memory.propose(Draft("fact", "gate", old, (EvidenceRef(first, 0, len(old), old),)))
+            app.memory.owner_decide(head, accept=True)
+            change = app.memory.propose(Draft("fact", "gate", new, (EvidenceRef(second, 0, len(new), new),),
+                                              action="change", target=head))
+            app.memory.owner_decide(change, accept=True)
+            ledger.pin(token, first)
+            model = Mock(return_value="西门")
+            with server_for(app, 0) as server:
+                thread = Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    client = Client(server.server_address[1], token)
+                    run_turn(client, "s", "now", "请只列当前有效的集合地点", model)
+                    current = json.loads(model.call_args.args[0].split("\n", 1)[1])["memory"]
+                    self.assertEqual([row["text"] for row in current["memories"]], [new])
+                    self.assertNotIn(old, str(current))
+                    run_turn(client, "s", "history", "之前的集合地点是哪儿？请给原话", model)
+                    history = json.loads(model.call_args.args[0].split("\n", 1)[1])["memory"]
+                    self.assertIn(first, {row["id"] for row in history["evidence"]})
+                finally:
+                    server.shutdown()
+                    thread.join()
+
     def test_retry_after_model_failure_does_not_recall_current_question(self):
         with TemporaryDirectory() as temporary:
             ledger = Ledger.create(Path(temporary) / "memory")

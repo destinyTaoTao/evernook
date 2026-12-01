@@ -1,16 +1,16 @@
-# EverNook 0.2.0rc1 试用
+# EverNook 0.2.0rc2 试用
 
 本次试用覆盖 Windows 上的本机记忆服务、独立宿主共享记忆和 dsh Headless 单轮文本。使用新的本机 NTFS 目录。Maneki 实装、dsh Web/TUI 和两周日用仍待验收。
 
 ## 安装并启动本机服务
 
-在 PowerShell 7 中确认 `python --version` 输出 3.14.x。从 GitHub Releases 下载 `evernook-0.2.0rc1-py3-none-any.whl` 和 `SHA256SUMS`，用 `Get-FileHash` 核对 wheel。进入下载目录运行以下命令。第一段安装需要获取 Python 依赖，服务随后可以离线运行。
+在 PowerShell 7 中确认 `python --version` 输出 3.14.x。从 GitHub Releases 下载 `evernook-0.2.0rc2-py3-none-any.whl` 和 `SHA256SUMS`，用 `Get-FileHash` 核对 wheel。进入下载目录运行以下命令。第一段安装需要获取 Python 依赖，服务随后可以离线运行。
 
 ~~~powershell
 $trial = Join-Path $env:LOCALAPPDATA 'EverNookTrial'
 $memoryRoot = Join-Path $trial 'memory'
 python -m venv (Join-Path $trial 'venv')
-& (Join-Path $trial 'venv/Scripts/python.exe') -m pip install .\evernook-0.2.0rc1-py3-none-any.whl
+& (Join-Path $trial 'venv/Scripts/python.exe') -m pip install .\evernook-0.2.0rc2-py3-none-any.whl
 $evernook = Join-Path $trial 'venv/Scripts/evernook.exe'
 & $evernook init $memoryRoot
 & $evernook serve $memoryRoot --port 18764
@@ -59,8 +59,9 @@ $question | & $evernook dsh-turn --dsh-entry $entry --port 18764 pilot turn-1
 
 ## 候选验证记录
 
-- Windows、Python 3.14.4、PowerShell 7.6.9。独立 wheel 安装包含可选 MCP 和 ANN，32 项测试通过，`pip check` 无依赖冲突，源码严格类型检查覆盖 20 个文件。
-- 从仓库外运行安装后的 CLI，用中文合成消息核对了跨身份读取、同源重投、服务进程重启、撤回与三份 Markdown 投影。
-- 两个独立账本分别运行真实 dsh 召回开关对照。关闭时答“未知”，开启时答出另一宿主前一日保存的合成编号。两组都核对了答复回执和重放。安装包也通过了真实 DeepSeek 的 20 条合成消息沉淀、每日任务及显式确认验证。
+- rc2 在 Windows、Python 3.14.4 上独立安装 wheel（含可选 MCP 和 ANN）。40 项测试通过，环境依赖检查通过，严格类型检查覆盖 20 个源文件。
+- rc2 使用三个独立合成账本，分别运行真实 DeepSeek 会话沉淀、每日沉淀和 dsh Headless 问答。“这周不用提醒我买纸盒”未产生待办或关怀提醒，答复保留了否定意思。
+- 两组地点场景都先验证“到东门集合”和“买票”两条提醒已经生效，再由账本所有者确认“原先说错了”或“现在改到西门”的事实提案。每日沉淀后，当前视图和 dsh 的当前事项只保留买票，回答的地点为西门。原话仍可单独查证。仓库内可用安装 wheel 的解释器运行 `scripts/smoke_reminders.py`，依次传入 dsh 入口路径和 `negation`、`correction` 或 `change`。每组都会调用计费模型。
+- rc1 已验证安装后的 CLI 跨身份读取、同源重投、进程重启、撤回与三份 Markdown 投影。真实 dsh 的跨日召回开关对照和同轮重放，以及真实 DeepSeek 的 20 条合成消息沉淀，也在 rc1 完成。
 
 真实模型验证使用预设合成输入。更广的中文问答质量、实际桌宠接入和日用稳定性仍需验收。[测试范围与既有本机测量](current-architecture.md)

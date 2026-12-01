@@ -318,6 +318,11 @@ class Meditation:
                 if (not isinstance(versions, list) or len(versions) > 12
                         or any(not isinstance(version, str) or version not in fact_ids for version in versions)):
                     continue
+                # Some providers repeat a revision's target as its sole dependency.
+                # The ledger tracks that relationship through target on fact revisions.
+                if (kind == "fact" and item.get("action") in ("change", "correct", "dispute", "retract")
+                        and versions == [item.get("target")]):
+                    versions = []
                 draft = Draft(kind, slot, item["text"], tuple(refs), item.get("action", "assert"),
                               item.get("target"), item.get("valid_at"), item.get("expires_at"), tuple(versions),
                               review_required=kind in ACTION_KINDS and bool(fact_ids) and "fact_versions" not in item)
