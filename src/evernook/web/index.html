@@ -2,41 +2,51 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>记忆观察 · EverNook 忆栖</title>
+  <title>记忆观察台 · EverNook 忆栖</title>
   <link rel="stylesheet" href="/watch.css"><script defer src="/watch.js"></script>
 </head>
 <body>
-  <header><div class="brand"><span class="mark" aria-hidden="true">栖</span> EverNook <span>忆栖</span></div>
-    <div class="signal" id="signal" role="status">连接中</div></header>
-  <main>
-    <div class="intro"><div><h1>记忆观察</h1><p>从原话采集，到沉淀与生效。</p></div>
-      <div class="scope"><span id="scope">本机只读 · Normal</span><br><span id="sync">每 3 秒刷新</span></div></div>
+  <header class="mast"><div class="mast-inner">
+    <div class="brand"><i class="weave" aria-hidden="true"></i><b>EverNook</b><span>忆栖</span></div>
     <nav class="views" aria-label="观察视图">
       <button type="button" id="overview-tab" aria-controls="overview" aria-pressed="true">系统概览</button>
       <button type="button" id="records-tab" aria-controls="records" aria-pressed="false">记忆与原话</button>
     </nav>
+    <div class="signal" id="signal" role="status">连接中</div>
+  </div></header>
+  <main>
+    <div class="intro"><h1>记忆观察台</h1>
+      <div class="scope"><span id="scope">本机只读 · Normal</span><span id="sync">每 3 秒刷新</span></div>
+    </div>
     <div id="overview">
+      <section class="trace" aria-labelledby="trace-heading">
+        <div class="trace-head"><div><h2 id="trace-heading">沉淀溯源</h2><p>对照一条已采纳的记忆与它引用的原话。</p></div>
+          <div class="pager" role="group" aria-label="选择沉淀">
+            <button type="button" id="trace-prev" aria-label="上一条沉淀" disabled>‹</button>
+            <span id="trace-index" aria-live="polite"></span>
+            <button type="button" id="trace-next" aria-label="下一条沉淀" disabled>›</button>
+          </div>
+        </div>
+        <div id="trace-body"></div>
+      </section>
       <div class="charts">
-        <section><div class="section-head"><h2>原话采集趋势</h2><span class="limit">近 7 天</span></div>
-          <p class="section-note">按本机接收日期 · 仅计仍可见的原话</p>
-          <div id="activity"></div></section>
-        <section><div class="section-head"><h2>当前记忆构成</h2><span class="limit" id="distribution-total"></span></div>
-          <p class="section-note">本页生效条目 · 点击类别查看明细</p>
-          <div id="distribution"></div></section>
+        <section class="panel"><div class="section-head"><h2>原话采集趋势</h2><span class="limit">近 7 天</span></div>
+          <p class="section-note">按本机接收日期统计可见原话</p><div id="activity"></div></section>
+        <section class="panel"><div class="section-head"><h2>当前记忆构成</h2><span class="limit" id="distribution-total"></span></div>
+          <p class="section-note">选择类别，查看本页生效的记忆</p><div id="distribution"></div></section>
       </div>
       <div class="columns lower">
-        <section><div class="section-head"><h2>沉淀复盘</h2></div>
-          <p class="section-note">近期已采纳的模型产物 · 展开核对生效时间与引文</p><div id="reviews"></div></section>
-        <section><div class="section-head"><h2>任务诊断</h2></div><div id="jobs"></div></section>
+        <section class="panel"><div class="section-head"><h2>沉淀复盘</h2></div>
+          <p class="section-note">展开记录，核对生成时间、采纳时间与引文</p><div id="reviews"></div></section>
+        <section class="panel"><div class="section-head"><h2>任务诊断</h2></div><div id="jobs"></div></section>
       </div>
     </div>
     <div class="columns" id="records" hidden>
-      <section><div class="section-head"><h2>当前记忆</h2>
+      <section class="panel"><div class="section-head"><h2>当前记忆</h2>
         <label><span class="sr">记忆类别</span><select id="filter"><option value="">全部类别</option></select></label></div>
-        <p class="section-note">每类最多显示 40 项候选中的生效内容</p>
-        <div id="memories"></div></section>
-      <section><div class="section-head"><h2>最近原话</h2><span class="limit">最近 30 条</span></div>
-        <p class="section-note">按接收顺序排列 · 时间为发生时间</p><div id="evidence"></div></section>
+        <p class="section-note">每类最多显示 40 项候选中的生效内容</p><div id="memories"></div></section>
+      <section class="panel"><div class="section-head"><h2>最近原话</h2><span class="limit">最近 30 条</span></div>
+        <p class="section-note">按接收顺序排列，标注原话发生时间</p><div id="evidence"></div></section>
     </div>
   </main>
 </body></html>

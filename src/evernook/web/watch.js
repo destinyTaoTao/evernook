@@ -12,6 +12,7 @@ if (location.hash) {
   history.replaceState(null, "", "/");
 }
 let data;
+let traceId;
 let timer;
 let generation = 0;
 
@@ -88,7 +89,50 @@ function appendQuotes(container, sources) {
   }
 }
 
+function drawTrace(rows) {
+  const target = lookup("trace-body");
+  const index = Math.max(0, rows.findIndex(row => row.id === traceId));
+  const row = rows[index];
+  traceId = row?.id;
+  lookup("trace-index").textContent = row ? (index + 1) + " / " + rows.length : "0 / 0";
+  lookup("trace-prev").disabled = index === 0;
+  lookup("trace-next").disabled = index + 1 >= rows.length;
+  if (!row) {
+    target.replaceChildren(node("p", "有来自可见原话的模型沉淀被采纳后，可以在这里逐条核对。", "trace-empty"));
+    return;
+  }
+  const flow = node("div", null, "flow");
+  const input = node("div", null, "trace-input");
+  input.append(node("h3", "引用原话（" + row.sources.length + "）"));
+  appendQuotes(input, row.sources);
+  const link = node("div", null, "trace-link");
+  const joint = node("i", null, "joint");
+  joint.setAttribute("aria-hidden", "true");
+  link.append(joint, node("span", row.confirmed ? "人工确认" : "自动采纳"));
+  const output = node("div", null, "trace-output");
+  output.append(node("h3", "沉淀结果 / " + (kinds[row.kind] || row.kind)), node("p", row.text),
+    node("div", "采纳于 " + date(row.decided), "meta"));
+  flow.append(input, link, output);
+  target.replaceChildren(flow);
+}
+
+function stepTrace(delta) {
+  if (!data) return;
+  const rows = data.reviews;
+  const next = rows[rows.findIndex(row => row.id === traceId) + delta];
+  if (next) {
+    traceId = next.id;
+    drawTrace(rows);
+    const button = lookup(delta > 0 ? "trace-next" : "trace-prev");
+    if (button.disabled) lookup(delta > 0 ? "trace-prev" : "trace-next").focus({preventScroll:true});
+  }
+}
+
+lookup("trace-prev").addEventListener("click", () => stepTrace(-1));
+lookup("trace-next").addEventListener("click", () => stepTrace(1));
+
 function drawReviews(rows) {
+  drawTrace(rows);
   const target = lookup("reviews");
   const opened = new Set(Array.from(target.querySelectorAll("details[open]"), el => el.dataset.id));
   const focused = document.activeElement.closest("#reviews details")?.dataset.id;
@@ -171,12 +215,14 @@ function drawEvidence(rows) {
 
 function clearData(message) {
   data = undefined;
+  traceId = undefined;
+  lookup("trace-prev").disabled = lookup("trace-next").disabled = true;
   lookup("signal").textContent = message;
   lookup("signal").classList.remove("live");
   lookup("sync").textContent = "每 3 秒刷新";
   lookup("memories").replaceChildren();
   lookup("evidence").replaceChildren();
-  for (const id of ["activity", "distribution", "distribution-total", "reviews", "jobs"]) lookup(id).replaceChildren();
+  for (const id of ["activity", "distribution", "distribution-total", "reviews", "jobs", "trace-body", "trace-index"]) lookup(id).replaceChildren();
 }
 
 async function refresh() {
