@@ -28,6 +28,33 @@ SAFE_SLOTS = {
     "user": frozenset({"owner", "answer_detail", "answer_format", "technology_tool", "general_interest"}),
 }
 FACT_ACTIONS = frozenset({"assert", "change", "correct", "retract", "dispute"})
+ACTION_KINDS = {"active", "care"}
+ACTION_FACTS = """CREATE TABLE action_facts(
+    item TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE, fact TEXT NOT NULL,
+    PRIMARY KEY(item,fact))"""
+
+
+def _link_citations(db: sqlite3.Connection, *, item: str | None = None, fact: str | None = None) -> None:
+    # Match cited spans, not every source that happened to be in the model's input.
+    query = """INSERT OR IGNORE INTO action_facts
+        SELECT a.id,f.id FROM memories a JOIN refs ar ON ar.memory=a.id
+        JOIN refs fr ON fr.evidence=ar.evidence AND ar.start<fr.end AND fr.start<ar.end
+        JOIN memories f ON f.id=fr.memory WHERE a.kind IN ('active','care')
+        AND f.kind='fact' AND f.state='active' AND f.privacy<=a.privacy"""
+    if item is not None:
+        db.execute(query + " AND a.id=?", (item,))
+    elif fact is not None:
+        db.execute(query + " AND f.id=?", (fact,))
+    else:
+        db.execute(query)
+
+
+def _explicit_action(text: str) -> bool:
+    # Auto-publish only literal, affirmative first-person requests. Other formulations go to review.
+    return (bool(re.match(r"^(?:(?:今天|明天|后天|下周|这周|周末|请|记得|届时))*"
+                          r"(?:提醒我|问我|我会|我计划|我要)|^(?:please )?remind me to\b", text, re.I))
+            and not re.search(r"不|别|没|无须|无需|取消|如果|要是|假如|除非|[？?]|"
+                              r"\b(?:not|never|if|unless|cancel|don't)\b", text, re.I))
 SAFE_PREFERENCES = {
     "answer_detail": re.compile(r"(?:我喜欢|我更喜欢|我偏好)(?:简洁|简短|详细|精简)(?:的回答)?[。！!]?"),
     "answer_format": re.compile(r"(?:我喜欢|我偏好)(?:列表|表格|Markdown)(?:格式)?[。！!]?"),
@@ -46,6 +73,8 @@ class Draft:
     target: str | None = None
     valid_at: str | None = None
     expires_at: str | None = None
+    fact_versions: tuple[str, ...] = ()
+    review_required: bool = False
 
 
 class Memory:
@@ -54,6 +83,13 @@ class Memory:
         self._accesses: dict[str, int] = {}
         self._access_lock = Lock()
         self.ledger.ensure_tables(RECALL_HEAT)
+        with self.ledger.transaction() as db:
+            existing = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='action_facts'").fetchone()
+        if not existing:
+            with self.ledger.transaction(write=True) as db:
+                if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='action_facts'").fetchone():
+                    db.execute(ACTION_FACTS)
+                    _link_citations(db)
 
     @staticmethod
     def _head(db: sqlite3.Connection, kind: str, slot: str) -> sqlite3.Row | None:
@@ -81,6 +117,18 @@ class Memory:
     def _visible(db: sqlite3.Connection, row: sqlite3.Row, ceiling: int, exclude_evidence: str | None = None) -> bool:
         if row["privacy"] > ceiling:
             return False
+        if row["kind"] in ACTION_KINDS:
+            if row["state"] == "active" and not row["approval"]:
+                if not Memory._literal_action(db, row["id"], row["action"], row["body"]):
+                    return False
+            now = timestamp()
+            for dep in db.execute("""SELECT d.fact,m.slot FROM action_facts d LEFT JOIN memories m ON m.id=d.fact
+                                    WHERE d.item=?""", (row["id"],)):
+                current = Memory._fact(db, dep["slot"], now, now, ceiling) if dep["slot"] else None
+                if current is None or current["id"] != dep["fact"] or current["action"] in {"retract", "dispute"}:
+                    return False
+                if exclude_evidence is not None and not Memory._visible(db, current, ceiling, exclude_evidence):
+                    return False
         return db.execute("""SELECT 1 FROM refs r JOIN evidence e ON e.id=r.evidence
             WHERE r.memory=? AND (e.hidden=1 OR e.privacy>? OR e.id=?)
             UNION ALL SELECT 1 FROM memory_basis b JOIN evidence e ON e.id=b.evidence
@@ -88,6 +136,15 @@ class Memory:
             UNION ALL SELECT 1 FROM evidence WHERE id=? AND (hidden=1 OR privacy>? OR id=?) LIMIT 1""",
             (row["id"], ceiling, exclude_evidence, row["id"], ceiling, exclude_evidence,
              row["approval"], ceiling, exclude_evidence)).fetchone() is None
+
+    @staticmethod
+    def _literal_action(db: sqlite3.Connection, item: str, action: str, text: str) -> bool:
+        if action != "assert" or not _explicit_action(text):
+            return False
+        refs = db.execute("""SELECT e.body,e.role,r.start,r.end FROM refs r JOIN evidence e ON e.id=r.evidence
+                             WHERE r.memory=?""", (item,)).fetchall()
+        return (len(refs) == 1 and refs[0]["role"] == "user" and refs[0]["body"] == text
+                and refs[0]["start"] == 0 and refs[0]["end"] == len(text))
 
     @staticmethod
     def _index(db: sqlite3.Connection, memory_id: str, text: str) -> None:
@@ -148,7 +205,13 @@ class Memory:
             if head is not None:
                 privacy = max(privacy, Privacy(head["privacy"]))
         can_auto = self._automatic_user(db, draft, privacy, head)
-        publish = can_auto or (materialize and draft.kind in {"active", "episode", "insight", "care"})
+        if draft.fact_versions and (draft.kind not in ACTION_KINDS or len(draft.fact_versions) > 12):
+            raise MemoryFailure("invalid_fact_dependency")
+        for fact in draft.fact_versions:
+            if not db.execute("SELECT 1 FROM memories WHERE id=? AND kind='fact' AND state='active' AND privacy<=?",
+                              (identifier(fact), int(privacy))).fetchone():
+                raise MemoryFailure("invalid_fact_dependency")
+        publish = can_auto or (materialize and draft.kind in {"episode", "insight"})
         state = "active" if publish else "pending"
         memory_id = draft_id or uuid4().hex
         db.execute("""INSERT INTO memories (id,kind,slot,body,action,privacy,valid,known,expires,target,state,base,decided)
@@ -158,6 +221,13 @@ class Memory:
         db.executemany("INSERT OR IGNORE INTO refs VALUES (?,?,?,?)",
                        [(memory_id, r.id, r.start, r.end) for r in draft.refs])
         db.executemany("INSERT INTO memory_basis VALUES (?,?)", [(memory_id, evidence) for evidence in sorted(basis)])
+        if draft.kind in ACTION_KINDS:
+            _link_citations(db, item=memory_id)
+            db.executemany("INSERT OR IGNORE INTO action_facts VALUES (?,?)",
+                           [(memory_id, fact) for fact in draft.fact_versions])
+            if materialize and not draft.review_required and self._literal_action(db, memory_id, draft.action, body):
+                db.execute("UPDATE memories SET state='active',decided=? WHERE id=?", (now, memory_id))
+                publish = True
         if publish:
             self._index(db, memory_id, body)
         return memory_id
@@ -191,7 +261,13 @@ class Memory:
             row = db.execute("SELECT * FROM memories WHERE id=? AND state='pending'", (identifier(memory_id),)).fetchone()
             if row is None or not self._visible(db, row, 1):
                 raise MemoryFailure("proposal_unavailable")
-            return self._item(db, row)
+            item = self._item(db, row)
+            if row["kind"] in ACTION_KINDS:
+                # In the trusted local review, show the whole utterance, including any omitted qualifier.
+                item["originals"] = [dict(source) for source in db.execute(
+                    """SELECT DISTINCT e.id,e.role,e.body AS text FROM evidence e JOIN refs r ON r.evidence=e.id
+                       WHERE r.memory=? ORDER BY e.id""", (memory_id,))]
+            return item
 
     def owner_decide(self, memory_id: str, *, accept: bool) -> None:
         """Use only after the trusted local terminal confirms the displayed proposal."""
@@ -231,6 +307,8 @@ class Memory:
                    (expected, approval_id, timestamp(), memory_id))
         if accept:
             self._index(db, memory_id, memory["body"])
+            if memory["kind"] == "fact":
+                _link_citations(db, fact=memory_id)
 
     def proposals(self, token: str) -> list[dict[str, Any]]:
         with self.ledger.transaction() as db:

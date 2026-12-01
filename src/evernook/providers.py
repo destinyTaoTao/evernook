@@ -186,7 +186,7 @@ class ModelRouter:
                    for row in background or []]
         if task == "micro":
             focus = ("Allowed kind values are episode, active, fact, user. Create exactly one episode "
-                     "summarizing the entire session when it contains useful material, not one per topic. "
+                     "summarizing the supplied session batch when it contains useful material, not one per topic. "
                      "Use active for specific open or completed commitments. Use user for durable preferences "
                      "and fact for direct statements with a clear stable subject.")
             example = 'episode'
@@ -209,6 +209,9 @@ class ModelRouter:
             '"sources":[{"id":"source id","quote":"distinct contiguous phrase copied from the source"}]}]}. '
             "Use one or two precise raw citations per draft. Fact heads and history are background; cite only sources. "
             "For active items, reuse the same slot and action close when a commitment is completed. "
+            "For active or care, preserve the user's exact request including negatives and conditions. "
+            "When fact heads are supplied, for each active or care item list the ids it depends on in fact_versions. "
+            "Use an empty list only for an independently supported item. "
             "Provide expires_at only for a clear future date. Fact fields can include action "
             "(assert/change/correct/dispute/retract), target and valid_at. Omit unsupported claims."
         )

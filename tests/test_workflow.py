@@ -17,6 +17,52 @@ from evernook.service import Application, Client, server_for
 
 
 class WorkflowTests(TestCase):
+    def test_model_actions_must_account_for_fact_heads_from_other_turns(self):
+        from evernook import EvidenceRef
+        from evernook.memory import Draft
+
+        router = ModelRouter({"micro": {"local": Provider("http://127.0.0.1:19001", "fixture")}})
+        worker = Meditation(self.ledger, router)
+        gate = "集合地点在东门"
+        original = self.ledger.capture(self.capture, Event("previous", "1", "user", gate))
+        fact = worker.memory.propose(Draft("fact", "gate", gate, (EvidenceRef(original, 0, len(gate), gate),)))
+        worker.memory.owner_decide(fact, accept=True)
+        drafts = []
+        for slot, text, deps in [("unknown", "提醒我去东门集合", None), ("meet", "明天提醒我去东门", [fact]),
+                                 ("ticket", "明天提醒我买票", [])]:
+            key = self.ledger.capture(self.capture, Event("current", slot, "user", text))
+            draft = {"kind": "active", "slot": slot, "text": text, "sources": [{"id": key, "quote": text}]}
+            if deps is not None:
+                draft["fact_versions"] = deps
+            drafts.append(draft)
+        worker.end_session(self.capture, "current")
+        with patch.object(router, "summarize", return_value=drafts):
+            self.assertEqual(worker.run_due(), "completed")
+        self.assertEqual([row["text"] for row in worker.memory.proposals(self.confirm)], [drafts[0]["text"]])
+        self.assertCountEqual([row["text"] for row in worker.memory.context(self.reader, "")["active"]],
+                              [drafts[1]["text"], drafts[2]["text"]])
+        new = "更正集合地点在西门"
+        key = self.ledger.capture(self.capture, Event("correction", "1", "user", new))
+        correction = worker.memory.propose(Draft("fact", "gate", new, (EvidenceRef(key, 0, len(new), new),),
+                                                action="correct", target=fact))
+        worker.memory.owner_decide(correction, accept=True)
+        self.assertEqual([row["text"] for row in worker.memory.context(self.reader, "")["active"]], [drafts[2]["text"]])
+
+    def test_negated_user_request_cannot_be_materialized_as_a_positive_action(self):
+        router = ModelRouter({"micro": {"local": Provider("http://127.0.0.1:19001", "fixture")}})
+        worker = Meditation(self.ledger, router)
+        text = "这周不用提醒我买纸盒。"
+        key = self.ledger.capture(self.capture, Event("negation", "1", "user", text))
+        worker.end_session(self.capture, "negation")
+        draft = {"kind": "active", "slot": "box", "text": "这周提醒用户买纸盒",
+                 "sources": [{"id": key, "quote": "提醒我买纸盒"}]}
+        with patch.object(router, "summarize", return_value=[draft]):
+            self.assertEqual(worker.run_due(), "completed")
+        self.assertEqual(worker.memory.context(self.reader, "")["active"], [])
+        proposal = worker.memory.proposals(self.confirm)[0]
+        self.assertEqual(proposal["text"], draft["text"])
+        self.assertEqual(worker.memory.owner_proposal(proposal["id"])["originals"][0]["text"], text)
+
     def test_long_micro_session_covers_every_source_across_worker_reopen(self):
         router = ModelRouter({"micro": {"local": Provider("http://127.0.0.1:19001", "fixture")}})
         for size in (60, 200):
@@ -233,11 +279,11 @@ class WorkflowTests(TestCase):
         early = datetime.now().astimezone().replace(hour=7)
         self.assertIsNone(worker.queue_daily(scheduled=True, now=early))
         self.assertIsNone(worker.queue_daily())
-        source = self.ledger.capture(self.capture, Event("s", "1", "user", "合成线索，明天检查。"))
+        source = self.ledger.capture(self.capture, Event("s", "1", "user", "明天提醒我检查，核对页码"))
         self.assertTrue(worker.queue_daily())
         result = {"drafts": [
-            {"kind": "care", "slot": "followup", "text": "有机会确认检查进展",
-             "sources": [{"id": source, "quote": "合成线索, 明天检查"}]},
+            {"kind": "care", "slot": "followup", "text": "明天提醒我检查，核对页码",
+             "sources": [{"id": source, "quote": "明天提醒我检查, 核对页码"}]},
             {"kind": "soul", "slot": "voice", "text": "走廊经过", "sources": [{"id": source, "quote": "没有出现"}]},
         ]}
         fence = chr(96) * 3
@@ -247,7 +293,7 @@ class WorkflowTests(TestCase):
             self.assertEqual(worker.run_due(), "completed")
             self.assertEqual(request.call_args.args[2]["response_format"], {"type": "json_object"})
         bundle = Memory(self.ledger).context(self.reader, "早安")
-        self.assertEqual(bundle["care"][0]["text"], "有机会确认检查进展")
+        self.assertEqual(bundle["care"][0]["text"], "明天提醒我检查，核对页码")
         self.assertIsNotNone(bundle["care"][0]["expires_at"])
         self.assertEqual(worker.status()["recent"][0]["rejected"], 1)
         with self.assertRaisesRegex(MemoryFailure, "permission_denied"):

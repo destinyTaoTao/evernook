@@ -10,7 +10,7 @@ from typing import Any
 from uuid import uuid4
 
 from .ledger import Ledger
-from .memory import Draft, MAX_BASIS, Memory
+from .memory import ACTION_KINDS, Draft, MAX_BASIS, Memory
 from .models import EvidenceRef, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
 from .providers import ModelRouter, model_preview
 
@@ -160,7 +160,12 @@ class Meditation:
                         AND slot=m.slot AND state='active')
                         AND seq>coalesce((SELECT cutoff FROM memory_blocks WHERE kind=m.kind AND slot=m.slot),0)
                         ORDER BY decided DESC LIMIT 12""", (int(privacy),)).fetchall()
-                    eligible_heads = [row for row in heads if self.memory._visible(db, row, int(privacy))]
+                    eligible_heads = []
+                    for head in heads:
+                        effective = self.memory._fact(db, head["slot"], now, now, int(privacy))
+                        if (effective is not None and effective["privacy"] == int(privacy)
+                                and effective["action"] not in {"dispute", "retract"}):
+                            eligible_heads.append(effective)
                     active_rows = [row for row in self.memory._current(db, "active", now, int(privacy))
                                    if row["privacy"] == int(privacy)][:12]
                     dependencies: set[str] = set()
@@ -209,7 +214,8 @@ class Meditation:
                 processed = True
                 processed_ids.extend(row["id"] for row in batch_inputs)
                 basis = frozenset(dependencies | {row["id"] for row in batch_inputs})
-                converted = self._convert(job, privacy, batch_inputs, output, provider.remote)
+                converted = self._convert(job, privacy, batch_inputs, output, provider.remote,
+                                          {fact["id"] for fact in facts})
                 rejected += len(output) - len(converted)
                 drafts.extend((draft, basis) for draft in converted)
         except MemoryFailure as failure:
@@ -280,7 +286,7 @@ class Meditation:
 
     @staticmethod
     def _convert(job: sqlite3.Row, privacy: Privacy, rows: list[dict[str, str]],
-                 output: list[dict[str, Any]], remote: bool) -> list[Draft]:
+                 output: list[dict[str, Any]], remote: bool, fact_ids: set[str]) -> list[Draft]:
         source = {row["id"]: row for row in rows}
         result = []
         slots = set()
@@ -308,8 +314,13 @@ class Meditation:
                     quote = bounded_text(ref["quote"], 4096)
                     start, end = _quote_bounds(row["text"], quote, model_preview(row["text"], remote, 560))
                     refs.append(EvidenceRef(row["id"], start, end, row["text"][start:end]))
+                versions = item.get("fact_versions", [])
+                if (not isinstance(versions, list) or len(versions) > 12
+                        or any(not isinstance(version, str) or version not in fact_ids for version in versions)):
+                    continue
                 draft = Draft(kind, slot, item["text"], tuple(refs), item.get("action", "assert"),
-                              item.get("target"), item.get("valid_at"), item.get("expires_at"))
+                              item.get("target"), item.get("valid_at"), item.get("expires_at"), tuple(versions),
+                              review_required=kind in ACTION_KINDS and bool(fact_ids) and "fact_versions" not in item)
                 if kind == "user" and isinstance(draft.text, str):
                     draft = replace(draft, text=draft.text.strip())
                 result.append(draft)

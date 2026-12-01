@@ -7,6 +7,40 @@ from evernook.memory import Draft, Memory
 
 
 class MemoryTests(TestCase):
+    def test_action_with_separate_citation_checks_declared_fact_version(self):
+        raw = self.evidence("集合地点在东门")
+        gate = self.accept(Draft("fact", "gate", raw.quote, (raw,)))
+        request = self.evidence("明天提醒我提前到集合地点")
+        task = self.accept(Draft("active", "meet", "明天提前到东门", (request,), fact_versions=(gate,)))
+        self.assertIn(task, {i["id"] for i in self.memory.context(self.reader, "")["active"]})
+        new = self.evidence("集合地点改到西门")
+        self.accept(Draft("fact", "gate", new.quote, (new,), action="change", target=gate))
+        self.assertEqual(self.memory.context(self.reader, "")["active"], [])
+        self.ledger.hide(new.id, purge=True)
+        self.assertEqual(self.memory.context(self.reader, "")["active"], [])
+        self.ledger.hide(raw.id, purge=True)
+        with self.ledger.transaction() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM memories WHERE id=?", (task,)).fetchone())
+        self.assertEqual(self.ledger.read(self.reader, request.id)["text"], request.quote)
+
+    def test_gate_correction_withdraws_only_dependent_active_item(self):
+        location = self.evidence("合成场馆在东门集合")
+        fact = self.accept(Draft("fact", "gate", location.quote, (location,)))
+        dependent = self.accept(Draft("active", "meet", "明天提醒我到东门集合", (location,)))
+        ticket = self.accept(Draft("active", "ticket", "明天买票", (self.evidence("明天买票"),)))
+        # Reopen an existing ledger from before the fact-dependency table existed.
+        with self.ledger.transaction(write=True) as db:
+            db.execute("DROP TABLE action_facts")
+        self.memory = Memory(Ledger(self.ledger.root))
+        new = self.evidence("更正，合成场馆从一开始就在西门集合")
+        correction = self.memory.propose(Draft("fact", "gate", new.quote, (new,), action="correct", target=fact))
+        self.assertIn(dependent, {i["id"] for i in self.memory.context(self.reader, "")["active"]})
+        self.memory.owner_decide(correction, accept=True)
+        self.assertEqual(self.memory.fact(self.reader, "gate")["id"], correction)
+        self.assertEqual([i["id"] for i in self.memory.context(self.reader, "")["active"]], [ticket])
+        self.assertNotIn("东门", self.memory.export_views()["ACTIVE"].read_text(encoding="utf-8"))
+        self.assertEqual(self.ledger.read(self.reader, location.id)["text"], location.quote)
+
     def test_exact_lookup_returns_original_alongside_two_related_summaries(self):
         original = self.evidence("蓝色纸样盒的唯一编号是 EVC-621。")
         for i in range(2):

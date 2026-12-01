@@ -263,13 +263,18 @@ class Ledger:
             db.execute("INSERT INTO controls VALUES (?,?,?,?)",
                        (uuid4().hex, "purge" if purge else "hide", evidence, timestamp()))
             db.execute("DELETE FROM original_search WHERE id=?", (evidence,))
-            affected = """WITH RECURSIVE affected(id) AS (
+            if purge:
+                # Older ledger-only installations may never have opened the derived memory layer.
+                linked_actions = ("UNION SELECT d.item FROM action_facts d JOIN affected a ON d.fact=a.id"
+                                  if db.execute("SELECT 1 FROM sqlite_master WHERE name='action_facts'").fetchone()
+                                  else "")
+                affected = f"""WITH RECURSIVE affected(id) AS (
                 SELECT memory FROM refs WHERE evidence=?
                 UNION SELECT memory FROM memory_basis WHERE evidence=?
                 UNION SELECT id FROM memories WHERE approval=?
                 UNION SELECT m.id FROM memories m JOIN affected a ON m.target=a.id
+                {linked_actions}
             ) """
-            if purge:
                 db.execute(affected + """INSERT INTO fact_blocks
                     SELECT m.slot,m.valid,m.decided,m.seq FROM memories m JOIN affected a ON a.id=m.id
                     WHERE m.kind='fact' AND m.state='active'""", (evidence, evidence, evidence))
