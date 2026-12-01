@@ -7,6 +7,19 @@ from evernook.memory import Draft, Memory
 
 
 class MemoryTests(TestCase):
+    def test_exact_lookup_returns_original_alongside_two_related_summaries(self):
+        original = self.evidence("蓝色纸样盒的唯一编号是 EVC-621。")
+        for i in range(2):
+            note = self.evidence(f"蓝色纸样盒外观检查第{i}次")
+            self.accept(Draft("episode", f"box{i}", note.quote, (note,)))
+        bundle = self.memory.context(self.reader, "蓝色纸样盒唯一编号", egress=True)
+        self.assertEqual(len(bundle["memories"]), 2)
+        hit = next(row for row in bundle["evidence"] if row["id"] == original.id)
+        self.assertEqual((hit["text"], hit["role"]), (original.quote, "user"))
+        self.ledger.hide(original.id)
+        after = self.memory.context(self.reader, "蓝色纸样盒唯一编号", egress=True)
+        self.assertNotIn(original.id, {row["id"] for row in after["evidence"]})
+
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

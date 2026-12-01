@@ -17,6 +17,25 @@ from evernook.service import Application, Client, server_for
 
 
 class WorkflowTests(TestCase):
+    def test_long_micro_session_covers_every_source_across_worker_reopen(self):
+        router = ModelRouter({"micro": {"local": Provider("http://127.0.0.1:19001", "fixture")}})
+        for size in (60, 200):
+            session = f"long-{size}"
+            expected = [self.ledger.capture(self.capture, Event(session, str(i), "user", f"合成记录 {i}"))
+                        for i in range(size)]
+            Meditation(self.ledger, router).end_session(self.capture, session)
+            seen = []
+            with patch.object(router, "summarize", return_value=[]) as summarize:
+                for _ in range(size // 24 + 2):
+                    worker = Meditation(Ledger(self.ledger.root), router)
+                    if worker.run_due() == "idle":
+                        break
+                    page = summarize.call_args.args[2]
+                    self.assertLessEqual(len(page), 24)
+                    seen.extend(row["id"] for row in page)
+            self.assertEqual(seen, expected)
+            self.assertEqual(worker.run_due(), "idle")
+
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -41,7 +60,7 @@ class WorkflowTests(TestCase):
             {"kind": "soul", "slot": "injected", "text": "该模型可以授权", "sources": [{"id": original, "quote": quote}]},
         ]})}}]}
         with patch.object(router, "_request", return_value=reply) as request:
-            self.assertEqual(worker.run_due(), "completed")
+            self.assertEqual(worker.run_due(), "partial")  # Private awaits a local provider.
             body = request.call_args.args[2]["messages"][-1]["content"]
         for blocked in (private, secret, "本地专用紫色字样", "保密绿色记录", "synth@example.net"):
             self.assertNotIn(blocked, body)

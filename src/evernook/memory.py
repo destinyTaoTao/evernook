@@ -292,6 +292,8 @@ class Memory:
         if egress and credential_signal(query):
             raise MemoryFailure("unsafe_query")
         expression = query_expression(query)
+        exact = bool(re.search(r"编号|原话|逐字|原文|金额|预算|日期|几号|多少钱|"
+                               r"\b(?:serial|identifier|verbatim|amount|date|budget)\b", normalize(query)))
         bundle: dict[str, Any] = {"budget_unit": "utf8_bytes", "soul": [], "user": [], "active": [],
                   "care": [], "memories": [], "evidence": [], "truncated": False,
                   "retrieval": "hybrid" if vector_ids else "lexical"}
@@ -299,21 +301,24 @@ class Memory:
         with self.ledger.transaction() as db:
             _, scopes = self.ledger.authorize(db, token, "recall")
             ceiling = int("private" in scopes and not egress)
+            preface_budget = budget - budget // 3 if exact else budget
             for layer in ("soul", "user", "active"):
                 limit = budget // (3 if layer == "soul" else 4)
                 rows = self._current(db, layer, now, ceiling, exclude_evidence)
                 for row in rows:
-                    self._add(bundle, layer, self._item(db, row), budget, limit, egress=egress)
+                    self._add(bundle, layer, self._item(db, row), preface_budget, limit, egress=egress)
             recent = timestamp((datetime.now(UTC) - timedelta(days=2)).isoformat())
             care = [row for row in self._current(db, "care", now, ceiling, exclude_evidence) if row["known"] >= recent]
             for row in care[:3]:
-                self._add(bundle, "care", self._item(db, row), budget, budget // 8, egress=egress)
-            pinned = db.execute("""SELECT e.id,e.body,e.entry,e.session,e.branch,e.occurred,e.privacy FROM evidence e
+                self._add(bundle, "care", self._item(db, row), preface_budget, budget // 8, egress=egress)
+            pinned = db.execute("""SELECT e.id,e.role,e.body,e.entry,e.session,e.branch,e.occurred,e.privacy FROM evidence e
                 JOIN pins p ON p.id=e.id WHERE e.hidden=0 AND e.privacy<=? AND e.id IS NOT ?
                 ORDER BY e.recorded DESC LIMIT 8""", (ceiling, exclude_evidence)).fetchall()
             for row in pinned:
                 self._add(bundle, "evidence", self._original_item(row, pinned=True), budget, min(budget // 4, 2048),
                           egress=egress)
+            if exact and expression:
+                self._add_originals(db, bundle, expression, ceiling, exclude_evidence, budget, budget // 2, egress)
             candidates = self._memory_candidates(db, expression, vector_ids, ceiling)
             for row in self._rank(db, candidates):
                 if not self._visible(db, row, ceiling, exclude_evidence) or (row["expires"] and row["expires"] <= now):
@@ -323,15 +328,8 @@ class Memory:
                     if current is None or current["id"] != row["id"] or row["action"] in {"retract", "dispute"}:
                         continue
                 self._add(bundle, "memories", self._item(db, row), budget, budget, egress=egress)
-            if expression and (deep or len(bundle["memories"]) < 2):
-                found = db.execute("""SELECT e.id,e.body,e.entry,e.session,e.branch,e.occurred,e.privacy FROM original_search s
-                   JOIN evidence e ON e.id=s.id WHERE original_search MATCH ? AND e.hidden=0 AND e.privacy<=?
-                   AND e.id IS NOT ? ORDER BY rank,e.recorded DESC LIMIT 12""",
-                   (expression, ceiling, exclude_evidence)).fetchall()
-                skip = {item["id"] for item in bundle["evidence"]}
-                for row in found:
-                    if row["id"] not in skip:
-                        self._add(bundle, "evidence", self._original_item(row), budget, budget, egress=egress)
+            if expression and (deep or len(bundle["memories"]) < 2 or exact and not bundle["evidence"]):
+                self._add_originals(db, bundle, expression, ceiling, exclude_evidence, budget, budget, egress)
         with self._access_lock:
             if len(self._accesses) > 4096:
                 self._accesses.clear()
@@ -377,8 +375,20 @@ class Memory:
         return [row for _, _, row in sorted(ranked, key=lambda value: (-value[0], value[1]))]
 
     @staticmethod
+    def _add_originals(db: sqlite3.Connection, bundle: dict[str, Any], expression: str, ceiling: int,
+                       exclude: str | None, budget: int, limit: int, egress: bool) -> None:
+        rows = db.execute("""SELECT e.id,e.role,e.body,e.entry,e.session,e.branch,e.occurred,e.privacy
+            FROM original_search s JOIN evidence e ON e.id=s.id WHERE original_search MATCH ?
+            AND e.hidden=0 AND e.privacy<=? AND e.id IS NOT ? ORDER BY rank,e.recorded DESC LIMIT 12""",
+            (expression, ceiling, exclude))
+        skip = {item["id"] for item in bundle["evidence"]}
+        for row in rows:
+            if row["id"] not in skip:
+                Memory._add(bundle, "evidence", Memory._original_item(row), budget, limit, egress=egress)
+
+    @staticmethod
     def _original_item(row: sqlite3.Row, *, pinned: bool = False) -> dict[str, Any]:
-        return {"id": row["id"], "kind": "original", "text": row["body"], "entry": row["entry"], "branch": row["branch"],
+        return {"id": row["id"], "kind": "original", "role": row["role"], "text": row["body"], "entry": row["entry"], "branch": row["branch"],
                 "session": row["session"], "occurred_at": row["occurred"], "pinned": pinned, "privacy": row["privacy"]}
 
     @staticmethod

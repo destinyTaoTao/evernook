@@ -18,7 +18,9 @@ IDLE = timedelta(minutes=3)
 DIAGNOSTICS = {"job_outcomes": """CREATE TABLE IF NOT EXISTS job_outcomes(
     id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
     state TEXT NOT NULL, at TEXT NOT NULL, cutoff TEXT NOT NULL,
-    accepted INTEGER NOT NULL, rejected INTEGER NOT NULL, error TEXT)"""}
+    accepted INTEGER NOT NULL, rejected INTEGER NOT NULL, error TEXT)""",
+    "micro_processed": """CREATE TABLE IF NOT EXISTS micro_processed(
+        evidence TEXT PRIMARY KEY REFERENCES evidence(id) ON DELETE CASCADE)"""}
 
 
 def _quote_bounds(original: str, quote: str, preview: str) -> tuple[int, int]:
@@ -63,8 +65,8 @@ def schedule_micro(db: sqlite3.Connection, entry: str, session: str, branch: str
                             (entry, session, branch)).fetchone()[0]
     if occurrence is None:
         raise MemoryFailure("session_empty")
-    if earlier is not None and earlier["cutoff"] == occurrence and (
-        earlier["finished"] or earlier["due"] <= now or (idle and earlier["due"] == due)
+    if not idle and earlier is not None and earlier["cutoff"] == occurrence and (
+        earlier["finished"] or earlier["due"] <= now
     ):
         return job
     db.execute("""INSERT INTO jobs (id,kind,entry,session,branch,due,cutoff) VALUES (?,'micro',?,?,?,?,?)
@@ -81,7 +83,13 @@ class Meditation:
     def end_session(self, token: str, session: str, *, branch: str = "main") -> str:
         with self.ledger.transaction(write=True) as db:
             entry, _ = self.ledger.authorize(db, token, "capture")
-            return schedule_micro(db, entry, identifier(session), identifier(branch), timestamp(), idle=False)
+            now = timestamp()
+            key = schedule_micro(db, entry, identifier(session), identifier(branch), now, idle=False)
+            job = db.execute("SELECT * FROM jobs WHERE id=?", (key,)).fetchone()
+            # A pre-pagination completion has no per-source receipts. Allow explicit replay.
+            if job["finished"] and self._sources(db, job):
+                db.execute("UPDATE jobs SET finished=NULL,due=?,retry=NULL WHERE id=?", (now, key))
+            return key
 
     def queue_daily(self, *, scheduled: bool = False, now: datetime | None = None) -> str | None:
         local = now or datetime.now().astimezone()
@@ -136,6 +144,7 @@ class Meditation:
         drafts: list[tuple[Draft, frozenset[str]]] = []
         rejected = 0
         processed = False
+        processed_ids: list[str] = []
         try:
             for privacy in (Privacy.NORMAL, Privacy.PRIVATE):
                 batch = [row for row in sources if row["privacy"] == privacy]
@@ -190,13 +199,15 @@ class Meditation:
                         selected = [row for row in batch if row["id"] in current and row["id"] not in historical_sources][:14]
                         batch = [*selected, *older]
                         current.update(row["id"] for row in older)
+                ordered = batch if job["kind"] == "micro" else list(reversed(batch))
                 batch_inputs = [{"id": row["id"], "role": row["role"], "text": row["body"],
                               "day": row["occurred"][:10]}
-                             for row in reversed(batch) if row["id"] in current][:24]
+                             for row in ordered if row["id"] in current][:24]
                 if not batch_inputs:
                     continue
                 output = self.router.summarize(job["kind"], privacy, batch_inputs, facts=facts, active=active, background=history)
                 processed = True
+                processed_ids.extend(row["id"] for row in batch_inputs)
                 basis = frozenset(dependencies | {row["id"] for row in batch_inputs})
                 converted = self._convert(job, privacy, batch_inputs, output, provider.remote)
                 rejected += len(output) - len(converted)
@@ -227,14 +238,26 @@ class Meditation:
                 self._outcome(db, job, "no_evidence")
                 return "no_evidence"
             accepted = 0
+            batch_key = (_key("page", *processed_ids) if job["kind"] == "micro" else job["cutoff"])
             for index, (draft, basis) in enumerate(drafts):
                 try:
                     self.memory._propose(db, draft, materialize=True,
-                                         draft_id=_key("memory", job["id"], job["cutoff"], str(index)), basis=basis)
+                                         draft_id=_key("memory", job["id"], batch_key, str(index)), basis=basis)
                     accepted += 1
                 except MemoryFailure:
                     # Reject only the invalid claim. Source edits and competing proposals can change eligibility.
                     rejected += 1
+            if job["kind"] == "micro":
+                db.executemany("""INSERT INTO micro_processed SELECT id FROM evidence WHERE id=?""",
+                               [(key,) for key in processed_ids])
+                remaining = self._sources(db, job)
+                if remaining:
+                    ready = any(self.router.selected("micro", Privacy(row["privacy"])) for row in remaining)
+                    next_page_retry = None if ready else timestamp((datetime.now(UTC) + timedelta(hours=1)).isoformat())
+                    db.execute("UPDATE jobs SET lease=NULL,lease_until=NULL,retry=?,due=?,failures=0 WHERE id=?",
+                               (next_page_retry, timestamp(), job["id"]))
+                    self._outcome(db, job, "partial", accepted, rejected)
+                    return "partial"
             db.execute("UPDATE jobs SET finished=?,lease=NULL,lease_until=NULL WHERE id=?", (timestamp(), job["id"]))
             self._outcome(db, job, "completed", accepted, rejected)
         return "completed"
@@ -244,8 +267,13 @@ class Meditation:
         common = """SELECT id,role,body,privacy,recorded,occurred FROM evidence WHERE hidden=0 AND privacy<2 AND recorded<=?
                     AND NOT EXISTS (SELECT 1 FROM approval_intents WHERE approval_intents.evidence=evidence.id)"""
         if job["kind"] == "micro":
-            return db.execute(common + " AND entry=? AND session=? AND branch=? ORDER BY recorded DESC LIMIT 48",
-                              (job["cutoff"], job["entry"], job["session"], job["branch"])).fetchall()
+            rows: list[sqlite3.Row] = []
+            for privacy in (Privacy.NORMAL, Privacy.PRIVATE):
+                rows.extend(db.execute(common + """ AND entry=? AND session=? AND branch=? AND privacy=?
+                    AND NOT EXISTS (SELECT 1 FROM micro_processed p WHERE p.evidence=evidence.id)
+                    ORDER BY recorded,rowid LIMIT 24""",
+                    (job["cutoff"], job["entry"], job["session"], job["branch"], int(privacy))))
+            return rows
         earliest = timestamp((datetime.fromisoformat(job["cutoff"]) - timedelta(days=7)).isoformat())
         return db.execute(common + " AND recorded>=? ORDER BY recorded DESC LIMIT 48",
                           (job["cutoff"], earliest)).fetchall()
@@ -266,7 +294,7 @@ class Meditation:
                     continue
                 slot = identifier(item["slot"])
                 if kind == "episode":
-                    slot = _key("session", job["id"], str(privacy))
+                    slot = _key("session", job["id"], str(privacy), rows[0]["id"])
                 elif kind in {"active", "care", "insight"}:
                     slot = f"{privacy.name.lower()}:{slot}"
                 if (kind, slot) in slots or slot == "owner":
