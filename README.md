@@ -42,7 +42,18 @@ evernook export $memoryRoot
 
 远端 Normal 需要对能力单独授权。在相应任务下配 remote，设置 remote=true、HTTPS base_url、model 及保存 API 密钥的 key_env 名。发送前会过滤已知凭证信号与常见联系方式/地址型标识。其他需保密的内容在采集前明确设为 Private 或 Secret。Private 仅允许可信本机模型和专门配对的本机主体。Secret 用单库公钥封存，只能在可信本机终端以主口令按次查看。模型从未收到 Secret 原件。
 
-服务在本机时间 21:00 后为当天有新证据的账本排每日任务。也可用 evernook run-jobs --daily 手动安排，evernook status 查看近几次处理、草案丢弃和错误码。提供方支持时可设置 json_mode=true。DeepSeek 等支持 thinking 参数的提供方可以设置 thinking=false，将输出预算留给 JSON 草案。
+当前主线默认在本机时间 21:00 检查新证据并安排每日梦境。可信终端可按账本设置时间，运行中的服务在下一轮检查时读取设置。以下命令分别用于查看设置、改为每天凌晨 02:15、暂停自动梦境和手动执行一轮。将模型文件路径换成该账本使用的配置。
+
+~~~powershell
+evernook dream-schedule $memoryRoot
+evernook dream-schedule $memoryRoot --at 02:15
+evernook dream-schedule $memoryRoot --off
+evernook run-dream $memoryRoot --models .\models.json
+~~~
+
+改时或重新开启从下一次指定时刻生效。休眠、关机或停服跨过一个或多个时刻，服务恢复后按最近一次错过的本地日期补一轮，有新证据才建任务。关闭期间保留待办，已领取的任务可完成，微沉淀继续运行。手动命令可在关闭期间运行，优先处理最早到期且可领取的梦境，返回日期、分区结果和重试时间。相同日期已完成时不会重复调用模型。旧命令 `run-jobs --daily` 仍从通用队列领取一项。
+
+`evernook status` 可查看近期处理、草案丢弃和错误码。提供方支持时可设置 json_mode=true。DeepSeek 等支持 thinking 参数的提供方可以设置 thinking=false，将输出预算留给 JSON 草案。
 
 当前主线的会话沉淀可分段整理新增长原文。升级后如需重新整理旧版已处理的长消息，运行 `evernook backfill-long <账本目录> <证据ID>`。下一次后台处理会从头分段提取，保留已有记录。
 

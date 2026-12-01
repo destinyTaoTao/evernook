@@ -1,6 +1,7 @@
 """Trusted commands for local operation and host integration."""
 
 import argparse
+from datetime import datetime
 from getpass import getpass
 import json
 import os
@@ -11,6 +12,7 @@ import sys
 from typing import Any
 
 from .backup import backup, restore
+from . import dream_schedule
 from .ledger import Ledger, SCOPES
 from .meditation import Meditation
 from .memory import Memory
@@ -48,6 +50,14 @@ def _parser() -> argparse.ArgumentParser:
                 sub.add_argument("--daily", action="store_true")
             else:
                 sub.add_argument("--private", action="store_true")
+    schedule = commands.add_parser("dream-schedule", help="Show or change the ledger's local daily schedule")
+    schedule.add_argument("root", type=Path)
+    setting = schedule.add_mutually_exclusive_group()
+    setting.add_argument("--at", metavar="HH:MM")
+    setting.add_argument("--off", action="store_true")
+    dream = commands.add_parser("run-dream", help="Queue today's dream and process one eligible dream")
+    dream.add_argument("root", type=Path)
+    dream.add_argument("--models", type=Path)
     dsh = commands.add_parser("dsh-turn")
     dsh.add_argument("--dsh-entry", type=Path, required=True)
     dsh.add_argument("--port", type=int, default=8764)
@@ -202,10 +212,19 @@ def _run(args: argparse.Namespace) -> Any:
         return Meditation(ledger, ModelRouter()).status()
     if command == "backfill-long":
         return {"status": Meditation(ledger, ModelRouter()).backfill_long(args.id)}
+    if command == "dream-schedule":
+        ledger.ensure_tables(dream_schedule.TABLE)
+        if args.off or args.at is not None:
+            dream_schedule.set_time(ledger, args.at, datetime.now().astimezone())
+        with ledger.transaction() as db:
+            at, last = dream_schedule.read(db)
+        return {"enabled": at is not None, "at": at, "timezone": "local", "last_slot_day": last}
     router = ModelRouter.from_file(args.models) if args.models else ModelRouter()
     if command == "ann-rebuild":
         return {"indexed": VectorSearch(ledger, router).rebuild(Privacy.PRIVATE if args.private else Privacy.NORMAL)}
     meditation = Meditation(ledger, router)
+    if command == "run-dream":
+        return meditation.run_dream()
     if args.daily:
         meditation.queue_daily()
     return {"status": meditation.run_due()}

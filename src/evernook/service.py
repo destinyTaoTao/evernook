@@ -206,7 +206,7 @@ def serve(root: Path, port: int, config: Path | None = None) -> None:
             try:
                 if "dream" in router.providers:
                     app.meditation.queue_daily(scheduled=True)
-                app.meditation.run_due()
+                app.meditation.run_due(automatic=True)
             except (MemoryFailure, sqlite3.Error):
                 # Jobs retain retry status. The server never logs dialogue or provider payloads.
                 pass

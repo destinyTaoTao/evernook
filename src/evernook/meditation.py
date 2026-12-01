@@ -13,7 +13,7 @@ from .ledger import Ledger
 from .memory import ACTION_KINDS, Draft, MAX_BASIS, Memory
 from .models import EvidenceRef, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
 from .providers import ModelRouter, SOURCE_WINDOW, source_preview
-from . import runs
+from . import dream_schedule, runs
 
 IDLE = timedelta(minutes=3)
 DIAGNOSTICS = {"job_outcomes": """CREATE TABLE IF NOT EXISTS job_outcomes(
@@ -86,7 +86,7 @@ def schedule_micro(db: sqlite3.Connection, entry: str, session: str, branch: str
 class Meditation:
     def __init__(self, ledger: Ledger, router: ModelRouter):
         self.ledger, self.memory, self.router = ledger, Memory(ledger), router
-        self.ledger.ensure_tables(DIAGNOSTICS | runs.RUN_TABLES)
+        self.ledger.ensure_tables(DIAGNOSTICS | runs.RUN_TABLES | dream_schedule.TABLE)
 
     def end_session(self, token: str, session: str, *, branch: str = "main") -> str:
         with self.ledger.transaction(write=True) as db:
@@ -119,37 +119,79 @@ class Meditation:
 
     def queue_daily(self, *, scheduled: bool = False, now: datetime | None = None) -> str | None:
         local = now or datetime.now().astimezone()
-        if scheduled and local.hour < 21:
-            return None
-        job = "dream:" + local.date().isoformat()
-        due = timestamp(local.isoformat())
-        earliest = timestamp((local - timedelta(days=7)).isoformat())
-        with self.ledger.transaction() as db:
+        if scheduled:
+            with self.ledger.transaction() as db:
+                if not dream_schedule.pending(db, local):
+                    return None
+        with self.ledger.transaction(write=True) as db:
+            day, earliest = local.date().isoformat(), local - timedelta(days=7)
+            if scheduled:
+                slot = dream_schedule.advance(db, local)
+                if slot is None:
+                    return None
+                day, earliest = slot
+            job = "dream:" + day
+            due = timestamp(local.isoformat())
             partitions = self._dream_states(db, job)
             if partitions:
                 if not any(state in {"retry", "waiting_model"} for state in partitions.values()):
                     return None
-                if scheduled or not any(state == "waiting_model" and self.router.selected("dream", tier)
-                                        for tier, state in partitions.items()):
-                    return job
-        if partitions:
-            with self.ledger.transaction(write=True) as db:
-                db.execute("UPDATE jobs SET retry=NULL WHERE id=? AND lease IS NULL AND finished IS NULL", (job,))
-            return job
-        with self.ledger.transaction() as db:
+                if not scheduled:
+                    self._wake_configured(db, job, partitions)
+                return job
             cutoff = db.execute("""SELECT max(recorded) FROM evidence WHERE hidden=0 AND privacy<2
                 AND recorded BETWEEN ? AND ? AND NOT EXISTS (
-                SELECT 1 FROM approval_intents a WHERE a.evidence=evidence.id)""", (earliest, due)).fetchone()[0]
-            previous = db.execute("""SELECT max(j.cutoff) FROM jobs j WHERE j.kind='dream'
-                AND (j.finished IS NOT NULL OR EXISTS (SELECT 1 FROM dream_partitions p WHERE p.job=j.id))""").fetchone()[0]
+                SELECT 1 FROM approval_intents a WHERE a.evidence=evidence.id)""",
+                (timestamp(earliest.isoformat()), due)).fetchone()[0]
+            previous = db.execute("SELECT max(cutoff) FROM jobs WHERE kind='dream' AND id<>?", (job,)).fetchone()[0]
             if cutoff is None or (previous and cutoff <= previous):
                 return None
-        with self.ledger.transaction(write=True) as db:
             db.execute("""INSERT INTO jobs (id,kind,due,cutoff) VALUES (?,'dream',?,?)
                 ON CONFLICT(id) DO UPDATE SET cutoff=excluded.cutoff,due=excluded.due,retry=NULL
                  WHERE jobs.finished IS NULL AND jobs.lease IS NULL AND jobs.cutoff<excluded.cutoff
                  AND NOT EXISTS (SELECT 1 FROM dream_partitions p WHERE p.job=jobs.id)""", (job, due, cutoff))
         return job
+
+    def _wake_configured(self, db: sqlite3.Connection, job: str, partitions: dict[Privacy, str]) -> None:
+        if "retry" not in partitions.values() and any(
+            state == "waiting_model" and self.router.selected("dream", tier) for tier, state in partitions.items()
+        ):
+            db.execute("UPDATE jobs SET retry=NULL WHERE id=? AND lease IS NULL AND finished IS NULL", (job,))
+
+    def run_dream(self) -> dict[str, Any]:
+        """Run one eligible dream, including older unfinished days. Never claim a micro job."""
+        local = datetime.now().astimezone()
+        self.queue_daily(now=local)
+        now = timestamp()
+        with self.ledger.transaction(write=True) as db:
+            # A prior day's Private partition may now have a local provider.
+            waiting = db.execute("""SELECT DISTINCT p.job FROM dream_partitions p JOIN jobs j ON j.id=p.job
+                WHERE j.finished IS NULL AND j.lease IS NULL AND j.retry>? AND p.state='waiting_model'""", (now,))
+            for (key,) in waiting.fetchall():
+                self._wake_configured(db, key, self._dream_states(db, key))
+            job = db.execute("""SELECT id FROM jobs WHERE kind='dream' AND finished IS NULL
+                ORDER BY (due<=? AND (retry IS NULL OR retry<=?) AND (lease_until IS NULL OR lease_until<=?)) DESC,
+                due,id LIMIT 1""", (now, now, now)).fetchone()
+            key = job["id"] if job else "dream:" + local.date().isoformat()
+        outcome = self.run_due(job_id=key)
+        with self.ledger.transaction() as db:
+            row = db.execute("SELECT finished,lease_until,retry FROM jobs WHERE id=?", (key,)).fetchone()
+            parts = {tier.name.lower(): state for tier, state in self._dream_states(db, key).items()}
+        if outcome == "model_unconfigured":
+            outcome = "waiting_model"
+        elif outcome == "idle":
+            if row is None:
+                outcome = "no_new_evidence"
+            elif row["finished"]:
+                outcome = "already_completed"
+            elif row["lease_until"] and row["lease_until"] > now:
+                outcome = "running"
+            elif "waiting_model" in parts.values() and "retry" not in parts.values():
+                outcome = "waiting_model"
+            else:
+                outcome = "deferred"
+        return {"status": outcome, "day": key.removeprefix("dream:"), "partitions": parts,
+                "retry_at": row["retry"] if row and not row["finished"] else None}
 
     @staticmethod
     def _dream_states(db: sqlite3.Connection, job: str) -> dict[Privacy, str]:
@@ -193,13 +235,16 @@ class Meditation:
                 item["error"] = runs.safe_error(item["error"])
         return {"jobs": counts, "recent": recent}
 
-    def run_due(self) -> str:
+    def run_due(self, *, automatic: bool = False, job_id: str | None = None) -> str:
         now = timestamp()
         lease = uuid4().hex
         expires = timestamp((datetime.now(UTC) + timedelta(minutes=10)).isoformat())
         with self.ledger.transaction(write=True) as db:
+            micro_only = automatic and ("dream" not in self.router.providers or dream_schedule.read(db)[0] is None)
             job = db.execute("""SELECT * FROM jobs WHERE finished IS NULL AND due<=? AND (retry IS NULL OR retry<=?)
-                              AND (lease_until IS NULL OR lease_until<=?) ORDER BY due LIMIT 1""", (now, now, now)).fetchone()
+                              AND (lease_until IS NULL OR lease_until<=?) AND (? IS NULL OR id=?)
+                              AND (NOT ? OR kind='micro') ORDER BY due,id LIMIT 1""",
+                             (now, now, now, job_id, job_id, micro_only)).fetchone()
             if job is None:
                 return "idle"
             db.execute("UPDATE jobs SET lease=?,lease_until=? WHERE id=?", (lease, expires, job["id"]))
