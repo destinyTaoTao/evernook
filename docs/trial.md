@@ -1,22 +1,38 @@
-# EverNook 0.2.0rc2 试用
+# EverNook 0.2.0rc3 试用
 
-本次试用覆盖 Windows 上的本机记忆服务、独立宿主共享记忆和 dsh Headless 单轮文本。使用新的本机 NTFS 目录。Maneki 实装、dsh Web/TUI 和两周日用仍待验收。
+rc3 包含本机实时观察页、可信终端提案收件箱和 dsh Web 紧凑召回。基础安装即可查看账本与原话；dsh Web 需要 MCP 可选依赖。
 
 ## 安装并启动本机服务
 
-在 PowerShell 7 中确认 `python --version` 输出 3.14.x。从 GitHub Releases 下载 `evernook-0.2.0rc2-py3-none-any.whl` 和 `SHA256SUMS`，用 `Get-FileHash` 核对 wheel。进入下载目录运行以下命令。第一段安装需要获取 Python 依赖，服务随后可以离线运行。
+在 PowerShell 7 中确认 `python --version` 输出 3.14.x。把 rc3 wheel、`SHA256SUMS` 和 `dsh-recall.yml` 放在同一目录。从该目录运行以下命令。首次安装会获取 Python 依赖，随后观察页可离线使用。
 
 ~~~powershell
 $trial = Join-Path $env:LOCALAPPDATA 'EverNookTrial'
 $memoryRoot = Join-Path $trial 'memory'
-python -m venv (Join-Path $trial 'venv')
-& (Join-Path $trial 'venv/Scripts/python.exe') -m pip install .\evernook-0.2.0rc2-py3-none-any.whl
+$wheel = 'evernook-0.2.0rc3-py3-none-any.whl'
+$actual = (Get-FileHash -LiteralPath $wheel -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+if ((Get-Content -LiteralPath SHA256SUMS -ErrorAction Stop) -cnotcontains "$actual  $wheel") { throw 'wheel 校验失败' }
+$python = Join-Path $trial 'venv/Scripts/python.exe'
+if (!(Test-Path $python)) { python -m venv (Join-Path $trial 'venv') }
+& $python -m pip install ".\${wheel}[mcp]"
+if ($LASTEXITCODE -ne 0) { throw '安装失败' }
 $evernook = Join-Path $trial 'venv/Scripts/evernook.exe'
-& $evernook init $memoryRoot
+if (!(Test-Path $memoryRoot)) { & $evernook init $memoryRoot }
 & $evernook serve $memoryRoot --port 18764
 ~~~
 
-账本只需初始化一次。重启时直接运行 `serve`。若已经使用该端口，可换一个本机端口，并在下方命令中使用相同端口。
+已有 rc2 试用环境先停止运行中的服务、观察和 MCP 进程，再用原虚拟环境和原账本路径执行以上安装。已有目录会跳过初始化，已有配对可继续使用。只使用本机功能时，安装命令可简化为 `& $python -m pip install $wheel`。若服务端口已占用，可换一个端口，并同步修改宿主配置。
+
+## 打开实时观察页
+
+在另一终端运行以下命令，浏览器会打开同一账本。观察页在每次刷新时一起读取生效记忆和最近原话。可保持页面打开，继续下一节写入合成记录并观察变化。Ctrl+C 关闭观察页进程。
+
+~~~powershell
+$trial = Join-Path $env:LOCALAPPDATA 'EverNookTrial'
+& (Join-Path $trial 'venv/Scripts/evernook.exe') watch (Join-Path $trial 'memory')
+~~~
+
+待审提醒可在可信终端通过 `evernook inbox <账本目录>` 对照原话逐项处理。接入 dsh Web 时，使用随 wheel 提供的 `dsh-recall.yml`，把其中的可执行文件、令牌路径和端口换为本机试用环境的值，再按[宿主接入步骤](hosts.md#在-dsh-web-对话中按需召回)启动。
 
 ## 离线验证两个宿主
 
@@ -59,6 +75,10 @@ $question | & $evernook dsh-turn --dsh-entry $entry --port 18764 pilot turn-1
 
 ## 候选验证记录
 
+- rc3 在 Windows、Python 3.14.4 上使用全新环境安装 wheel。安装的 26 个包文件与构建源码逐一核对，包含观察页的 HTML、CSS 和 JavaScript。启用 MCP、ANN 和开发依赖后，安装包运行 45 项测试全部通过，`pip check` 通过，严格类型检查覆盖 22 个源文件。
+- 用 GitHub Release 草稿中经过 SHA-256 核对的 rc2 wheel 创建合成账本，再在原虚拟环境升级到仅含基础依赖的 rc3。旧配对、幂等回执、置顶原话、生效事实、待审提案、Private 读取范围和已有撤回均通过核对。Chrome 从安装后的观察页读到旧事实和引文，保留页面时撤回旧来源并新增原话，下一次刷新显示新记录、移除旧事实及引文。
+- 安装后的 rc3 MCP 通过随包示例加载到隔离的 dsh Web 0.2.2-rc.5。宿主调用召回工具读到合成编号，同词 Private 原话未进入工具结果。本次验证使用工具调用；真实 DeepSeek 自主选择工具的验证记录见下文。
+
 - rc2 在 Windows、Python 3.14.4 上独立安装 wheel（含可选 MCP 和 ANN）。40 项测试通过，环境依赖检查通过，严格类型检查覆盖 20 个源文件。
 - 从 Release 草稿重新下载 rc2 wheel 并核对 SHA-256，在仅安装基础依赖的新环境中验证了 60 条合成消息的同一段长会话。三次独立启动 `run-jobs` 调用真实 DeepSeek，逐页核对处理回执，累计正好覆盖前 24、48、60 条；第四次返回 `idle`。这轮每批接纳 2 条派生记录。随后用另一配对身份运行真实 dsh，分别查到第 1、31、60 条用户原话。三次注入的证据 ID、角色和原文均匹配，最终答复逐字包含对应整句。可用安装 wheel 的解释器运行 [长会话验收脚本](../scripts/smoke_long_session.py)，参数为 dsh 的 `lib/bin.js` 路径；该脚本调用计费模型。
 - rc2 使用三个独立合成账本，分别运行真实 DeepSeek 会话沉淀、每日沉淀和 dsh Headless 问答。“这周不用提醒我买纸盒”未产生待办或关怀提醒，答复保留了否定意思。
@@ -67,7 +87,7 @@ $question | & $evernook dsh-turn --dsh-entry $entry --port 18764 pilot turn-1
 
 真实模型验证使用预设合成输入。更广的中文问答质量、实际桌宠接入和日用稳定性仍需验收。[测试范围与既有本机测量](current-architecture.md)
 
-### rc2 发布后的源码验证
+### rc2 候选包之后的源码验证
 
 从源码在全新环境安装含 MCP 的 wheel，以隔离的 dsh 0.2.2-rc.5 Web profile 加载[只读接入示例](../examples/dsh-recall.yml)。在宿主进程内调用已注册的 `mcp__evernook__recall`，读到了另一配对身份写入的合成编号，同词的 Private 原话未返回。这次验证覆盖宿主加载、工具调用及真实本机服务；浏览器对话、模型自主选工具及长期日用仍待验收。[接入步骤](hosts.md#在-dsh-web-对话中按需召回)
 

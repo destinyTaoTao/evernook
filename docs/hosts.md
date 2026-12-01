@@ -37,7 +37,7 @@ $env:EVERNOOK_TOKEN = (evernook pair $memoryRoot dsh-pilot capture recall | Conv
 
 ### 在 dsh Web 对话中按需召回
 
-从当前源码安装 `.[mcp]`，启动 EverNook 服务。dsh 0.2.2-rc.5 的 Web profile 可以通过 stdio MCP 加载 `mcp__evernook__recall`。在可信 PowerShell 中为它创建仅召回身份，把令牌写入已初始化的 owner-only 账本目录：
+按[试用说明](trial.md)安装 rc3 wheel 和 MCP 可选依赖，启动 EverNook 服务。dsh 0.2.2-rc.5 的 Web profile 可以通过 stdio MCP 加载 `mcp__evernook__recall`。在可信 PowerShell 中为它创建仅召回身份，把令牌写入已初始化的 owner-only 账本目录：
 
 ~~~powershell
 $pair = evernook pair $memoryRoot dsh-web-read recall | ConvertFrom-Json
@@ -110,6 +110,6 @@ print(bundle["evidence"])
 
 ## 用户确认
 
-从当前源码安装后，在可信本机终端运行 `evernook inbox <账本目录>`，可按顺序查看本次打开时已有的待审提案。终端同时显示摘要、隐私级别、时间和被引用的整条原话。输入 `y` 同意、`n` 拒绝、回车跳过或 `q` 退出。每个决定单独保存；审查期间来源被撤回或版本已变化时，该项不会获批。对夹杂闲聊或带条件的事项，模型可给出简短提案，可信人员核对原话后决定。
+安装 rc3 后，在可信本机终端运行 `evernook inbox <账本目录>`，可按顺序查看本次打开时已有的待审提案。终端同时显示摘要、隐私级别、时间和被引用的整条原话。输入 `y` 同意、`n` 拒绝、回车跳过或 `q` 退出。每个决定单独保存；审查期间来源被撤回或版本已变化时，该项不会获批。对夹杂闲聊或带条件的事项，模型可给出简短提案，可信人员核对原话后决定。
 
 可信交互层应向用户展示具体提案和此刻的依据。保存当前用户的明确确认消息，将 proposal 绑定到展示的提案 ID，并按意图设置 approve。随后使用独立 confirm 凭据提交同一个提案 ID、确认事件 ID 与同一批准值。一个确认只能绑定一条提案。confirm 凭据只进可信交互或维护终端。自动模型、MCP 和普通会话身份不得读取或持有。缺少独立可信交互凭据时，可在本机终端运行 evernook review <账本目录> <提案 ID>。核心人设和画像也可从可信本机编辑 Markdown 的用户设定区。
