@@ -1,0 +1,191 @@
+import json
+from importlib.util import find_spec
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase, skipUnless
+from unittest.mock import patch
+
+from evernook import Event, EvidenceRef, Ledger, MemoryFailure, Privacy
+from evernook import consolidation
+from evernook.catalog import query
+from evernook.memory import Draft
+from evernook.meditation import Meditation
+from evernook.providers import ModelRouter, Provider
+from evernook.vector import VectorSearch
+
+
+class ConsolidationTests(TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.ledger = Ledger.create(Path(temp.name) / "fixture")
+        self.token = self.ledger.pair("fixture", {"capture", "recall"})
+        model = Provider("http://127.0.0.1:19111", "synthetic")
+        self.router = ModelRouter({"dream": {"local": model}, "micro": {"local": model}})
+        self.worker = Meditation(self.ledger, self.router)
+
+    def parent(self, slot, text, *, kind="episode", topic="工作项目", at=None, basis=(), level=Privacy.NORMAL):
+        key = self.ledger.capture(self.token, Event("fixture", slot, "user", text, occurred_at=at, privacy=level))
+        ref = EvidenceRef(key, 0, len(text), text)
+        with self.ledger.transaction(write=True) as db:
+            item = self.worker.memory._propose(db, Draft(kind, slot, text, (ref,), topic=topic),
+                                               materialize=True, basis=frozenset(basis))
+        if kind == "experience":
+            self.worker.memory.owner_decide(item, accept=True)
+        return item, {"id": key, "quote": text}
+
+    @staticmethod
+    def merge(parents, slot="aggregate"):
+        return {"kind": "insight", "slot": slot, "text": "样例索引采用分段构建。",
+                "sources": [p[1] for p in parents], "merge_subject": "样例索引", "merge_of": [p[0] for p in parents]}
+
+    def read(self, resource, **args):
+        with self.ledger.transaction() as db:
+            return query(db, 0, resource, **args)
+
+    def run_daily(self, drafts):
+        with patch.object(self.router, "summarize", return_value=drafts):
+            return self.worker.run_dream()
+
+    def test_merge_archives_all_parents_preserves_lineage_and_inherited_withdrawal(self):
+        extra = self.ledger.capture(self.token, Event("background", "0", "user", "样例索引的独立依据"))
+        parents = [self.parent("one", "昨天启动样例索引的分段构建", at="2026-01-01T00:30:00+08:00",
+                               basis=[extra]),
+                   self.parent("two", "样例索引完成分段构建", kind="experience"),
+                   self.parent("three", "样例索引通过分段构建验证", kind="insight")]
+        draft = {**self.merge(parents), "text": "昨天启动样例索引的分段构建，随后验证通过。"}
+        reply = {"choices": [{"message": {"content": json.dumps({"drafts": [draft]})}}]}
+        with patch.object(self.router, "_request", return_value=reply) as request:
+            self.assertEqual(self.worker.run_dream()["status"], "completed")
+            payload = json.loads(request.call_args.args[2]["messages"][-1]["content"])
+            self.assertEqual({r["id"] for r in payload["background"]}, {p[0] for p in parents})
+            self.assertEqual(next(r["day"] for r in payload["sources"] if r["id"] == parents[0][1]["id"]),
+                             "2026-01-01")
+        current, = self.read("memories")["items"]
+        self.assertIn("2025-12-31启动", current["text"])
+        history = self.read("memories", state="historical")["items"]
+        self.assertEqual({r["id"] for r in history}, {p[0] for p in parents})
+        detail = self.read("memory_detail", id=current["id"])
+        self.assertEqual(set(detail["merge_of"]), {p[0] for p in parents})
+        self.assertEqual({r["id"] for r in detail["sources"]}, {p[1]["id"] for p in parents})
+        for key, citation in parents:
+            self.assertTrue(self.read("memory_detail", id=key)["archived"])
+            self.assertEqual(self.read("evidence_detail", id=citation["id"])["text"], citation["quote"])
+        with self.ledger.transaction() as db:
+            # Emulate a still-loaded ANN file returning only old sequence numbers.
+            stale = self.worker.memory._memory_candidates(db, "", [p[0] for p in parents], 0)
+            self.assertFalse(stale)
+            basis = {row[0] for row in db.execute("SELECT evidence FROM memory_basis WHERE memory=?", (current["id"],))}
+            approval = db.execute("SELECT approval FROM memories WHERE id=?", (parents[1][0],)).fetchone()[0]
+            self.assertIn(approval, basis)
+            self.assertIn(extra, basis)
+        self.ledger.hide(extra)
+        self.assertEqual(self.read("memories")["items"], [])
+        self.ledger.hide(extra, purge=True)
+        with self.ledger.transaction() as db:
+            self.assertIsNone(db.execute("SELECT id FROM memories WHERE id=?", (current["id"],)).fetchone())
+
+    def test_invalid_cross_topic_private_and_missing_citations_leave_parents_current(self):
+        a = self.parent("a", "样例索引分批验证")
+        b = self.parent("b", "样例索引完成验证")
+        c = self.parent("c", "样例索引课程笔记", topic="学习研究")
+        unrelated = self.parent("other", "绘画展览开放入场")
+        private = self.parent("private", "样例索引本机信息", level=Privacy.PRIVATE)
+        invalid = [self.merge([a, c], "cross"), self.merge([a, unrelated], "unrelated"),
+                   self.merge([a, private]), self.merge([a, a]),
+                   {**self.merge([a, b]), "sources": [a[1]]}]
+        self.assertEqual(self.run_daily(invalid)["status"], "completed")
+        self.assertEqual({r["id"] for r in self.read("memories")["items"]}, {a[0], b[0], c[0], unrelated[0]})
+        self.assertEqual(self.read("memories", state="historical")["items"], [])
+
+    def test_overlapping_merges_archive_only_first_eligible_group(self):
+        a = self.parent("a", "样例索引分段构建")
+        b = self.parent("b", "样例索引支持分段恢复")
+        c = self.parent("c", "样例索引验证分段读取")
+        self.run_daily([self.merge([a, b]), self.merge([b, c], slot="another")])
+        self.assertEqual({r["id"] for r in self.read("memories", state="historical")["items"]}, {a[0], b[0]})
+        self.assertEqual(self.worker.status()["recent"][0]["rejected"], 1)
+        self.assertIn(c[0], {r["id"] for r in self.read("memories")["items"]})
+
+    def test_interrupted_commit_rolls_back_archives_and_replay_runs_once(self):
+        parents = [self.parent("one", "样例索引分段构建"), self.parent("two", "样例索引分段校验")]
+        job = self.worker.queue_daily()
+        with patch.object(self.router, "summarize", return_value=[self.merge(parents)]):
+            with patch("evernook.meditation.runs.finish", side_effect=RuntimeError("simulated crash")):
+                with self.assertRaisesRegex(RuntimeError, "simulated crash"):
+                    self.worker.run_due(job_id=job)
+            with self.ledger.transaction(write=True) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM dream_merges").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT count(*) FROM memories WHERE state='active'").fetchone()[0], 2)
+                db.execute("UPDATE jobs SET lease_until=due WHERE id=?", (job,))
+            self.worker = Meditation(Ledger(self.ledger.root), self.router)
+            self.assertEqual(self.worker.run_due(job_id=job), "completed")
+            self.assertEqual(self.worker.run_due(job_id=job), "idle")
+        self.assertEqual(len(self.read("memories")["items"]), 1)
+
+    @skipUnless(find_spec("usearch"), "optional ANN dependency")
+    def test_loaded_ann_filters_retired_parents_before_and_after_rebuild(self):
+        parents = [self.parent("one", "样例索引分段构建"), self.parent("two", "样例索引分段校验")]
+        model = Provider("http://127.0.0.1:19112", "synthetic")
+        vectors = VectorSearch(self.ledger, ModelRouter({"embedding": {"local": model}}))
+        with patch.object(ModelRouter, "embeddings", side_effect=lambda tier, texts, **kw: [[1., 0.] for _ in texts]):
+            self.assertEqual(vectors.rebuild(), 2)
+            self.assertEqual(set(vectors.search("样例索引")), {p[0] for p in parents})
+            self.run_daily([self.merge(parents)])
+            self.assertEqual(vectors.search("样例索引"), [])
+            self.assertEqual(vectors.rebuild(), 1)
+            self.assertEqual(vectors.search("样例索引"), [self.read("memories")["items"][0]["id"]])
+
+    def test_withdrawal_while_model_runs_rejects_entire_merge(self):
+        parents = [self.parent("one", "样例索引分段构建"), self.parent("two", "样例索引分段校验")]
+        def delayed(*args, **kwargs):
+            self.ledger.hide(parents[0][1]["id"])
+            return [self.merge(parents)]
+
+        with patch.object(self.router, "summarize", side_effect=delayed):
+            self.assertEqual(self.worker.run_dream()["status"], "completed")
+        self.assertEqual([r["id"] for r in self.read("memories")["items"]], [parents[1][0]])
+        self.assertEqual(self.read("memories", state="historical")["items"], [])
+
+    def test_historical_approval_text_and_noncurrent_parent_are_excluded(self):
+        first = self.parent("one", "样例索引先检查页码")
+        second = self.parent("two", "样例索引随后检查色标")
+        approval_text = "这是一条内部确认回执"
+        approval = self.ledger.capture(self.token, Event("fixture", "owner", "user", approval_text,
+                                                        proposal=first[0], approve=True))
+        with self.ledger.transaction(write=True) as db:
+            legacy = self.worker.memory._propose(db, Draft("insight", "legacy", approval_text, (
+                EvidenceRef(approval, 0, len(approval_text), approval_text),)), materialize=True)
+
+        def changed(*args, **kw):
+            self.assertNotIn(approval, {s["id"] for s in args[2]})
+            self.assertNotIn(legacy, {p["id"] for p in kw["background"]})
+            ref = second[1]
+            with self.ledger.transaction(write=True) as db:
+                self.worker.memory._propose(db, Draft("episode", "two", "新版本",
+                    (EvidenceRef(ref["id"], 0, len(ref["quote"]), ref["quote"]),)), materialize=True)
+            return [self.merge([first, second])]
+
+        with patch.object(self.router, "summarize", side_effect=changed):
+            self.assertEqual(self.worker.run_dream()["status"], "completed")
+        with self.ledger.transaction() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM dream_merges").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT state FROM memories WHERE id=?", (first[0],)).fetchone()[0], "active")
+
+    def test_micro_cannot_merge_or_archive(self):
+        parents = [self.parent("one", "样例索引分段构建"), self.parent("two", "样例索引完成构建")]
+        job = self.worker.end_session(self.token, "fixture")
+        with patch.object(self.router, "summarize", return_value=[{**self.merge(parents), "kind": "episode"}]):
+            self.assertEqual(self.worker.run_due(job_id=job), "completed")
+        self.assertEqual({r["id"] for r in self.read("memories")["items"]}, {p[0] for p in parents})
+
+    def test_calendar_anchors_never_use_job_clock_or_assume_a_timezone(self):
+        ref = EvidenceRef("one", 0, 0, "下周一交接，明天检查记录")
+        two = EvidenceRef("two", 0, 0, "明天记录")
+        sources = {"one": {"local_at": "2026-01-01T00:01:00+14:00"}, "two": {}}
+        self.assertEqual(consolidation.anchor_dates("下周一交接，明天检查", (ref,), sources), "2026-01-05交接，2026-01-02检查")
+        self.assertEqual(consolidation.anchor_dates("明天记录", (ref, two), sources), "明天记录")
+        sources["two"]["local_at"] = "2025-12-31T23:59:00-10:00"
+        self.assertEqual(consolidation.anchor_dates("明天记录", (ref, two), sources), "明天记录")
+        with self.assertRaisesRegex(MemoryFailure, "unsupported_dream_date"):
+            consolidation.anchor_dates("2026-05-10记录", (two,), sources)

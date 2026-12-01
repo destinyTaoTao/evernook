@@ -8,13 +8,16 @@ EverNook 服务在固定环回地址上运行。每个宿主使用独立令牌�
 
 | op | 参数 | 权限 |
 | --- | --- | --- |
-| capture | session、source、role、text。可选 occurred_at、branch、privacy、stream。确认事件额外指定 proposal 与 approve | capture |
+| capture | session、source、role、text。可选 occurred_at、branch、privacy、stream、receipt_details。确认事件额外指定 proposal 与 approve | capture |
 | capture.receipt | session、source，可选 branch。只查当前配对来源的已保存 ID | capture |
 | stream.append | session、source、part、text。可选 carry、final、branch | capture |
 | stream.read | session、source，可选 branch | capture |
 | session.end | session，可选 branch | capture |
 | pin | evidence，来自当前入口的用户原话 ID | capture |
-| context | query，可选 budget、deep、egress、remote_embedding、exclude_evidence | recall |
+| context | query，可选 topic、budget、deep、egress、remote_embedding、exclude_evidence | recall |
+| memory_map | 可选 budget、egress。返回当前可见主题、数量、更新时间和摘录 | recall |
+| read_topic | topic，可选 budget、egress。最多返回 50 条当前记忆 | recall |
+| read_fact | slot，可用 fact_key 或已知槽；可选 valid_at、known_at、budget、egress | recall |
 | status | 无，返回近期任务状态与计数 | 独立 confirm 或 private_confirm |
 | evidence | evidence | recall。本地读取 Private 需要 private |
 | fact | slot，可选 valid_at、known_at | recall |
@@ -22,7 +25,7 @@ EverNook 服务在固定环回地址上运行。每个宿主使用独立令牌�
 | proposal.decide | memory_id、approval_id，可选 accept | 独立 confirm。私密提案使用独立 private_confirm |
 | browse | resource 与该资源的筛选、游标或 ID | 独立 browse，可附加 private、browse_jobs |
 
-session 和 source 使用宿主稳定 ID。跨运行重试时保留 branch 和原始参数。occurred_at 是带时区 ISO 8601。未填写时保存时间用作发生时间。privacy 为 0（Normal）、1（Private）或 2（Secret）。Secret 默认拒收，须先在可信本机初始化保险库。宿主已保存本轮问题时，可将其回执 ID 作为 exclude_evidence。上下文跳过这条原文和依赖它的派生记忆，版本、确认与撤回仍按当前账本状态判断。
+session 和 source 使用宿主稳定 ID。跨运行重试时保留 branch 和原始参数。occurred_at 接受带时区的 ISO 8601 或 Unix 毫秒整数。前者保留来源日历，后者只表明瞬间。未填写时保存时间用作发生时间。receipt_details=true 时，回执还返回本次是否新建及是否为可见 Normal，供宿主决定是否展示。privacy 为 0（Normal）、1（Private）或 2（Secret）。Secret 默认拒收，须先在可信本机初始化保险库。宿主已保存本轮问题时，可将其回执 ID 作为 exclude_evidence。上下文跳过这条原文和依赖它的派生记忆，版本、确认与撤回仍按当前账本状态判断。
 
 ### 账本浏览与同步
 
@@ -76,7 +79,7 @@ $env:EVERNOOK_TOKEN = (evernook pair $memoryRoot dsh-pilot capture recall | Conv
 
 ### 在 dsh Web 对话中按需召回
 
-按[试用说明](trial.md)安装 rc6 wheel 和 MCP 可选依赖，启动 EverNook 服务。dsh 0.2.2-rc.5 的 Web profile 可以通过 stdio MCP 加载 `mcp__evernook__recall`。在可信 PowerShell 中为它创建仅召回身份，把令牌写入已初始化的 owner-only 账本目录：
+按[试用说明](trial.md)安装 0.3.0rc1 wheel 和 MCP 可选依赖，启动 EverNook 服务。dsh 0.2.2-rc.5 的 Web profile 可以通过 stdio MCP 加载 `mcp__evernook__recall`。在可信 PowerShell 中为它创建仅召回身份，把令牌写入已初始化的 owner-only 账本目录：
 
 ~~~powershell
 $pair = evernook pair $memoryRoot dsh-web-read recall | ConvertFrom-Json
@@ -92,7 +95,9 @@ dsh web --patch ./dsh-recall.yml
 
 可先在另一个采集身份下保存带唯一编号的合成记录，再在 Web 对话中要求“调用 EverNook 查蓝色纸样盒的编号，并引用原话”。工具每次向服务取可出机的上下文，返回原话角色、UTC 时间和本次结果内的来源编号。历史文字一律作为背景资料。关闭此次 Web 会话即退出该接入。该入口只提供按需读取；自动采集和会话结束回执仍由具备采集权限的宿主提供。
 
-普通 `rpc context` 和默认 `mcp` 保留完整回执 ID 和原文跨度。单轮 `dsh-turn` 和 `mcp --compact` 给模型的投影省略空层、账本 ID 和检索元数据。预算按服务端完整记忆包的 UTF-8 字节计算。
+MCP 提供 `memory_map`、`read_topic`、`recall` 和 `read_fact`，四者强制使用出机视图。先查地图可获得允许的主题，按主题读取时可用事实键继续查版本。带 topic 的 recall 只返回该主题的当前匹配项；deep 可查关联原话。recall 可选 format="markdown" 返回中文文本，默认沿用 JSON。
+
+普通 `rpc context` 和默认 `mcp` 保留完整回执 ID 和原文跨度。单轮 `dsh-turn` 和 `mcp --compact` 给模型的投影省略空层并采用轮内来源编号，保留继续查询所需的事实键。预算按服务端完整记忆包的 UTF-8 字节计算。
 
 ### 持续采集一个 dsh Web 会话
 

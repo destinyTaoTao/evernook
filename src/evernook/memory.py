@@ -12,6 +12,7 @@ from threading import Lock
 from typing import Any, cast
 from uuid import uuid4
 
+from . import topics
 from .ledger import Ledger
 from .lexical import index_terms, normalize, query_expression
 from .models import EvidenceRef, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
@@ -49,17 +50,68 @@ def _link_citations(db: sqlite3.Connection, *, item: str | None = None, fact: st
         db.execute(query)
 
 
+_WHEN = (r"(?:(?:在)?(?:今天|明天|后天|(?:下|这)?周[一二三四五六日天末]?|届时))?"
+         r"(?:早上|上午|中午|下午|晚上)?(?:[零一两二三四五六七八九十\d]{1,3}点(?:半)?)?")
+_REQUEST = re.compile(
+    rf"{_WHEN}(?:(?:请问)?(?P<modal>(?:你)?(?:能不能|可不可以|能否|可以|能))(?:麻烦你)?|请你?|麻烦你?)?"
+    rf"{_WHEN}(?:记得)?(?:帮我)?(?:提醒我|问我)(?!的|们|家|爸|妈|哥|姐|弟|妹|朋友|同事|同学|孩子)(?:一下)?")
+_ACTION_DOUBT = re.compile(
+    r"不|别|没|未|无须|无需|取消|作废|算了|撤销|收回|如果|要是|假如|假设|除非|的话|要看|"
+    r"也许|可能|或许|是否|还是|谁|为何|怎么|哪|说|举例|例如|示例|开玩笑|"
+    r"[吗嘛呢么？?。！!；;：:\"“”‘’\n\r]|"
+    r"\b(?:not|never|if|unless|cancel|maybe|perhaps|instead|example|said|whether|but|actually)\b"
+    r"|n['’]t\b", re.I)
+_SENSITIVE_ACTION = re.compile(
+    r"密码|口令|令牌|密钥|身份证|银行卡|病历|病情|诊断|复诊|服药|吃药|处方|"
+    r"\b(?:password|token|diagnosis|prescription|medication)\b", re.I)
+
+
 def _explicit_action(text: str) -> bool:
-    # Auto-publish only literal, affirmative first-person requests. Other formulations go to review.
-    return (bool(re.match(r"^(?:(?:今天|明天|后天|下周|这周|周末|请|记得|届时))*"
-                          r"(?:提醒我|问我|我会|我计划|我要)|^(?:please )?remind me to\b", text, re.I))
-            and not re.search(r"不|别|没|无须|无需|取消|如果|要是|假如|除非|[？?]|"
-                              r"\b(?:not|never|if|unless|cancel|don't)\b", text, re.I))
+    # Consume the polite frame first. A question mark alone does not establish intent.
+    sentence = text.removesuffix("。").removesuffix("!").removesuffix("！")
+    question = sentence.endswith(("?", "？"))
+    if question:
+        sentence = sentence[:-1]
+    request = _REQUEST.match(sentence)
+    if request:
+        payload = sentence[request.end():]
+        ending = re.search(r"(?:[，,]?(?:好吗|好么|可以吗|行吗)|吗)$", payload)
+        if ending:
+            if ending.group() == "吗" and (not request["modal"] or payload.endswith("了吗")):
+                return False
+            payload = payload[:ending.start()]
+        elif question and not request["modal"]:
+            return False
+    else:
+        english = re.match(r"(?:(?P<modal>can|could|would) you )?(?:please )?remind me to ", sentence, re.I)
+        if english:
+            if question and not english["modal"]:
+                return False
+            payload = sentence[english.end():].removesuffix(".")
+        else:
+            commitment = re.match(rf"{_WHEN}(?:我会|我计划|我要)", sentence)
+            if question or not commitment:
+                return False
+            payload = sentence[commitment.end():]
+    # A second clause may qualify or withdraw the request. Allow enumerated check steps.
+    return (bool(payload.strip()) and not _ACTION_DOUBT.search(payload) and not _SENSITIVE_ACTION.search(payload)
+            and not re.search(r"[，,](?!\s*(?:检查|核对|确认))|\.(?!\d)", payload)
+            and not credential_signal(text) and redact_for_egress(text) == text)
+
+
+_PREFER = r"我(?:平时|通常|一般)?(?:更|比较)?(?:喜欢|偏好|倾向于|习惯)"
+_DETAIL = r"(?:简洁|简短|详细|精简)"
+_FORMAT = r"(?:列表|表格|Markdown)"
+_TOOL = r"(?:Python|Java|Git|VS Code|TypeScript)"
+_INTEREST = r"(?:阅读|看书|散步|绘画|画画|摄影|音乐)"
 SAFE_PREFERENCES = {
-    "answer_detail": re.compile(r"(?:我喜欢|我更喜欢|我偏好)(?:简洁|简短|详细|精简)(?:的回答)?[。！!]?"),
-    "answer_format": re.compile(r"(?:我喜欢|我偏好)(?:列表|表格|Markdown)(?:格式)?[。！!]?"),
-    "technology_tool": re.compile(r"(?:我喜欢|我偏好)使用(?:Python|Java|Git|VS Code|TypeScript)[。！!]?"),
-    "general_interest": re.compile(r"(?:我喜欢|我对)(?:阅读|散步|绘画|摄影|音乐)(?:感兴趣)?[。！!]?"),
+    "answer_detail": re.compile(rf"(?:{_PREFER}(?:{_DETAIL}(?:一?点)?(?:的(?:回答|回复))?"
+                               rf"|(?:回答|回复)(?:得)?{_DETAIL}(?:一?点)?)"
+                               rf"|以后(?:回答|回复)(?:我)?(?:时)?[，,]?(?:请)?(?:尽量)?{_DETAIL}(?:一?点)?)[。！!]?"),
+    "answer_format": re.compile(rf"{_PREFER}(?:用)? *{_FORMAT} *(?:格式|排版|回答|回复|的回答)?[。！!]?", re.I),
+    "technology_tool": re.compile(rf"(?:{_PREFER}(?:使用|用)?|我(?:平时|通常|一般)(?:常用|使用|用)|我常用)"
+                                  rf"\s*{_TOOL}[。！!]?", re.I),
+    "general_interest": re.compile(rf"(?:{_PREFER}{_INTEREST}|我对{_INTEREST}(?:很|比较)?感兴趣)[。！!]?"),
 }
 
 
@@ -75,6 +127,7 @@ class Draft:
     expires_at: str | None = None
     fact_versions: tuple[str, ...] = ()
     review_required: bool = False
+    topic: str | None = None
 
 
 class Memory:
@@ -172,6 +225,8 @@ class Memory:
                 or draft.action not in FACT_ACTIONS | {"close"}):
             raise MemoryFailure("invalid_draft")
         identifier(draft.slot)
+        if draft.topic is not None:
+            topics.validate(draft.topic)
         body = bounded_text(draft.text, 4096)
         if credential_signal(body):
             raise MemoryFailure("sensitive_draft")
@@ -231,6 +286,8 @@ class Memory:
                     draft.target, state, base, now if publish else None))
         db.executemany("INSERT OR IGNORE INTO refs VALUES (?,?,?,?)",
                        [(memory_id, r.id, r.start, r.end) for r in draft.refs])
+        if draft.topic is not None:
+            db.execute("UPDATE memory_topics SET topic=? WHERE memory=?", (draft.topic, memory_id))
         db.executemany("INSERT INTO memory_basis VALUES (?,?)", [(memory_id, evidence) for evidence in sorted(basis)])
         if draft.kind in ACTION_KINDS:
             _link_citations(db, item=memory_id)
@@ -245,7 +302,8 @@ class Memory:
                            (memory_id, ref.id, ref.start, ref.end, int(privacy), body, memory_id))
             db.executemany("INSERT OR IGNORE INTO action_facts VALUES (?,?)",
                            [(memory_id, fact) for fact in draft.fact_versions])
-            if materialize and not draft.review_required and self._literal_action(db, memory_id, draft.action, body):
+            if (materialize and privacy == Privacy.NORMAL and not draft.review_required
+                    and self._literal_action(db, memory_id, draft.action, body)):
                 db.execute("UPDATE memories SET state='active',decided=? WHERE id=?", (now, memory_id))
                 publish = True
         if publish:
@@ -259,10 +317,10 @@ class Memory:
             return False
         quote = draft.refs[0]
         row = db.execute("SELECT role,body FROM evidence WHERE id=?", (quote.id,)).fetchone()
-        original = row["body"].strip()
-        if row["role"] != "user" or original != quote.quote.strip() or draft.text.strip() != original:
+        original = row["body"]
+        if row["role"] != "user" or quote.quote != original or draft.text != original:
             return False
-        if not pattern.fullmatch(original):
+        if not pattern.fullmatch(original.strip()):
             return False
         if head and normalize(head["body"]) != normalize(draft.text):
             return False
@@ -400,7 +458,7 @@ class Memory:
 
     def context(self, token: str, query: str, *, budget: int = DEFAULT_BUDGET, deep: bool = False,
                 vector_ids: Sequence[str] = (), egress: bool = False,
-                exclude_evidence: str | None = None) -> dict[str, Any]:
+                exclude_evidence: str | None = None, topic: str | None = None) -> dict[str, Any]:
         bounded_text(query, 4096, empty=True)
         if type(budget) is not int or not 512 <= budget <= 65536 or type(deep) is not bool:
             raise MemoryFailure("invalid_budget")
@@ -416,6 +474,26 @@ class Memory:
         with self.ledger.transaction() as db:
             _, scopes = self.ledger.authorize(db, token, "recall")
             ceiling = int("private" in scopes and not egress)
+            if topic is not None:
+                rows = topics.items(db, ceiling, now, topic, query=query, expression=expression, deep=deep,
+                                    vector_ids=vector_ids[:24], exclude=exclude_evidence)
+                seen: set[str] = set()
+                for position, row in enumerate(rows):
+                    if position == 48:
+                        bundle["truncated"] = True
+                        break
+                    item = self._item(db, row)
+                    self._add(bundle, "memories", item, budget, budget, egress=egress)
+                    if deep:
+                        for ref in item["sources"]:
+                            if ref["id"] in seen:
+                                continue
+                            seen.add(ref["id"])
+                            original = db.execute("SELECT * FROM evidence WHERE id=? AND hidden=0 AND privacy<=?",
+                                                  (ref["id"], ceiling)).fetchone()
+                            if original is not None:
+                                self._add(bundle, "evidence", self._original_item(original), budget, budget, egress=egress)
+                return bundle
             preface_budget = budget - budget // 3 if exact else budget
             for layer in ("soul", "user", "active"):
                 limit = budget // (3 if layer == "soul" else 4)
@@ -445,6 +523,16 @@ class Memory:
                 self._add(bundle, "memories", self._item(db, row), budget, budget, egress=egress)
             if expression and (deep or len(bundle["memories"]) < 2 or exact and not bundle["evidence"]):
                 self._add_originals(db, bundle, expression, ceiling, exclude_evidence, budget, budget, egress)
+            # Give original evidence priority. Add navigation only in the remaining budget.
+            bundle["topic_index"] = []
+            if len(encode(bundle).encode()) >= budget:
+                del bundle["topic_index"]
+            else:
+                for entry in topics.index(db, ceiling, now, exclude_evidence):
+                    bundle["topic_index"].append(entry)
+                    if len(encode(bundle).encode()) > budget:
+                        bundle["topic_index"].pop()
+                        break
         with self._access_lock:
             if len(self._accesses) > 4096:
                 self._accesses.clear()
@@ -519,6 +607,8 @@ class Memory:
                 item.pop(field, None)
             if item.get("slot") not in SAFE_SLOTS.get(layer, frozenset()):
                 item.pop("slot", None)
+            if item.get("kind") == "fact":
+                item["fact_key"] = "fact:" + item["id"]
         bundle[layer].append(item)
         if len(encode(bundle[layer]).encode()) > limit or len(encode(bundle).encode()) > total - 1:
             bundle[layer].pop()

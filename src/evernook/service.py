@@ -12,11 +12,13 @@ from typing import Any, cast
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
+from . import topics
 from .browse import browse
+from .catalog import readable_memory
 from .ledger import Ledger
 from .meditation import Meditation
 from .memory import DEFAULT_BUDGET, Memory
-from .models import Event, MemoryFailure, Privacy, bounded_text, encode, identifier
+from .models import Event, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
 from .providers import ModelRouter, NoRedirect
 from .safety import credential_signal
 from .vector import VectorSearch
@@ -35,7 +37,7 @@ class Application:
 
     def context(self, token: str, query: str, *, budget: int = DEFAULT_BUDGET, deep: bool = False,
                 egress: bool = True, remote_embedding: bool = False,
-                exclude_evidence: str | None = None) -> dict[str, Any]:
+                exclude_evidence: str | None = None, topic: str | None = None) -> dict[str, Any]:
         bounded_text(query, 4096, empty=True)
         if type(egress) is not bool or (egress and credential_signal(query)):
             raise MemoryFailure("unsafe_query")
@@ -43,6 +45,8 @@ class Application:
             raise MemoryFailure("invalid_remote_embedding")
         if exclude_evidence is not None:
             identifier(exclude_evidence)
+        if topic is not None:
+            topics.validate(topic)
         with self.ledger.transaction() as db:
             _, scopes = self.ledger.authorize(db, token, "recall")
         # A query from an explicitly local-only request must never use a remote provider.
@@ -52,14 +56,61 @@ class Application:
                                           allow_remote=remote_embedding)
                       if not credential_signal(query) else [])
         return self.memory.context(token, query, budget=budget, deep=deep, vector_ids=vector_ids, egress=egress,
-                                   exclude_evidence=exclude_evidence)
+                                   exclude_evidence=exclude_evidence, topic=topic)
 
-    def capture(self, token: str, **payload: Any) -> dict[str, Any]:
+    def _read_ceiling(self, db: sqlite3.Connection, token: str, budget: int, egress: bool) -> int:
+        _, scopes = self.ledger.authorize(db, token, "recall")
+        if type(budget) is not int or not 512 <= budget <= 65536 or type(egress) is not bool:
+            raise MemoryFailure("invalid_arguments")
+        return int(not egress and "private" in scopes)
+
+    def memory_map(self, token: str, *, budget: int = 4096, egress: bool = True) -> dict[str, Any]:
+        with self.ledger.transaction() as db:
+            ceiling = self._read_ceiling(db, token, budget, egress)
+            return topics.bounded_index(topics.index(db, ceiling, timestamp(), preview=True, egress=egress), budget)
+
+    def read_topic(self, token: str, topic: str, *, budget: int = 8192, egress: bool = True) -> dict[str, Any]:
+        result: dict[str, Any] = {"topic": topics.validate(topic), "items": [], "truncated": False}
+        with self.ledger.transaction() as db:
+            ceiling = self._read_ceiling(db, token, budget, egress)
+            for position, row in enumerate(topics.items(db, ceiling, timestamp(), topic)):
+                if position == 50:
+                    result["truncated"] = True
+                    break
+                self.memory._add(result, "items", self.memory._item(db, row), budget, budget, egress=egress)
+        return result
+
+    def read_fact(self, token: str, slot: str, *, valid_at: str | None = None, known_at: str | None = None,
+                  budget: int = 8192, egress: bool = True) -> dict[str, Any]:
+        identifier(slot)
+        effective, known = timestamp(valid_at), timestamp(known_at)
+        with self.ledger.transaction() as db:
+            ceiling = self._read_ceiling(db, token, budget, egress)
+            if re.fullmatch(r"fact:[a-f0-9]{32}", slot):
+                anchor = readable_memory(db, ceiling, slot[5:])
+                if anchor is None or anchor["kind"] != "fact" or anchor["state"] != "active":
+                    return {"fact": None, "truncated": False}
+                slot = anchor["slot"]
+            row = self.memory._fact(db, slot, effective, known, ceiling)
+            if (row is None or (row["expires"] and row["expires"] <= effective)
+                    or readable_memory(db, ceiling, row["id"]) is None):
+                return {"fact": None, "truncated": False}
+            frame: dict[str, Any] = {"items": [], "truncated": False}
+            self.memory._add(frame, "items", self.memory._item(db, row), budget, budget, egress=egress)
+            return {"fact": next(iter(frame["items"]), None), "truncated": frame["truncated"]}
+
+    def capture(self, token: str, *, receipt_details: bool = False, **payload: Any) -> dict[str, Any]:
+        if type(receipt_details) is not bool:
+            raise MemoryFailure("invalid_arguments")
         tier = payload.get("privacy", 0)
         if type(tier) is not int or not 0 <= tier <= 2:
             raise MemoryFailure("invalid_privacy")
         payload["privacy"] = Privacy(tier)
-        return {"id": self.ledger.capture(token, Event(**payload)), "saved": True}
+        key, created, normal_visible = self.ledger.capture_result(token, Event(**payload))
+        result: dict[str, Any] = {"id": key, "saved": True}
+        if receipt_details:
+            result.update(created=created, normal_visible=normal_visible)
+        return result
 
     def dispatch(self, token: str, operation: str, arguments: dict[str, Any]) -> Any:
         if operation == "browse":
@@ -75,6 +126,9 @@ class Application:
             "pin": self.ledger.pin,
             "evidence": self.ledger.read,
             "context": self.context,
+            "read_topic": self.read_topic,
+            "memory_map": self.memory_map,
+            "read_fact": self.read_fact,
             "fact": self.memory.fact,
             "session.end": self.meditation.end_session,
             "proposal.list": self.memory.proposals,

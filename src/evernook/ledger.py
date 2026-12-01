@@ -14,9 +14,9 @@ import sqlite3
 from typing import Any
 from uuid import uuid4
 
-from . import changes
+from . import changes, topics
 from .lexical import index_terms
-from .models import Event, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
+from .models import Event, MemoryFailure, Privacy, bounded_text, capture_time, encode, identifier, timestamp
 from .platform.paths import external, provision_private_directory, verify_private_directory
 from .safety import credential_signal, stream_safe_prefix
 from .wire import shared_key
@@ -42,11 +42,16 @@ class Ledger:
                 self.identity = str(row[0])
                 catalog_ready = db.execute("""SELECT count(*) FROM sqlite_master WHERE name IN
                     ('catalog_generation','catalog_memory_order')""").fetchone()[0] == 2
+                topics_ready = db.execute("""SELECT count(*) FROM sqlite_master WHERE name IN
+                    ('memory_topics','evidence_clock')""").fetchone()[0] == 2
             except sqlite3.DatabaseError:
                 raise MemoryFailure("unsupported_layout") from None
-        if not catalog_ready:
+        if not catalog_ready or not topics_ready:
             with self.transaction(write=True) as db:
                 changes.install(db)
+                topics.install(db)
+                db.execute("""CREATE TABLE IF NOT EXISTS evidence_clock(
+                    evidence TEXT PRIMARY KEY REFERENCES evidence(id) ON DELETE CASCADE, local_at TEXT NOT NULL)""")
 
     def ensure_tables(self, tables: dict[str, str]) -> None:
         with self.transaction() as db:
@@ -125,13 +130,17 @@ class Ledger:
         return hmac.digest(key, encode(value).encode(), "sha256")
 
     def capture(self, token: str, event: Event) -> str:
+        return self.capture_result(token, event)[0]
+
+    def capture_result(self, token: str, event: Event) -> tuple[str, bool, bool]:
+        """Return the ID, whether this write inserted it, and its visible Normal status."""
         identifier(event.session)
         identifier(event.branch)
         identifier(event.source)
         text = bounded_text(event.text, LIMIT)
         if event.role not in {"user", "assistant", "tool"} or type(event.privacy) is not Privacy or type(event.stream) is not bool:
             raise MemoryFailure("invalid_event")
-        occurred = timestamp(event.occurred_at) if event.occurred_at is not None else None
+        occurred, local_at = capture_time(event.occurred_at)
         privacy = Privacy.SECRET if credential_signal(text) else event.privacy
         if event.proposal is not None:
             identifier(event.proposal)
@@ -150,12 +159,12 @@ class Ledger:
                 fingerprint = hmac.digest(token.encode(), b"evernook secret receipt\0" + encode(details).encode(), "sha256")
             else:
                 fingerprint = self._fingerprint(db, details)
-            earlier = db.execute("SELECT id,fingerprint FROM evidence WHERE entry=? AND session=? AND branch=? AND source=?",
+            earlier = db.execute("SELECT id,fingerprint,hidden FROM evidence WHERE entry=? AND session=? AND branch=? AND source=?",
                                  source).fetchone()
             if earlier:
                 if not hmac.compare_digest(earlier["fingerprint"], fingerprint):
                     raise MemoryFailure("source_conflict")
-                return str(earlier["id"])
+                return str(earlier["id"]), False, privacy == Privacy.NORMAL and not earlier["hidden"]
             chunks = db.execute("SELECT body,finished FROM stream_chunks WHERE entry=? AND session=? AND branch=? "
                                 "AND source=? ORDER BY part", source).fetchall()
             if chunks or event.stream:
@@ -173,10 +182,12 @@ class Ledger:
                 db.execute("INSERT INTO approval_intents VALUES (?,?,?)",
                            (event_id, event.proposal, int(bool(event.approve))))
             else:
+                if local_at is not None:
+                    db.execute("INSERT INTO evidence_clock VALUES (?,?)", (event_id, local_at))
                 db.execute("INSERT INTO original_search VALUES (?,?)", (event_id, index_terms(text)))
                 from .meditation import schedule_micro
                 schedule_micro(db, entry, event.session, event.branch, now, idle=True)
-        return event_id
+        return event_id, True, privacy == Privacy.NORMAL
 
     def append_stream(self, token: str, session: str, source: str, part: int, text: str, *,
                       carry: str = "", final: bool = True, branch: str = "main") -> str:

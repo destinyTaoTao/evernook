@@ -9,6 +9,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from .maneki import capture_for_display, normal_receipt, say
 from .models import MemoryFailure, bounded_text, encode, identifier
 from .prompt import compact_context
 from .providers import redact_for_egress
@@ -67,14 +68,16 @@ def run_headless(entry: Path, prompt: str, *, timeout: int = 90) -> str:
 
 
 def run_turn(client: Client, session: str, turn: str, question: str,
-             generate: Callable[[str], str], *, recall: bool = True) -> dict[str, Any]:
+             generate: Callable[[str], str], *, recall: bool = True,
+             maneki_token_file: Path | None = None) -> dict[str, Any]:
     identifier(session)
     identifier(turn)
     if len(turn) > 140:
         raise MemoryFailure("invalid_identifier")
     question = bounded_text(question, 4096)
     safe_question = redact_for_egress(question)
-    user = client.call("capture", session=session, source=turn + ":user", role="user", text=question)
+    display = maneki_token_file is not None
+    user = capture_for_display(client, display, session=session, source=turn + ":user", role="user", text=question)
     stored = client.call("capture.receipt", session=session, source=turn + ":assistant")
     if stored is not None:
         result = client.call("evidence", evidence=stored["id"])
@@ -105,6 +108,9 @@ def run_turn(client: Client, session: str, turn: str, question: str,
     answer = bounded_text(generate(prompt), 64 * 1024)
     # A detected secret is intentionally not presented by this cloud-only text pilot.
     redact_for_egress(answer)
-    saved = client.call("capture", session=session, source=turn + ":assistant", role="assistant", text=answer)
+    display = display and normal_receipt(user)
+    saved = capture_for_display(client, display, session=session, source=turn + ":assistant", role="assistant", text=answer)
     client.call("session.end", session=session)
+    if display and maneki_token_file and normal_receipt(saved, fresh=True):
+        say(maneki_token_file, answer)
     return {"user_id": user["id"], "assistant_id": saved["id"], "text": answer, "replayed": False}

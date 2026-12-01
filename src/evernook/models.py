@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import IntEnum
 import json
 import re
@@ -21,7 +21,7 @@ class Event:
     source: str
     role: str
     text: str
-    occurred_at: str | None = None
+    occurred_at: str | int | None = None
     privacy: Privacy = Privacy.NORMAL
     stream: bool = False
     branch: str = "main"
@@ -63,6 +63,21 @@ def timestamp(value: str | None = None) -> str:
         return moment.astimezone(UTC).isoformat(timespec="microseconds")
     except (ValueError, TypeError, OverflowError):
         raise MemoryFailure("invalid_timestamp") from None
+
+
+def capture_time(value: str | int | None) -> tuple[str | None, str | None]:
+    """Return the canonical instant plus the original local calendar when the source supplied one."""
+    if value is None:
+        return None, None
+    if isinstance(value, str):
+        return timestamp(value), datetime.fromisoformat(value).isoformat()
+    if type(value) is int:
+        try:
+            instant = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=value)
+        except OverflowError:
+            raise MemoryFailure("invalid_timestamp") from None
+        return instant.isoformat(timespec="microseconds"), None
+    raise MemoryFailure("invalid_timestamp")
 
 
 def encode(value: object) -> str:

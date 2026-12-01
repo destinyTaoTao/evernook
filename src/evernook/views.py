@@ -1,12 +1,14 @@
 """Local Markdown snapshots and optimistic write-back of the editable section."""
 
 import hashlib
+import html
 from pathlib import Path
 import re
 import sqlite3
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
+from . import topics
 from .lexical import index_terms
 from .memory import Memory
 from .models import MemoryFailure, bounded_text, timestamp
@@ -51,22 +53,8 @@ def export(memory: Memory, *, automatic: bool = False) -> dict[str, Path]:
     result = {}
     memory.ledger.ensure_tables(EXPORT_STATE)
     with memory.ledger.transaction(write=True) as db:
-        for name, kind in FILES.items():
-            version, rows = _rows(memory, db, kind)
-            lines = [f"# {name}", "", f"<!-- revision {version} -->", ""]
-            if name != "ACTIVE":
-                manual = next((r["body"] for r in rows if r["slot"] == "owner"), "")
-                lines += ["## 用户设定", "", EDIT_START, manual, EDIT_END, "", "## 已生效记忆", ""]
-            for row in rows:
-                if row["slot"] == "owner":
-                    continue
-                lines.append(f"### {row['slot']}")
-                lines.append(row["body"])
-                sources = ", ".join(ref[0] for ref in db.execute(
-                    "SELECT DISTINCT evidence FROM refs WHERE memory=? ORDER BY evidence", (row["id"],)))
-                if sources:
-                    lines.append(f"来源 {sources}")
-                lines.append("")
+        for name, kind in {**FILES, "MEMORY": "index"}.items():
+            lines = _lines(memory, db, name, kind)
             path = directory / f"{name}.md"
             result[name] = path
             data = ("\n".join(lines) + "\n").encode()
@@ -88,6 +76,31 @@ def export(memory: Memory, *, automatic: bool = False) -> dict[str, Path]:
                     temporary.unlink(missing_ok=True)
             db.execute("INSERT OR REPLACE INTO view_exports VALUES (?,?)", (name, digest))
     return result
+
+
+def _lines(memory: Memory, db: sqlite3.Connection, name: str, kind: str) -> list[str]:
+    if name == "MEMORY":
+        rows_by_topic = topics.index(db, 0, timestamp(), preview=True)
+        lines = ["# MEMORY", "", "| 主题 | 当前条目 | 最近更新（UTC） | 最近条目摘录 |", "| --- | ---: | --- | --- |"]
+        for entry in rows_by_topic:
+            excerpt = re.sub(r"([\\|*\x60\[\]_~])", r"\\\1", html.escape(entry["overview"]))
+            lines.append(f"| {entry['topic']} | {entry['count']} | {entry['updated_at'][:19]} | {excerpt} |")
+        return lines
+    version, rows = _rows(memory, db, kind)
+    lines = [f"# {name}", "", f"<!-- revision {version} -->", ""]
+    if name != "ACTIVE":
+        manual = next((r["body"] for r in rows if r["slot"] == "owner"), "")
+        lines += ["## 用户设定", "", EDIT_START, manual, EDIT_END, "", "## 已生效记忆", ""]
+    for row in rows:
+        if row["slot"] == "owner":
+            continue
+        lines.extend((f"### {row['slot']}", row["body"]))
+        sources = ", ".join(ref[0] for ref in db.execute(
+            "SELECT DISTINCT evidence FROM refs WHERE memory=? ORDER BY evidence", (row["id"],)))
+        if sources:
+            lines.append(f"来源 {sources}")
+        lines.append("")
+    return lines
 
 
 def import_file(memory: Memory, name: str) -> str:

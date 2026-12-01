@@ -4,8 +4,10 @@ import os
 from io import StringIO
 from pathlib import Path
 import runpy
+from shutil import which
+import subprocess
 from tempfile import TemporaryDirectory
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
 
 from evernook import Ledger, MemoryFailure, Privacy
@@ -35,6 +37,22 @@ class TrialLauncherTests(TestCase):
         with self.assertRaises(MemoryFailure):
             ledger.capture_receipt(read_token, "empty", "check")
 
+    @skipUnless(which("node"), "the dsh trial guard requires Node.js")
+    def test_guard_allows_only_the_four_qualified_read_tools(self):
+        guard = Path(__file__).resolve().parents[1] / "examples/dsh_trial_guard.mjs"
+        probe = """
+            const {apply} = await import(process.argv[1]);
+            let check;
+            apply({tools: {guard: fn => { check = fn; }}});
+            const names = JSON.parse(process.argv[2]);
+            console.log(JSON.stringify(names.map(name => check({name})?.code ?? null)));
+        """
+        names = ["mcp__evernook__" + name for name in ("memory_map", "read_topic", "read_fact", "recall")]
+        denied = ["mcp__evernook__capture", "mcp__other__recall", "mcp__evernook__recall_extra", "shell"]
+        result = subprocess.run(["node", "--input-type=module", "-e", probe, guard.as_uri(), json.dumps(names + denied)],
+                                capture_output=True, text=True, check=True, timeout=10)
+        self.assertEqual(json.loads(result.stdout), [None] * 4 + ["EVERNOOK_TRIAL_TOOLS"] * 4)
+
     def test_capture_requires_selected_log_and_explicit_tier(self):
         log = self.root / "trial-host/dsh/sessions/project/session-id/session.v4.jsonl"
         log.parent.mkdir(parents=True)
@@ -52,6 +70,34 @@ class TrialLauncherTests(TestCase):
             capture(self.root, 8764)
             sync.assert_called_once_with(client.return_value, log, Privacy.PRIVATE, follow=True)
             self.assertNotIn("other-session", display.getvalue())
+
+    def test_double_click_display_uses_the_local_pointer_with_environment_precedence(self):
+        pointer = self.root / "maneki-token-path.txt"
+        credential = self.root / "display.json"
+        credential.touch()
+        log = self.root / "trial-host/dsh/sessions/project/session-id/session.v4.jsonl"
+        log.parent.mkdir(parents=True)
+        log.touch()
+        capture = self.launcher["capture"]
+        client, sync = Mock(), Mock()
+        with (patch.dict(capture.__globals__, Client=client, sync_session=sync), patch.dict(os.environ),
+              contextlib.redirect_stdout(StringIO()), patch("builtins.input", side_effect=["1", "normal"] * 2)):
+            os.environ.pop("EVERNOOK_MANEKI_TOKEN_FILE", None)
+            pointer.write_text(str(credential) + "\n", encoding="utf-8-sig")
+            capture(self.root, 8764)
+            sync.assert_called_with(client.return_value, log, Privacy.NORMAL, follow=True, maneki_token_file=credential)
+            os.environ["EVERNOOK_MANEKI_TOKEN_FILE"] = str(self.root / "missing.json")
+            capture(self.root, 8764)
+            sync.assert_called_with(client.return_value, log, Privacy.NORMAL, follow=True)
+            os.environ.pop("EVERNOOK_MANEKI_TOKEN_FILE")
+            pointer.write_text("relative.json\n", encoding="utf-8")
+            self.assertIsNone(self.launcher["maneki_token_file"](self.root))
+            pointer.write_text(str(credential) + "\nsecond line", encoding="utf-8")
+            self.assertIsNone(self.launcher["maneki_token_file"](self.root))
+        with (patch.dict(capture.__globals__, Client=client, sync_session=sync, maneki_token_file=Mock(side_effect=AssertionError)),
+              contextlib.redirect_stdout(StringIO()), patch("builtins.input", side_effect=["1", "private"])):
+            capture(self.root, 8764)
+            sync.assert_called_with(client.return_value, log, Privacy.PRIVATE, follow=True)
 
     def test_optional_config_uses_only_explicit_model_file(self):
         command = self.launcher["service_command"]

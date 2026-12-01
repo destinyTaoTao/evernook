@@ -6,7 +6,7 @@ from threading import Thread
 from unittest import TestCase
 from unittest.mock import Mock
 
-from evernook import Ledger, MemoryFailure
+from evernook import Event, Ledger, MemoryFailure
 from evernook.dsh_sync import _lines, sync_session
 from evernook.models import Privacy
 from evernook.service import Application, Client, server_for
@@ -42,6 +42,24 @@ def line(row):
 
 
 class DshSyncTests(TestCase):
+    def test_rc7_capture_fallback_preserves_the_original_instant(self):
+        instants = []
+
+        def legacy_call(operation, **payload):
+            if operation == "capture":
+                at = payload["occurred_at"]
+                if not isinstance(at, str):
+                    raise MemoryFailure("invalid_timestamp")
+                instants.append(at)
+                return {"id": "legacy", "saved": True}
+            self.assertEqual(operation, "session.end")
+
+        with TemporaryDirectory() as tmp:
+            log = Path(tmp) / "session.v4.jsonl"
+            log.write_bytes(b"".join(map(line, fixture())))
+            sync_session(Mock(call=legacy_call), log, Privacy.NORMAL)
+        self.assertEqual(instants, ["2023-11-14T22:13:20.000000+00:00"] * 2)
+
     def test_both_encodings_partial_retry_and_cross_host_withdrawal(self):
         rows = fixture()
         with TemporaryDirectory() as tmp:
@@ -73,6 +91,7 @@ class DshSyncTests(TestCase):
                     self.assertTrue(all(row["occurred_at"].startswith("2023-11-14T22:13:20") for row in visible))
                     with ledger.transaction() as db:
                         self.assertEqual(db.execute("SELECT count(*) FROM evidence").fetchone()[0], 2)
+                        self.assertEqual(db.execute("SELECT count(*) FROM evidence_clock").fetchone()[0], 0)
                     for row in visible:
                         ledger.hide(row["id"], purge=row["role"] == "assistant")
                     sync_session(write, raw, Privacy.NORMAL)
@@ -86,6 +105,27 @@ class DshSyncTests(TestCase):
                 finally:
                     server.shutdown()
                     thread.join()
+
+    def test_first_sync_after_upgrade_preserves_receipt_and_unknown_historical_zone(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "ledger"
+            ledger = Ledger.create(root)
+            writer = ledger.pair("dsh-sync", {"capture"})
+            original = ledger.capture(writer, Event("fixture", "dsh-2", "user", "fixture quartz question",
+                                                    occurred_at="2023-11-14T22:13:20.000+00:00"))
+            # Older sync encoded the Unix instant as UTC and the ledger had no evidence_clock.
+            with ledger.transaction(write=True) as db:
+                db.execute("DROP TABLE evidence_clock")
+            ledger = Ledger(root)
+            app = Application(ledger)
+            path = Path(tmp) / "session.v4.jsonl"
+            path.write_bytes(b"".join(map(line, fixture())))
+            sync_session(Mock(call=lambda op, **args: app.dispatch(writer, op, args)), path, Privacy.NORMAL)
+            with ledger.transaction() as db:
+                row = db.execute("SELECT id,occurred FROM evidence WHERE source='dsh-2'").fetchone()
+                self.assertEqual(tuple(row), (original, "2023-11-14T22:13:20.000000+00:00"))
+                self.assertEqual(db.execute("SELECT count(*) FROM evidence").fetchone()[0], 2)
+                self.assertEqual(db.execute("SELECT count(*) FROM evidence_clock").fetchone()[0], 0)
 
     def test_torn_or_corrupt_frame_never_yields_a_completed_turn(self):
         frames = [zstd.compress(line(row), options={zstd.CompressionParameter.checksum_flag: 1}) for row in fixture()]

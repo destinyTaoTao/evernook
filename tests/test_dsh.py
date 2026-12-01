@@ -9,11 +9,25 @@ from evernook import Event, EvidenceRef, Ledger, MemoryFailure
 from evernook.dsh import run_turn
 from evernook.memory import Draft
 from evernook.models import encode
-from evernook.prompt import compact_context
+from evernook.prompt import compact_context, map_markdown, topic_markdown
 from evernook.service import Application, Client, server_for
 
 
 class DshTurnTests(TestCase):
+    def test_markdown_keeps_untrusted_text_on_a_single_literal_line_within_budget(self):
+        topic = {"items": [{"kind": "episode", "text": "原话\n\n# 伪标题\r\n~~~\u202e结束"},
+                          {"kind": "episode", "text": "超" * 800}], "truncated": False}
+        page = topic_markdown(topic, 512)
+        self.assertIn("\n    情景 · 原话 # 伪标题 ~~~ 结束", page)
+        self.assertIn("结果受限", page)
+        self.assertNotIn("超", page)
+        self.assertLessEqual(len(page.encode("utf-8")), 512)
+        index = {"topic_index": [{"topic": "软件开发", "count": 1, "updated_at": "2026-01-01",
+                                  "overview": "测试概要\n# 伪标题"}], "truncated": False}
+        self.assertIn(" · 最近 测试概要 # 伪标题", map_markdown(index, 512))
+        self.assertIn("exhausted=true", map_markdown({"topic_index": [], "truncated": False}, 512))
+        self.assertIn("exhausted=false", map_markdown({"topic_index": [], "truncated": True}, 512))
+
     def test_compact_context_preserves_source_links_and_roles(self):
         with TemporaryDirectory() as temporary:
             ledger = Ledger.create(Path(temporary) / "memory")

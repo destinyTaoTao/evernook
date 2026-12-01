@@ -458,15 +458,26 @@ class WorkflowTests(TestCase):
         self.assertNotIn("synth", request_text)
         self.assertEqual(output[0]["slot"], "13800138000")
 
-    def test_stdio_mcp_exports_only_recall(self):
+    def test_stdio_mcp_exposes_four_egress_safe_read_tools(self):
         import anyio
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
+        from evernook import EvidenceRef
+        from evernook.memory import Draft
 
         ev = self.ledger.capture(self.capture, Event("s", "1", "user", "黄色咖啡杯"))
         self.ledger.capture(self.capture, Event("s", "2", "user", "黄色咖啡杯仅本地", privacy=Privacy.PRIVATE))
         self.ledger.capture(self.capture, Event("s", "3", "user", "longfixture " * 128))
-        with server_for(Application(self.ledger), 0) as server:
+        app = Application(self.ledger)
+        for slot, text, tier, topic in (
+            ("opaque.fixture", "测试发布日是周三", Privacy.NORMAL, "软件开发"),
+            ("local.fixture", "仅本地的发布计划", Privacy.PRIVATE, "日常生活"),
+        ):
+            source = self.ledger.capture(self.capture, Event("s", slot, "user", text, privacy=tier))
+            head = app.memory.propose(Draft("fact", slot, text, (EvidenceRef(source, 0, len(text), text),),
+                                            topic=topic))
+            app.memory.owner_decide(head, accept=True)
+        with server_for(app, 0) as server:
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
@@ -479,8 +490,13 @@ class WorkflowTests(TestCase):
                             async with ClientSession(reader, writer) as session:
                                 await session.initialize()
                                 catalog = await session.list_tools()
-                                self.assertEqual([tool.name for tool in catalog.tools], ["recall"])
+                                self.assertCountEqual([tool.name for tool in catalog.tools],
+                                                      ["memory_map", "read_topic", "read_fact", "recall"])
+                                self.assertTrue(all(tool.annotations.read_only_hint for tool in catalog.tools))
                                 result = await session.call_tool("recall", {"query": "黄色咖啡杯"})
+                                self.assertEqual(json.loads(result.content[0].text), result.structured_content)
+                                self.assertEqual([row["topic"] for row in result.structured_content["topic_index"]],
+                                                 ["软件开发"])
                                 row = result.structured_content["evidence"][0]
                                 self.assertEqual(row["text"], "黄色咖啡杯")
                                 if compact:
@@ -495,6 +511,30 @@ class WorkflowTests(TestCase):
                                 limited = await session.call_tool("recall", {"query": "longfixture", "budget": 512})
                                 self.assertIs(limited.structured_content["exhausted"], False)
                                 self.assertEqual(limited.structured_content["empty_reason"], "result_limited")
+                                topics = await session.call_tool("memory_map", {})
+                                self.assertIn("软件开发", topics.content[0].text)
+                                self.assertIn("最近 测试发布日是周三", topics.content[0].text)
+                                self.assertNotIn("日常生活", topics.content[0].text)
+                                page = await session.call_tool("read_topic", {"topic": "软件开发"})
+                                self.assertIn("测试发布日是周三", page.content[0].text)
+                                self.assertNotIn("opaque.fixture", page.content[0].text)
+                                search = await session.call_tool("recall", {"query": "发布日", "topic": "软件开发"})
+                                key = search.structured_content["memories"][0]["fact_key"]
+                                self.assertIn(key, page.content[0].text)
+                                detail = await session.call_tool("read_fact", {"slot": key})
+                                self.assertIn("测试发布日是周三", detail.content[0].text)
+                                self.assertNotIn("opaque.fixture", detail.content[0].text)
+                                old = await session.call_tool("read_fact", {"slot": key, "known_at": "2000-01-01T00:00:00Z"})
+                                self.assertIn("暂无可见结果", old.content[0].text)
+                                self.assertIn("exhausted=true", old.content[0].text)
+                                private = await session.call_tool("read_fact", {"slot": "local.fixture"})
+                                self.assertIn("exhausted=true", private.content[0].text)
+                                empty_topic = await session.call_tool("read_topic", {"topic": "日常生活"})
+                                self.assertIn("exhausted=true", empty_topic.content[0].text)
+                                formatted = await session.call_tool("recall", {"query": "黄色咖啡杯", "format": "markdown"})
+                                self.assertIn("原话 E1 · user", formatted.content[0].text)
+                                self.assertIn("主题 软件开发", formatted.content[0].text)
+                                self.assertEqual(formatted.content[0].text, formatted.structured_content["markdown"])
                 anyio.run(check, False)
                 token_file = self.ledger.root / "local.token"
                 token_file.write_text(self.local, encoding="utf-8")

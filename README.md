@@ -2,7 +2,7 @@
 
 EverNook 为个人助理和 AI 桌宠提供共享的本地记忆。桌宠、终端和 IDE 可以连接同一个账本，延续人设、用户画像、未完成事项、共同经历、时态事实和可追查的原话。宿主管理对话和工具，EverNook 管理记忆及其来源。
 
-**当前试用候选为 0.2.0rc7。** 在 Windows 固定 NTFS 上使用 Python 3.14 和 SQLite FTS5。可先用本机观察页查看记忆和来源，再用 dsh Web 按需召回或同步指定会话。已有 rc2 试用账本可以继续使用。[安装、升级与试用](docs/trial.md)
+**当前试用候选为 0.3.0rc1。** 在 Windows 固定 NTFS 上使用 Python 3.14 和 SQLite FTS5。可先用本机观察页查看记忆和来源，再用 dsh Web 按需召回或同步指定会话。已有 0.2 试用账本首次打开时会补齐主题归属。[安装、升级与试用](docs/trial.md)
 
 ## 从一条记忆开始
 
@@ -23,7 +23,7 @@ $env:EVERNOOK_TOKEN = (evernook pair $memoryRoot dsh capture recall | ConvertFro
 evernook export $memoryRoot
 ~~~
 
-服务自动维护账本目录 views/ 下的 SOUL.md、USER.md 和 ACTIVE.md。自动刷新会绕开已编辑文件。修改前两份的「用户设定」区后，通过 evernook import 导入，发生版本冲突时保留草稿并重新导出核对。手动 evernook export 会按当前账本重新生成文件。
+服务自动维护账本目录 views/ 下的 SOUL.md、USER.md、ACTIVE.md 和 MEMORY.md。MEMORY.md 按主题列出当前可见条目数、最近更新和摘录。梦境可将有共同引文依据的重复条目归档，详情保留合并来源。自动刷新会绕开已编辑文件。修改前两份的「用户设定」区后，通过 evernook import 导入，发生版本冲突时保留草稿并重新导出核对。手动 evernook export 会按当前账本重新生成文件。
 
 ## 模型与隔离
 
@@ -70,6 +70,7 @@ evernook run-dream $memoryRoot --models .\models.json
 安装 dsh 后，可以通过 evernook dsh-turn 使用同一账本完成单轮文本问答。它读取共享记忆、保存原问题和答复，再返回结果。使用专用配对身份，并从标准输入传入可交给云模型的文本。回滚对照可以加 --no-recall。具体命令见宿主接入文档。
 
 - [宿主协议与接线样例](docs/hosts.md)
+- [用 Maneki 展示 dsh 的新答复](docs/maneki-display.md)
 - [dsh Web 交互会话按需召回](docs/hosts.md#在-dsh-web-对话中按需召回)
 - [持续采集指定的 dsh 会话](docs/hosts.md#持续采集一个-dsh-web-会话)
 - [当前架构与运行边界](docs/current-architecture.md)

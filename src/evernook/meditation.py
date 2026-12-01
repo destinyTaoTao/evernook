@@ -9,11 +9,13 @@ import sqlite3
 from typing import Any
 from uuid import uuid4
 
+from .catalog import NO_RECEIPTS
 from .ledger import Ledger
 from .memory import ACTION_KINDS, Draft, MAX_BASIS, Memory
 from .models import EvidenceRef, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
 from .providers import ModelRouter, SOURCE_WINDOW, source_preview
-from . import dream_schedule, runs
+from . import consolidation, dream_schedule, runs
+from .topics import TOPICS
 
 IDLE = timedelta(minutes=3)
 DIAGNOSTICS = {"job_outcomes": """CREATE TABLE IF NOT EXISTS job_outcomes(
@@ -86,7 +88,7 @@ def schedule_micro(db: sqlite3.Connection, entry: str, session: str, branch: str
 class Meditation:
     def __init__(self, ledger: Ledger, router: ModelRouter):
         self.ledger, self.memory, self.router = ledger, Memory(ledger), router
-        self.ledger.ensure_tables(DIAGNOSTICS | runs.RUN_TABLES | dream_schedule.TABLE)
+        self.ledger.ensure_tables(DIAGNOSTICS | runs.RUN_TABLES | dream_schedule.TABLE | consolidation.TABLE)
 
     def end_session(self, token: str, session: str, *, branch: str = "main") -> str:
         with self.ledger.transaction(write=True) as db:
@@ -253,7 +255,7 @@ class Meditation:
             daily = job["kind"] == "dream"
             partitions = self._dream_states(db, job["id"]) if daily else {}
         partition_error: MemoryFailure | None = None
-        drafts: list[tuple[Draft, frozenset[str]]] = []
+        drafts: list[tuple[Draft, consolidation.Merge | None, frozenset[str], Privacy]] = []
         conversion_rejected = 0
         processed_windows: dict[str, tuple[int, int]] = {}
         try:
@@ -291,9 +293,14 @@ class Meditation:
                     facts, active = [], []
                     history = []
                     historical_sources: set[str] = set()
-                    historical = db.execute("""SELECT * FROM memories WHERE kind IN ('episode','experience') AND state='active'
-                        AND privacy=? AND decided BETWEEN ? AND ? ORDER BY decided DESC, seq DESC LIMIT 16""",
-                        (int(privacy), timestamp((datetime.fromisoformat(job["cutoff"]) - timedelta(days=7)).isoformat()), now)).fetchall() if job["kind"] == "dream" else []
+                    historical = db.execute(f"""SELECT m.*,t.topic FROM memories m JOIN memory_topics t ON t.memory=m.id
+                        WHERE m.kind IN ('episode','experience','insight') AND m.state='active'
+                        AND m.privacy=? AND m.decided BETWEEN ? AND ? AND (m.expires IS NULL OR m.expires>?)
+                        AND m.seq=(SELECT max(h.seq) FROM memories h WHERE h.kind=m.kind AND h.slot=m.slot AND h.state='active')
+                        AND m.seq>coalesce((SELECT cutoff FROM memory_blocks WHERE kind=m.kind AND slot=m.slot),0)
+                        AND {NO_RECEIPTS}
+                        ORDER BY m.decided DESC, m.seq DESC LIMIT 16""",
+                        (int(privacy), timestamp((datetime.fromisoformat(job["cutoff"]) - timedelta(days=7)).isoformat()), now, now)).fetchall() if daily else []
                     historical = [row for row in historical if self.memory._visible(db, row, int(privacy))][:8]
                     for row in [*eligible_heads, *active_rows, *historical]:
                         linked = {item[0] for item in db.execute(
@@ -311,22 +318,27 @@ class Meditation:
                             active.append({"slot": row["slot"].removeprefix(f"{privacy.name.lower()}:"),
                                            "text": row["body"]})
                         else:
-                            anchors = db.execute("""SELECT e.id,e.occurred FROM refs r JOIN evidence e ON e.id=r.evidence
+                            anchors = db.execute("""SELECT e.id,c.local_at FROM refs r JOIN evidence e ON e.id=r.evidence
+                                LEFT JOIN evidence_clock c ON c.evidence=e.id
                                 WHERE r.memory=? ORDER BY e.occurred DESC,e.id LIMIT 2""", (row["id"],)).fetchall()
-                            history.append({"kind": row["kind"], "day": (anchors[0]["occurred"] if anchors else row["valid"])[:10],
-                                            "text": row["body"]})
+                            history.append({"id": row["id"], "kind": row["kind"], "topic": row["topic"],
+                                            "day": (anchors[0]["local_at"] or "")[:10] if anchors else "",
+                                            "source_ids": [ref["id"] for ref in anchors], "text": row["body"]})
                             historical_sources.update(ref["id"] for ref in anchors)
                     if historical_sources:
                         marks = ",".join("?" for _ in historical_sources)
-                        older = db.execute(f"""SELECT id,role,body,privacy,recorded,occurred FROM evidence
+                        older = db.execute(f"""SELECT id,role,body,privacy,recorded,
+                            (SELECT local_at FROM evidence_clock WHERE evidence=evidence.id) AS local_at FROM evidence
                             WHERE id IN ({marks}) AND hidden=0 AND privacy=? AND recorded<=?
+                            AND NOT EXISTS (SELECT 1 FROM approval_intents a WHERE a.evidence=evidence.id)
                             ORDER BY recorded DESC LIMIT 10""", (*sorted(historical_sources), int(privacy), job["cutoff"])).fetchall()
                         selected = [row for row in batch if row["id"] in current and row["id"] not in historical_sources][:14]
                         batch = [*selected, *older]
                         current.update(row["id"] for row in older)
                     ordered = batch if job["kind"] == "micro" else list(reversed(batch))
                     batch_inputs = [{"id": row["id"], "role": row["role"], "text": row["body"],
-                                     "day": row["occurred"][:10]} for row in ordered if row["id"] in current][:24]
+                                     "local_at": row["local_at"] or ""}
+                                    for row in ordered if row["id"] in current][:24]
                     if job["kind"] == "micro":
                         offsets = {row["id"]: row["next_offset"] for row in batch}
                         for item in batch_inputs:
@@ -351,9 +363,9 @@ class Meditation:
                     processed_windows.update({row["id"]: (int(row["offset"]), len(row["text"])) for row in batch_inputs})
                 basis = frozenset(dependencies | {row["id"] for row in batch_inputs})
                 converted = self._convert(job, privacy, batch_inputs, output, provider.remote,
-                                          {fact["id"] for fact in facts})
+                                          {fact["id"] for fact in facts}, {row["id"] for row in history})
                 conversion_rejected += len(output) - len(converted)
-                drafts.extend((draft, basis) for draft in converted)
+                drafts.extend((draft, merge, basis, privacy) for draft, merge in converted)
         except MemoryFailure as failure:
             with self.ledger.transaction(write=True) as db:
                 next_retry = timestamp((datetime.now(UTC) + timedelta(seconds=min(3600, 30 * 2 ** min(job["failures"], 7)))).isoformat())
@@ -386,12 +398,15 @@ class Meditation:
             validation_rejected = 0
             page_sources = [f"{key}@{offset}" if offset else key for key, (offset, _) in processed_windows.items()]
             batch_key = _key("page", *page_sources) if job["kind"] == "micro" else job["cutoff"]
-            for index, (draft, basis) in enumerate(drafts):
+            for index, (draft, merge, basis, privacy) in enumerate(drafts):
                 try:
                     # A resumed partition can start at index zero in a later attempt.
                     draft_page = _key("dream-page", batch_key, *sorted(basis)) if daily else batch_key
-                    memory_id = self.memory._propose(db, draft, materialize=True,
-                                    draft_id=_key("memory", job["id"], draft_page, str(index)), basis=basis)
+                    memory_id = _key("memory", job["id"], draft_page, str(index))
+                    if merge:
+                        consolidation.publish_merge(db, self.memory, draft, memory_id, basis, merge, privacy)
+                    else:
+                        self.memory._propose(db, draft, materialize=True, draft_id=memory_id, basis=basis)
                     outputs.append(memory_id)
                 except MemoryFailure:
                     # Reject only the invalid claim. Source edits and competing proposals can change eligibility.
@@ -435,12 +450,13 @@ class Meditation:
 
     @staticmethod
     def _sources(db: sqlite3.Connection, job: sqlite3.Row) -> list[sqlite3.Row]:
+        clock = "(SELECT local_at FROM evidence_clock WHERE evidence=evidence.id) AS local_at"
         common = """ FROM evidence WHERE hidden=0 AND privacy<2 AND recorded<=?
                     AND NOT EXISTS (SELECT 1 FROM approval_intents WHERE approval_intents.evidence=evidence.id)"""
         if job["kind"] == "micro":
             rows: list[sqlite3.Row] = []
             for privacy in (Privacy.NORMAL, Privacy.PRIVATE):
-                rows.extend(db.execute("""SELECT id,role,body,privacy,recorded,occurred,
+                rows.extend(db.execute(f"""SELECT id,role,body,privacy,recorded,{clock},
                     coalesce((SELECT next_offset FROM micro_progress WHERE evidence=evidence.id),0) AS next_offset"""
                     + common + """ AND entry=? AND session=? AND branch=? AND privacy=?
                     AND NOT EXISTS (SELECT 1 FROM micro_processed p WHERE p.evidence=evidence.id)
@@ -449,13 +465,14 @@ class Meditation:
             return rows
         earliest = timestamp((datetime.fromisoformat(job["cutoff"]) - timedelta(days=7)).isoformat())
         return [row for privacy in (Privacy.NORMAL, Privacy.PRIVATE)
-                for row in db.execute("SELECT id,role,body,privacy,recorded,occurred" + common +
+                for row in db.execute(f"SELECT id,role,body,privacy,recorded,{clock}" + common +
                                       " AND privacy=? AND recorded>=? ORDER BY recorded DESC,rowid DESC LIMIT 24",
                                       (job["cutoff"], int(privacy), earliest))]
 
     @staticmethod
     def _convert(job: sqlite3.Row, privacy: Privacy, rows: list[dict[str, str]],
-                 output: list[dict[str, Any]], remote: bool, fact_ids: set[str]) -> list[Draft]:
+                 output: list[dict[str, Any]], remote: bool, fact_ids: set[str],
+                 history_ids: set[str]) -> list[tuple[Draft, consolidation.Merge | None]]:
         source = {row["id"]: row for row in rows}
         result = []
         slots = set()
@@ -467,6 +484,19 @@ class Meditation:
                 }
                 if not isinstance(kind, str) or kind not in allowed:
                     continue
+                topic = item.get("topic")
+                if topic is not None and (not isinstance(topic, str) or topic not in TOPICS):
+                    continue
+                merge = None
+                if "merge_of" in item:
+                    parents = item["merge_of"]
+                    if (job["kind"] != "dream" or kind != "insight" or not isinstance(parents, list)
+                            or not 2 <= len(parents) <= 8 or not isinstance(item.get("merge_subject"), str)
+                            or item.get("valid_at") is not None or item.get("expires_at") is not None
+                            or any(not isinstance(key, str) or key not in history_ids for key in parents)
+                            or len(set(parents)) != len(parents)):
+                        continue
+                    merge = consolidation.Merge(tuple(parents), item["merge_subject"])
                 slot = identifier(item["slot"])
                 if kind == "episode":
                     page = rows[0]["id"]
@@ -497,12 +527,16 @@ class Meditation:
                 if (kind == "fact" and item.get("action") in ("change", "correct", "dispute", "retract")
                         and versions == [item.get("target")]):
                     versions = []
-                draft = Draft(kind, slot, item["text"], tuple(refs), item.get("action", "assert"),
+                body = bounded_text(item["text"], 4096)
+                if job["kind"] == "dream" and kind in {"insight", "experience"}:
+                    body = consolidation.anchor_dates(body, tuple(refs), source)
+                draft = Draft(kind, slot, body, tuple(refs), item.get("action", "assert"),
                               item.get("target"), item.get("valid_at"), item.get("expires_at"), tuple(versions),
-                              review_required=kind in ACTION_KINDS and bool(fact_ids) and "fact_versions" not in item)
+                              review_required=kind in ACTION_KINDS and bool(fact_ids) and "fact_versions" not in item,
+                              topic=topic)
                 if kind == "user" and isinstance(draft.text, str):
                     draft = replace(draft, text=draft.text.strip())
-                result.append(draft)
+                result.append((draft, merge))
                 slots.add((kind, slot))
             except (KeyError, TypeError, MemoryFailure):
                 continue

@@ -1,15 +1,15 @@
-# EverNook 0.2.0rc7 试用
+# EverNook 0.3.0rc1 试用
 
-rc7 的 Windows 启动器可读取试用目录的 models.json，并提供观察与审批快捷入口。rc6 新增[指定 dsh 会话的自动采集](hosts.md#持续采集一个-dsh-web-会话)和 MCP 空召回提示。基础安装即可查看账本与原话；dsh Web 需要 MCP 可选依赖。
+0.3.0rc1 提供 MEMORY.md 主题地图、四个只读 MCP 工具，以及可追溯的梦境合并。0.2.0rc7 的 Windows 启动器可读取试用目录的 models.json，并提供观察与审批快捷入口。rc6 新增[指定 dsh 会话的自动采集](hosts.md#持续采集一个-dsh-web-会话)和 MCP 空召回提示。基础安装即可查看账本与原话；dsh Web 需要 MCP 可选依赖。
 
 ## 安装并启动本机服务
 
-在 PowerShell 7 中确认 `python --version` 输出 3.14.x。把 rc7 wheel、`SHA256SUMS` 和 `dsh-recall.yml` 放在同一目录。从该目录运行以下命令。首次安装会获取 Python 依赖，随后观察页可离线使用。
+在 PowerShell 7 中确认 `python --version` 输出 3.14.x。把 0.3.0rc1 wheel、`SHA256SUMS` 和 `dsh-recall.yml` 放在同一目录。从该目录运行以下命令。首次安装会获取 Python 依赖，随后观察页可离线使用。
 
 ~~~powershell
 $trial = Join-Path $env:LOCALAPPDATA 'EverNookTrial'
 $memoryRoot = Join-Path $trial 'memory'
-$wheel = 'evernook-0.2.0rc7-py3-none-any.whl'
+$wheel = 'evernook-0.3.0rc1-py3-none-any.whl'
 $actual = (Get-FileHash -LiteralPath $wheel -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
 if ((Get-Content -LiteralPath SHA256SUMS -ErrorAction Stop) -cnotcontains "$actual  $wheel") { throw 'wheel 校验失败' }
 $python = Join-Path $trial 'venv/Scripts/python.exe'
@@ -21,7 +21,7 @@ if (!(Test-Path $memoryRoot)) { & $evernook init $memoryRoot }
 & $evernook serve $memoryRoot --port 18764
 ~~~
 
-已有 rc2 至 rc6 试用环境先停止运行中的服务、观察和 MCP 进程，再用原虚拟环境和原账本路径执行以上安装。已有目录会跳过初始化，已有配对可继续使用。只使用本机功能时，安装命令可简化为 `& $python -m pip install $wheel`。若服务端口已占用，可换一个端口，并同步修改宿主配置。
+已有 0.2.0rc2 至 rc7 试用环境先停止运行中的服务、观察和 MCP 进程，再用原虚拟环境和原账本路径执行以上安装。已有目录会跳过初始化，已有配对可继续使用。只使用本机功能时，安装命令可简化为 `& $python -m pip install $wheel`。若服务端口已占用，可换一个端口，并同步修改宿主配置。
 
 ## 双击进入专用 dsh Web 会话
 
@@ -33,13 +33,15 @@ Copy-Item examples/dsh_trial.py,examples/dsh_trial_guard.mjs,examples/Open-Trial
 & "$trial/venv/Scripts/python.exe" "$trial/dsh_trial.py" setup $trial
 ~~~
 
-1. 双击试用目录里的 **Open-Trial.cmd**。它启动本机记忆服务和 dsh Web，浏览器会打开一个专用工作区。会话保存在 `trial-host/dsh`。Web 使用仅召回身份，桌面试用的模型工具只放行 EverNook 召回。
+1. 双击试用目录里的 **Open-Trial.cmd**。它启动本机记忆服务和 dsh Web，浏览器会打开一个专用工作区。会话保存在 `trial-host/dsh`。Web 使用仅召回身份，桌面试用只放行 EverNook 的四个只读记忆工具。
 2. 在这个 Web 会话中发一条消息，再打开 **Capture-Session.cmd**。按目录里的最后修改时间和会话 ID 选择本次会话，输入 `normal` 或 `private` 开始跟读。在任一步直接回车即可退出选择。首次同步从该会话第一轮开始，之后每轮完成时保存用户和助理原话。
 3. 先在采集窗口按 Ctrl+C 停止跟读，再在 Web 启动窗口按 Ctrl+C 结束服务。下次打开同一会话、选原隐私级别可补读。切换到其他会话，需要重新选择采集对象。
 
 Normal 原话可以按出机规则供其他云模型召回。Private 仅允许授权本机读取账本里的记录，当前 Web 对话仍会发送给 dsh 所配的提供方。试用目录没有 models.json 时使用基础账本和词法召回。要启用后台处理，把 models.example.json 复制为同目录的 models.json，替换为本机已安装的模型名称，再启动聊天。远端 Normal 需要按任务配置 remote 和 remote_tasks，key_env 填环境变量名。启动窗口会列出实际启用的任务和隐私分区，并在配置无效或所需密钥缺失时提示修正。端点连通性和模型输出可在任务运行后核对。服务默认占用环回端口 18764。若该端口被占用，可以分别从终端运行 `dsh_trial.py chat` 和 `dsh_trial.py capture`，两次使用同一试用目录及 `--port`。
 
 在聊天或采集期间可双击 **Open-Watch.cmd** 查看运行，双击 **Review-Inbox.cmd** 在可信终端核对和决定提案。微沉淀在会话结束或空闲后运行，每日梦境默认本机 21:00 触发；关闭聊天窗口也会停止该入口启动的后台服务。次日打开会按已有调度游标补跑。人设草案须确认后才会反映在 SOUL.md。
+
+需要让 Maneki 展示新答复时，为试用目录配置独立的 express 配对并选 Normal 跟读。配对路径、停用方式和补采边界见[Maneki 展示接线](maneki-display.md)。
 
 ## 打开实时观察页
 
@@ -94,6 +96,12 @@ $question | & $evernook dsh-turn --dsh-entry $entry --port 18764 pilot turn-1
 退出试用时，用 Ctrl+C 停止服务，在试用终端执行 `Remove-Item Env:EVERNOOK_TOKEN`。运行目录中有原始记录，保留备份后可自行处置。
 
 ## 候选验证记录
+
+### 0.3.0rc1
+
+- Windows、Python 3.14.4。用 rc7 wheel 创建合成账本后原地升级，旧配对、已确认事实和幂等回执可继续使用；旧事实出现在默认主题及 MEMORY.md。新 wheel 的 36 个包文件与源码逐一核对，安装版运行 119 项测试全部通过，其中包含实际 USearch 及独立 Maneki Runtime。严格类型检查覆盖 31 个模块。
+- 在两个独立的合成账本中，真实 DeepSeek Flash 都将三条描述相同纸样复核方法的情景合并为一条洞见，三条旧情景归档，原话可查。另用 20 条合成消息执行两次微沉淀和一次梦境，确认人设后第二个身份能召回。对错误合并、在途撤回、事务中断、缺失原时区和重放的检查使用可重复的合成测试。
+- 在隔离的 dsh 0.2.2-rc.5 Headless 中，自然询问合成批次编号。DeepSeek 自主依次调用 recall、memory_map 和 read_fact，正确答出随机编号；同词 Private 标识未出现在宿主输出或答案。read_topic 另经真实 dsh 工具桥调用验证。该次试验只覆盖一个问题，未测量 Token 降幅或长期准确率。
 
 ### rc7 模型启动与升级
 

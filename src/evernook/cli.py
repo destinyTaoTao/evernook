@@ -69,6 +69,8 @@ def _parser() -> argparse.ArgumentParser:
     sync.add_argument("--privacy", choices=("normal", "private"), required=True)
     sync.add_argument("--port", type=int, default=8764)
     sync.add_argument("--follow", action="store_true", help="Keep reading appended turns until interrupted")
+    for host in (dsh, sync):
+        host.add_argument("--maneki-token-file", type=Path, help="Show new Normal replies via a Maneki express-only pairing")
     rpc = commands.add_parser("rpc")
     rpc.add_argument("operation")
     rpc.add_argument("--port", type=int, default=8764)
@@ -128,13 +130,15 @@ def _run(args: argparse.Namespace) -> Any:
     command = args.command
     if command == "dsh-sync":
         from .dsh_sync import sync_session
-        return sync_session(Client(args.port, _token()), args.log, Privacy[args.privacy.upper()], follow=args.follow)
+        return sync_session(Client(args.port, _token()), args.log, Privacy[args.privacy.upper()], follow=args.follow,
+                            maneki_token_file=args.maneki_token_file)
     if command == "dsh-turn":
         from .dsh import run_headless, run_turn
         question = sys.stdin.buffer.read(4097).decode("utf-8")
         entry = args.dsh_entry.absolute()
         return run_turn(Client(args.port, _token()), args.session, args.turn, question,
-                        lambda prompt: run_headless(entry, prompt), recall=not args.no_recall)
+                        lambda prompt: run_headless(entry, prompt), recall=not args.no_recall,
+                        maneki_token_file=args.maneki_token_file)
     if command == "rpc":
         body = sys.stdin.buffer.read(524289)
         if len(body) > 524288:

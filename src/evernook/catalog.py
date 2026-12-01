@@ -120,6 +120,8 @@ def _classifier(db: sqlite3.Connection, ceiling: int) -> Callable[[sqlite3.Row],
         return str(head["id"]) if head is not None else None
 
     def classify(row: sqlite3.Row) -> str:
+        if row["state"] == "archived":
+            return "historical"
         if row["state"] != "active":
             return str(row["state"])
         if (row["action"] in {"dispute", "retract", "close"} or not row["body"]
@@ -181,6 +183,13 @@ def _memory_detail(db: sqlite3.Connection, ceiling: int, key: str) -> dict[str, 
     if row is None:
         raise MemoryFailure("item_unavailable")
     item = _memory_item(row, _classifier(db, ceiling)(row), full=True)
+    item["archived"] = row["state"] == "archived"
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='dream_merges'").fetchone():
+        item["merge_of"] = [parent for (parent,) in db.execute(
+            "SELECT parent FROM dream_merges WHERE derived=? ORDER BY parent", (key,))
+            if readable_memory(db, ceiling, parent) is not None]
+    else:
+        item["merge_of"] = []
     meta = "e.id,e.entry,e.session,e.branch,e.role,e.occurred AS occurred_at"
     item["sources"] = [dict(r) for r in db.execute(f"""SELECT {meta},r.start,r.end,
         substr(e.body,r.start+1,min(360,r.end-r.start)) AS quote,(r.end-r.start)>360 AS clipped
@@ -211,7 +220,7 @@ _SOURCE_VISIBLE = """m.privacy<=?1 AND NOT EXISTS (
         WHERE b.memory=m.id AND (e.hidden=1 OR e.privacy>?1))
     AND NOT EXISTS (SELECT 1 FROM evidence e WHERE e.id=m.approval AND (e.hidden=1 OR e.privacy>?1))"""
 
-_STATUS = """CASE WHEN m.state!='active' THEN m.state
+_STATUS = """CASE WHEN m.state='archived' THEN 'historical' WHEN m.state!='active' THEN m.state
     WHEN m.body='' OR m.action IN ('close','retract','dispute') OR m.expires<=?2 THEN 'historical'
     WHEN m.kind='fact' THEN CASE WHEN m.id IN (SELECT id FROM effective) THEN 'current' ELSE 'historical' END
     WHEN m.seq<=coalesce((SELECT cutoff FROM memory_blocks WHERE kind=m.kind AND slot=m.slot),0)
@@ -263,7 +272,9 @@ def _memories(db: sqlite3.Connection, ceiling: int, resource: str, args: dict[st
     state = args.get("state", "all" if resource in {"related", "fact_versions"} else "current")
     conditions = [_SOURCE_VISIBLE, _ACTION_VISIBLE]
     params: list[Any] = []
-    if state in {"adopted", "current", "historical"}:
+    if state in {"adopted", "historical"}:
+        conditions.append("m.state IN ('active','archived')")
+    elif state == "current":
         conditions.append("m.state='active'")
     elif state in {"pending", "rejected"}:
         conditions.append("m.state=?")

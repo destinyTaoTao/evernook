@@ -1,0 +1,119 @@
+"""Topic assignments and bounded navigation over the current authorized catalog."""
+
+from collections.abc import Iterable, Sequence
+import sqlite3
+from typing import Any
+
+from .models import MemoryFailure, encode
+
+DEFAULTS = {"soul": "助理设定", "user": "沟通偏好", "active": "待办事项", "care": "待办事项",
+            "episode": "共同经历", "fact": "事实资料", "insight": "经验方法", "experience": "经验方法"}
+TOPICS = ("工作项目", "软件开发", "学习研究", "日常生活", "个人兴趣", *dict.fromkeys(DEFAULTS.values()))
+
+
+def validate(topic: str) -> str:
+    if not isinstance(topic, str) or topic not in TOPICS:
+        raise MemoryFailure("invalid_topic")
+    return topic
+
+
+def install(db: sqlite3.Connection) -> None:
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='memory_topics'").fetchone():
+        return
+    db.execute("""CREATE TABLE memory_topics(memory TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
+               topic TEXT NOT NULL)""")
+    db.execute("CREATE INDEX topics_by_name ON memory_topics(topic,memory)")
+    cases = " ".join(f"WHEN '{kind}' THEN '{topic}'" for kind, topic in DEFAULTS.items())
+    db.execute(f"INSERT INTO memory_topics SELECT id, CASE kind {cases} END FROM memories")
+    # Covers owner-edited views and older clients writing after an upgrade.
+    db.execute(f"""CREATE TRIGGER assign_memory_topic AFTER INSERT ON memories BEGIN
+               INSERT INTO memory_topics VALUES (NEW.id, CASE NEW.kind {cases} END); END""")
+
+
+def _current(db: sqlite3.Connection, *, exclude: str | None = None) -> str:
+    from . import catalog
+    from .memory import _explicit_action
+    db.create_function("catalog_explicit_action", 1, _explicit_action, deterministic=True)
+    where = [catalog._SOURCE_VISIBLE, catalog._ACTION_VISIBLE, f"({catalog._STATUS})='current'"]
+    if exclude is not None:
+        where.append("""m.approval IS NOT ?3 AND NOT EXISTS (
+            SELECT 1 FROM refs WHERE memory=m.id AND evidence=?3
+            UNION ALL SELECT 1 FROM memory_basis WHERE memory=m.id AND evidence=?3
+            UNION ALL SELECT 1 FROM deps d JOIN refs r ON r.memory=d.fact WHERE d.item=m.id AND r.evidence=?3
+            UNION ALL SELECT 1 FROM deps d JOIN memory_basis b ON b.memory=d.fact WHERE d.item=m.id AND b.evidence=?3
+            UNION ALL SELECT 1 FROM deps d JOIN memories f ON f.id=d.fact WHERE d.item=m.id AND f.approval=?3)""")
+    return catalog._catalog_ctes(db) + """, current_topics AS (
+        SELECT m.*,t.topic FROM memory_topics t JOIN memories m ON m.id=t.memory
+        WHERE m.state='active' AND """ + " AND ".join(where) + ") "
+
+
+def _params(ceiling: int, now: str, exclude: str | None) -> list[Any]:
+    return [ceiling, now] if exclude is None else [ceiling, now, exclude]
+
+
+def index(db: sqlite3.Connection, ceiling: int, now: str, exclude: str | None = None, *,
+          preview: bool = False, egress: bool = False) -> list[dict[str, Any]]:
+    sql = _current(db, exclude=exclude)
+    if not preview:
+        sql += """SELECT topic,count(*) AS count,max(decided) AS updated_at
+                  FROM current_topics GROUP BY topic ORDER BY updated_at DESC,topic"""
+        return [dict(row) for row in db.execute(sql, _params(ceiling, now, exclude))]
+    sql += """, latest AS (
+        SELECT topic,id,decided,count(*) OVER (PARTITION BY topic) AS count,
+               row_number() OVER (PARTITION BY topic ORDER BY decided DESC,seq DESC) AS pos FROM current_topics)
+        SELECT l.topic,l.count,l.decided AS updated_at,m.body FROM latest l JOIN memories m ON m.id=l.id
+        WHERE l.pos=1 ORDER BY l.decided DESC,l.topic"""
+    from .providers import redact_for_egress
+    entries = []
+    for row in db.execute(sql, _params(ceiling, now, exclude)):
+        entry = dict(row)
+        body = entry.pop("body")
+        try:
+            text = redact_for_egress(body) if egress else body
+        except MemoryFailure:
+            text = ""
+        entry["overview"] = " ".join(text.split())[:72]
+        entries.append(entry)
+    return entries
+
+
+def items(db: sqlite3.Connection, ceiling: int, now: str, topic: str, *, query: str = "", expression: str = "",
+          deep: bool = False, vector_ids: Sequence[str] = (), exclude: str | None = None) -> Iterable[sqlite3.Row]:
+    values = _params(ceiling, now, exclude)
+    sql = _current(db, exclude=exclude) + ", scoped AS (SELECT * FROM current_topics WHERE topic=?) "
+    values.append(validate(topic))
+    if not expression and not vector_ids:
+        if query.strip():
+            return ()
+        return db.execute(sql + "SELECT * FROM scoped ORDER BY decided DESC,seq DESC", values)
+
+    # Rank within the topic before the caller caps its candidates. Recency breaks ties.
+    hits = []
+    if expression:
+        hits.append("""SELECT s.id, row_number() OVER (ORDER BY f.rank,s.seq DESC) AS pos
+                       FROM memory_search f JOIN scoped s ON s.id=f.id WHERE memory_search MATCH ?""")
+        values.append(expression)
+        if deep:
+            hits.append("""SELECT s.id, row_number() OVER (ORDER BY f.rank,s.seq DESC)
+                           FROM original_search f JOIN refs r ON r.evidence=f.id JOIN scoped s ON s.id=r.memory
+                           WHERE original_search MATCH ?""")
+            values.append(expression)
+    if vector_ids:
+        hits.extend("SELECT ?, " + str(pos) for pos, _ in enumerate(vector_ids, 1))
+        values.extend(vector_ids)
+    sql += ", hits AS (" + " UNION ALL ".join(hits) + """), topic_rank AS (
+        SELECT id,min(pos) AS best FROM hits GROUP BY id)
+        SELECT s.* FROM topic_rank r JOIN scoped s ON s.id=r.id
+        ORDER BY (instr(lower(s.body),lower(?))>0) DESC,r.best,s.decided DESC,s.seq DESC"""
+    return db.execute(sql, [*values, query])
+
+
+def bounded_index(rows: list[dict[str, Any]], budget: int) -> dict[str, Any]:
+    result: dict[str, Any] = {"topic_index": [], "truncated": False}
+    for row in rows:
+        result["topic_index"].append(row)
+        if len(encode(result).encode()) > budget:
+            result["topic_index"].pop()
+            result["truncated"] = True
+            break
+    return result

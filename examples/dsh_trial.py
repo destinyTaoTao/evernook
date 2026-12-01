@@ -112,6 +112,27 @@ def chat(root: Path, port: int, entry: Path, *, no_open: bool) -> int:
                 service.terminate()
 
 
+def maneki_token_file(root: Path) -> Path | None:
+    try:
+        value = os.environ.get("EVERNOOK_MANEKI_TOKEN_FILE")
+        if value is None:
+            pointer = root / "maneki-token-path.txt"
+            if not pointer.is_file() or pointer.is_symlink():
+                return None
+            with pointer.open("rb") as stream:
+                data = stream.read(4097)
+            lines = data.decode("utf-8-sig").splitlines()
+            if len(data) > 4096 or len(lines) != 1:
+                return None
+            value = lines[0]
+        path = Path(value.strip())
+        if not path.is_absolute() or path.drive.startswith("\\\\") or not path.is_file():
+            return None
+        return path
+    except (OSError, ValueError):
+        return None
+
+
 def capture(root: Path, port: int) -> None:
     memory, host = root / "memory", root / "trial-host"
     token = memory / "trial-web-capture.token"
@@ -146,7 +167,12 @@ def capture(root: Path, port: int) -> None:
     client = Client(port, token.read_text(encoding="ascii").strip())
     client.call("capture.receipt", session="trial-readiness", source="check")
     print(f"正在跟读 {path.parent.name} ({tier})。Ctrl+C 停止；重启时选择原会话和原级别即可补读。", flush=True)
-    sync_session(client, path, Privacy[tier.upper()], follow=True)
+    maneki_file = maneki_token_file(root) if tier == "normal" else None
+    if maneki_file:
+        print("已启用 Maneki 展示。仅尝试展示接下来新一轮的普通模型答复。", flush=True)
+        sync_session(client, path, Privacy.NORMAL, follow=True, maneki_token_file=maneki_file)
+    else:
+        sync_session(client, path, Privacy[tier.upper()], follow=True)
 
 
 if __name__ == "__main__":

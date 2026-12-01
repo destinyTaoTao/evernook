@@ -66,8 +66,10 @@ class VectorSearch:
                     current = Memory._fact(db, row["slot"], now, now, int(privacy))
                     if current is None or current["seq"] != row["seq"] or row["action"] in {"retract", "dispute"}:
                         continue
-                elif not Memory._visible(db, row, int(privacy)):
-                    continue
+                else:
+                    head = Memory._head(db, row["kind"], row["slot"])
+                    if head is None or head["id"] != row["id"] or not Memory._visible(db, row, int(privacy)):
+                        continue
                 values[row["seq"]] = row["body"]
             existing = {row[0]: row[1] for row in db.execute("SELECT seq,vector FROM ann_embeddings WHERE space=?",
                         (path.stem,)) if row[0] in values}
@@ -86,7 +88,7 @@ class VectorSearch:
                 still_visible = []
                 for key in batch:
                     row = db.execute("SELECT * FROM memories WHERE seq=?", (key,)).fetchone()
-                    if row is not None and Memory._visible(db, row, int(privacy)):
+                    if row is not None and row["state"] == "active" and Memory._visible(db, row, int(privacy)):
                         still_visible.append(key)
             if not still_visible:
                 continue
@@ -171,7 +173,8 @@ class VectorSearch:
                     keys = [int(v) for v in matches.keys]
                 with self.ledger.transaction() as db:
                     for key in keys:
-                        row = db.execute("SELECT id FROM memories WHERE seq=? AND privacy=?", (key, int(privacy))).fetchone()
+                        row = db.execute("SELECT id FROM memories WHERE seq=? AND privacy=? AND state='active'",
+                                         (key, int(privacy))).fetchone()
                         if row is not None:
                             result.append(str(row["id"]))
             except (MemoryFailure, OSError, ImportError, RuntimeError, ValueError):
