@@ -24,7 +24,11 @@ DIAGNOSTICS = {"job_outcomes": """CREATE TABLE IF NOT EXISTS job_outcomes(
         evidence TEXT PRIMARY KEY REFERENCES evidence(id) ON DELETE CASCADE)""",
     "micro_progress": """CREATE TABLE IF NOT EXISTS micro_progress(
         evidence TEXT PRIMARY KEY REFERENCES evidence(id) ON DELETE CASCADE,
-        next_offset INTEGER NOT NULL CHECK(next_offset>=0))"""}
+        next_offset INTEGER NOT NULL CHECK(next_offset>=0))""",
+    "dream_partitions": """CREATE TABLE IF NOT EXISTS dream_partitions(
+        job TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+        privacy INTEGER NOT NULL CHECK(privacy IN (0,1)), state TEXT NOT NULL,
+        PRIMARY KEY(job,privacy))"""}
 
 
 def _quote_bounds(original: str, quote: str, preview: str) -> tuple[int, int]:
@@ -121,18 +125,36 @@ class Meditation:
         due = timestamp(local.isoformat())
         earliest = timestamp((local - timedelta(days=7)).isoformat())
         with self.ledger.transaction() as db:
+            partitions = self._dream_states(db, job)
+            if partitions:
+                if not any(state in {"retry", "waiting_model"} for state in partitions.values()):
+                    return None
+                if scheduled or not any(state == "waiting_model" and self.router.selected("dream", tier)
+                                        for tier, state in partitions.items()):
+                    return job
+        if partitions:
+            with self.ledger.transaction(write=True) as db:
+                db.execute("UPDATE jobs SET retry=NULL WHERE id=? AND lease IS NULL AND finished IS NULL", (job,))
+            return job
+        with self.ledger.transaction() as db:
             cutoff = db.execute("""SELECT max(recorded) FROM evidence WHERE hidden=0 AND privacy<2
                 AND recorded BETWEEN ? AND ? AND NOT EXISTS (
                 SELECT 1 FROM approval_intents a WHERE a.evidence=evidence.id)""", (earliest, due)).fetchone()[0]
-            previous = db.execute("""SELECT max(o.cutoff) FROM job_outcomes o JOIN jobs j ON j.id=o.id
-                WHERE j.kind='dream' AND o.state='completed'""").fetchone()[0]
+            previous = db.execute("""SELECT max(j.cutoff) FROM jobs j WHERE j.kind='dream'
+                AND (j.finished IS NOT NULL OR EXISTS (SELECT 1 FROM dream_partitions p WHERE p.job=j.id))""").fetchone()[0]
             if cutoff is None or (previous and cutoff <= previous):
                 return None
         with self.ledger.transaction(write=True) as db:
             db.execute("""INSERT INTO jobs (id,kind,due,cutoff) VALUES (?,'dream',?,?)
                 ON CONFLICT(id) DO UPDATE SET cutoff=excluded.cutoff,due=excluded.due,retry=NULL
-                WHERE jobs.finished IS NULL AND jobs.lease IS NULL AND jobs.cutoff<excluded.cutoff""", (job, due, cutoff))
+                 WHERE jobs.finished IS NULL AND jobs.lease IS NULL AND jobs.cutoff<excluded.cutoff
+                 AND NOT EXISTS (SELECT 1 FROM dream_partitions p WHERE p.job=jobs.id)""", (job, due, cutoff))
         return job
+
+    @staticmethod
+    def _dream_states(db: sqlite3.Connection, job: str) -> dict[Privacy, str]:
+        return {Privacy(row[0]): row[1] for row in db.execute(
+            "SELECT privacy,state FROM dream_partitions WHERE job=?", (job,))}
 
     @staticmethod
     def _outcome(db: sqlite3.Connection, run: int, job: sqlite3.Row, state: str, outputs: Sequence[str] = (),
@@ -159,9 +181,15 @@ class Meditation:
             "WHEN retry>? THEN 'retry' ELSE 'queued' END AS stage,count(*) FROM jobs GROUP BY stage", (now, now))}
         recent = []
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='job_outcomes'").fetchone():
-            recent = [dict(row) for row in db.execute("""SELECT j.kind,o.state,o.at,o.accepted,o.rejected,o.error
+            has_partitions = db.execute("SELECT 1 FROM sqlite_master WHERE name='dream_partitions'").fetchone()
+            recent = [dict(row) for row in db.execute("""SELECT j.id,j.kind,o.state,o.at,o.accepted,o.rejected,o.error
                 FROM job_outcomes o JOIN jobs j ON j.id=o.id ORDER BY o.at DESC LIMIT 10""")]
             for item in recent:
+                job = item.pop("id")
+                if item["kind"] == "dream" and has_partitions:
+                    item["day"] = job.removeprefix("dream:")
+                    item["partitions"] = {tier.name.lower(): state
+                                          for tier, state in Meditation._dream_states(db, job).items()}
                 item["error"] = runs.safe_error(item["error"])
         return {"jobs": counts, "recent": recent}
 
@@ -177,15 +205,23 @@ class Meditation:
             db.execute("UPDATE jobs SET lease=?,lease_until=? WHERE id=?", (lease, expires, job["id"]))
             run = runs.start(db, job["id"], lease, now)
             sources = self._sources(db, job)
+            daily = job["kind"] == "dream"
+            partitions = self._dream_states(db, job["id"]) if daily else {}
+        partition_error: MemoryFailure | None = None
         drafts: list[tuple[Draft, frozenset[str]]] = []
         conversion_rejected = 0
-        processed = False
         processed_windows: dict[str, tuple[int, int]] = {}
         try:
             for privacy in (Privacy.NORMAL, Privacy.PRIVATE):
+                if daily and partitions.get(privacy) in {"completed", "no_visible_sources"}:
+                    continue
                 batch = [row for row in sources if row["privacy"] == privacy]
                 provider = self.router.selected(job["kind"], privacy)
                 if not batch or provider is None:
+                    if daily and batch:
+                        partitions[privacy] = "waiting_model"
+                    elif daily and privacy in partitions:
+                        partitions[privacy] = "no_visible_sources"
                     continue
                 with self.ledger.transaction(write=True) as db:
                     if db.execute("SELECT lease FROM jobs WHERE id=?", (job["id"],)).fetchone()[0] != lease:
@@ -251,11 +287,21 @@ class Meditation:
                         for item in batch_inputs:
                             item["offset"] = str(offsets[item["id"]])
                     if not batch_inputs:
+                        if daily:
+                            partitions[privacy] = "no_visible_sources"
                         continue
                     db.executemany("INSERT INTO run_inputs VALUES (?,?)", [(run, row["id"]) for row in batch_inputs])
                     db.executemany("INSERT INTO run_memories VALUES (?,'context',?)", [(run, key) for key in context_ids])
-                output = self.router.summarize(job["kind"], privacy, batch_inputs, facts=facts, active=active, background=history)
-                processed = True
+                try:
+                    output = self.router.summarize(job["kind"], privacy, batch_inputs, facts=facts, active=active, background=history)
+                except MemoryFailure as failure:
+                    if not daily:
+                        raise
+                    partitions[privacy] = "retry"
+                    partition_error = failure
+                    continue
+                if daily:
+                    partitions[privacy] = "completed"
                 if job["kind"] == "micro":
                     processed_windows.update({row["id"]: (int(row["offset"]), len(row["text"])) for row in batch_inputs})
                 basis = frozenset(dependencies | {row["id"] for row in batch_inputs})
@@ -274,18 +320,19 @@ class Meditation:
                 else:
                     self._outcome(db, run, job, "stale", conversion_rejected=conversion_rejected)
             raise
+        pending_state: str | None = None
         with self.ledger.transaction(write=True) as db:
             latest = db.execute("SELECT * FROM jobs WHERE id=?", (job["id"],)).fetchone()
             if latest["finished"] or latest["lease"] != lease:
                 self._outcome(db, run, job, "stale", conversion_rejected=conversion_rejected)
                 return "stale"
-            if sources and not any(self.router.selected(job["kind"], Privacy(row["privacy"])) for row in sources):
+            if not daily and sources and not any(self.router.selected(job["kind"], Privacy(row["privacy"])) for row in sources):
                 # Keep the task for a future model configuration while allowing unrelated work.
                 retry = timestamp((datetime.now(UTC) + timedelta(hours=1)).isoformat())
                 db.execute("UPDATE jobs SET retry=?,lease=NULL,lease_until=NULL WHERE id=?", (retry, job["id"]))
                 self._outcome(db, run, job, "model_unconfigured", retry_at=retry)
                 return "model_unconfigured"
-            if job["kind"] == "dream" and not processed:
+            if daily and not partitions:
                 retry = timestamp((datetime.now(UTC) + timedelta(minutes=15)).isoformat())
                 db.execute("UPDATE jobs SET retry=?,lease=NULL,lease_until=NULL WHERE id=?", (retry, job["id"]))
                 self._outcome(db, run, job, "no_evidence", retry_at=retry)
@@ -296,13 +343,28 @@ class Meditation:
             batch_key = _key("page", *page_sources) if job["kind"] == "micro" else job["cutoff"]
             for index, (draft, basis) in enumerate(drafts):
                 try:
+                    # A resumed partition can start at index zero in a later attempt.
+                    draft_page = _key("dream-page", batch_key, *sorted(basis)) if daily else batch_key
                     memory_id = self.memory._propose(db, draft, materialize=True,
-                                    draft_id=_key("memory", job["id"], batch_key, str(index)), basis=basis)
+                                    draft_id=_key("memory", job["id"], draft_page, str(index)), basis=basis)
                     outputs.append(memory_id)
                 except MemoryFailure:
                     # Reject only the invalid claim. Source edits and competing proposals can change eligibility.
                     validation_rejected += 1
-            if job["kind"] == "micro":
+            if daily:
+                db.executemany("INSERT OR REPLACE INTO dream_partitions VALUES (?,?,?)",
+                               [(job["id"], int(tier), state) for tier, state in partitions.items()])
+                if "waiting_model" in partitions.values() or partition_error is not None:
+                    delay = min(3600, 30 * 2 ** min(job["failures"], 7)) if partition_error else 3600
+                    retry = timestamp((datetime.now(UTC) + timedelta(seconds=delay)).isoformat())
+                    db.execute("UPDATE jobs SET failures=failures+?,lease=NULL,lease_until=NULL,retry=? WHERE id=?",
+                               (int(partition_error is not None), retry, job["id"]))
+                    state = "partial" if "completed" in partitions.values() else (
+                        "retry" if partition_error else "model_unconfigured")
+                    self._outcome(db, run, job, state, outputs, conversion_rejected, validation_rejected,
+                                  error=str(partition_error) if partition_error else None, retry_at=retry)
+                    pending_state = state
+            else:
                 for key, (offset, length) in processed_windows.items():
                     end = min(offset + SOURCE_WINDOW, length)
                     if length > SOURCE_WINDOW:
@@ -319,9 +381,12 @@ class Meditation:
                     self._outcome(db, run, job, "partial", outputs, conversion_rejected, validation_rejected,
                                   retry_at=next_page_retry)
                     return "partial"
-            db.execute("UPDATE jobs SET finished=?,lease=NULL,lease_until=NULL WHERE id=?", (timestamp(), job["id"]))
-            self._outcome(db, run, job, "completed", outputs, conversion_rejected, validation_rejected)
-        return "completed"
+            if pending_state is None:
+                db.execute("UPDATE jobs SET finished=?,lease=NULL,lease_until=NULL WHERE id=?", (timestamp(), job["id"]))
+                self._outcome(db, run, job, "completed", outputs, conversion_rejected, validation_rejected)
+        if pending_state == "retry" and partition_error is not None:
+            raise partition_error
+        return pending_state or "completed"
 
     @staticmethod
     def _sources(db: sqlite3.Connection, job: sqlite3.Row) -> list[sqlite3.Row]:
@@ -338,8 +403,10 @@ class Meditation:
                     (job["cutoff"], job["entry"], job["session"], job["branch"], int(privacy))))
             return rows
         earliest = timestamp((datetime.fromisoformat(job["cutoff"]) - timedelta(days=7)).isoformat())
-        return db.execute("SELECT id,role,body,privacy,recorded,occurred" + common + " AND recorded>=? ORDER BY recorded DESC LIMIT 48",
-                          (job["cutoff"], earliest)).fetchall()
+        return [row for privacy in (Privacy.NORMAL, Privacy.PRIVATE)
+                for row in db.execute("SELECT id,role,body,privacy,recorded,occurred" + common +
+                                      " AND privacy=? AND recorded>=? ORDER BY recorded DESC,rowid DESC LIMIT 24",
+                                      (job["cutoff"], int(privacy), earliest))]
 
     @staticmethod
     def _convert(job: sqlite3.Row, privacy: Privacy, rows: list[dict[str, str]],

@@ -173,6 +173,11 @@ function drawJobs(diagnostics) {
     row.append(node("strong", (run.kind === "dream" ? "每日冥想" : "会话沉淀") + " · " + (states[run.state] || run.state)),
       node("div", date(run.at) + " · 存入草案 " + run.accepted + " · 丢弃 " + run.rejected +
         (run.error ? " · " + run.error : ""), "meta"));
+    if (run.partitions && Object.keys(run.partitions).length) {
+      const labels = {completed:"完成", waiting_model:"等待可用模型", retry:"等待重试", no_visible_sources:"已无可见原文"};
+      row.append(node("div", Object.entries(run.partitions).map(([tier, state]) =>
+        (tier === "private" ? "Private" : "Normal") + " · " + (labels[state] || state)).join(" / "), "meta"));
+    }
     target.append(row);
   }
   if (!diagnostics.recent.length) target.append(node("p", "尚无任务执行结果。", "empty"));

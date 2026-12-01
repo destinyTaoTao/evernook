@@ -301,6 +301,69 @@ class WorkflowTests(TestCase):
         memory.decide(self.confirm, draft["id"], consent)
         self.assertEqual(memory.context(self.reader, "")["soul"][0]["text"], "先写结论再给证据")
 
+    def test_daily_waiting_partition_resumes_without_replaying_normal(self):
+        private = self.ledger.capture(self.capture, Event("s", "private", "user", "私密样本", privacy=Privacy.PRIVATE))
+        for index in range(50):
+            self.ledger.capture(self.capture, Event("s", str(index), "user", "普通样本"))
+        remote = Provider("https://unused.example/v1", "remote", True)
+        router = ModelRouter({"dream": {"remote": remote}}, remote_tasks=frozenset({"dream"}))
+        worker = Meditation(self.ledger, router)
+        day = worker.queue_daily()
+        def draft(task, tier, rows, **kwargs):
+            row = rows[0]
+            return [{"kind": "insight", "slot": "summary", "text": row["text"],
+                     "sources": [{"id": row["id"], "quote": row["text"]}]}]
+        with patch.object(router, "summarize", side_effect=draft) as model:
+            self.assertEqual(worker.run_due(), "partial")
+            self.assertEqual(model.call_count, 1)
+            self.assertEqual(model.call_args.args[1], Privacy.NORMAL)
+            self.assertEqual(len(model.call_args.args[2]), 24)
+            self.assertEqual(worker.run_due(), "idle")
+        self.assertEqual(worker.status()["recent"][0]["partitions"], {"normal":"completed","private":"waiting_model"})
+        local = Provider("http://127.0.0.1:10001", "local")
+        mixed = ModelRouter({"dream":{"local":local,"remote":remote}}, remote_tasks=frozenset({"dream"}))
+        resumed = Meditation(Ledger(self.ledger.root), mixed)
+        self.assertEqual(resumed.queue_daily(), day)
+        with patch.object(mixed, "summarize", side_effect=draft) as model:
+            self.assertEqual(resumed.run_due(), "completed")
+            self.assertEqual(model.call_count, 1)
+            self.assertEqual(model.call_args.args[1], Privacy.PRIVATE)
+            self.assertEqual([r["id"] for r in model.call_args.args[2]], [private])
+        self.assertEqual(resumed.status()["recent"][0]["partitions"], {"normal":"completed","private":"completed"})
+        self.assertIsNone(resumed.queue_daily())
+        with self.ledger.transaction() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM memories WHERE kind='insight'").fetchone()[0], 2)
+
+    def test_daily_retry_and_withdrawal_preserve_other_partition_receipt(self):
+        normal = self.ledger.capture(self.capture, Event("s", "n", "user", "普通样本"))
+        self.ledger.capture(self.capture, Event("s", "p", "user", "本机样本", privacy=Privacy.PRIVATE))
+        router = ModelRouter({"dream":{"local":Provider("http://127.0.0.1:10001", "fixture")}})
+        worker = Meditation(self.ledger, router)
+        day = worker.queue_daily()
+        with patch.object(router, "summarize", side_effect=[MemoryFailure("provider_failed"), []]):
+            self.assertEqual(worker.run_due(), "partial")
+        self.assertEqual(worker.status()["recent"][0]["partitions"], {"normal":"retry","private":"completed"})
+        self.ledger.hide(normal, purge=True)
+        with self.ledger.transaction(write=True) as db:
+            db.execute("UPDATE jobs SET retry=NULL WHERE id=?", (day,))
+        with patch.object(router, "summarize") as model:
+            self.assertEqual(worker.run_due(), "completed")
+            model.assert_not_called()
+        self.assertEqual(worker.status()["recent"][0]["partitions"],
+                         {"normal":"no_visible_sources","private":"completed"})
+
+    def test_daily_provider_failure_commits_retry_before_reporting_error(self):
+        self.ledger.capture(self.capture, Event("s", "n", "user", "普通样本"))
+        router = ModelRouter({"dream": {"local": Provider("http://127.0.0.1:10001", "fixture")}})
+        worker = Meditation(self.ledger, router)
+        worker.queue_daily()
+        with patch.object(router, "summarize", side_effect=MemoryFailure("provider_failed")):
+            with self.assertRaisesRegex(MemoryFailure, "provider_failed"):
+                worker.run_due()
+        result = worker.status()["recent"][0]
+        self.assertEqual((result["state"], result["partitions"]), ("retry", {"normal": "retry"}))
+        self.assertEqual(worker.run_due(), "idle")
+
     def test_cross_process_host_service_auth_and_payload(self):
         app = Application(self.ledger)
         with server_for(app, 0) as server:

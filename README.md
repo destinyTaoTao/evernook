@@ -46,6 +46,8 @@ evernook export $memoryRoot
 
 当前主线的会话沉淀可分段整理新增长原文。升级后如需重新整理旧版已处理的长消息，运行 `evernook backfill-long <账本目录> <证据ID>`。下一次后台处理会从头分段提取，保留已有记录。
 
+在当前主线可通过 `evernook status <账本目录>` 查看近期梦境的分区结果。例如 Normal 已完成且 Private 等待本地模型时，配置本地 dream 模型后，后续重试只补待处理部分。
+
 安装 .[ann] 并配置 embedding 后，服务后台分批更新可重建索引。ann-rebuild --models 也可手工执行。普通召回保持本地。为 embedding 授权远端后，Normal 的查询还需宿主显式传入 remote_embedding=true 才会脱敏出机。没有模型、依赖或索引时使用 SQLite FTS。安装 .[mcp] 后，evernook mcp 以只读 stdio MCP 提供召回。
 
 ## 备份和恢复
