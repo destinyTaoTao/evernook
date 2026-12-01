@@ -1,4 +1,4 @@
-"""Windows entry points for a dedicated rc6 dsh Web trial, using the installed wheel."""
+"""Windows entry points for a dedicated dsh Web trial, using the installed wheel."""
 
 import argparse
 import json
@@ -13,6 +13,7 @@ import time
 from evernook import Ledger, MemoryFailure, Privacy
 from evernook.dsh_sync import sync_session
 from evernook.platform.paths import provision_private_directory, verify_private_directory
+from evernook.providers import ModelRouter
 from evernook.service import Client
 
 
@@ -36,10 +37,35 @@ def setup(root: Path) -> None:
                 os.fsync(output.fileno())
 
 
+def service_command(root: Path, port: int) -> list[str]:
+    command = [sys.executable, "-m", "evernook.cli", "serve", str(root / "memory"), "--port", str(port)]
+    config = root / "models.json"
+    if not os.path.lexists(config):
+        print("基础模式。需要后台模型时，请配置试用目录中的 models.json。", flush=True)
+        return command
+    router = ModelRouter.from_file(config)
+    routes = []
+    for task in sorted(router.providers):
+        for privacy in (Privacy.NORMAL, Privacy.PRIVATE):
+            provider = router.selected(task, privacy)
+            if provider is None:
+                continue
+            try:
+                provider.api_key()
+            except MemoryFailure:
+                raise MemoryFailure(f"请检查 {task} 使用的环境变量 {provider.key_env}。") from None
+            routes.append(f"{task}/{privacy.name}={'远端' if provider.remote else '本机'}")
+    if not routes:
+        raise MemoryFailure("models.json 中没有已启用的模型路由。")
+    print("模型路由：" + "，".join(routes), flush=True)
+    return [*command, "--models", str(config)]
+
+
 def chat(root: Path, port: int, entry: Path, *, no_open: bool) -> int:
     if not entry.is_file():
         raise MemoryFailure("dsh_entry_unavailable")
     memory, host = root / "memory", root / "trial-host"
+    service_args = service_command(root, port)
     read_token = memory / "trial-web-recall.token"
     verify_private_directory(memory, extra_files=(read_token,))
     verify_private_directory(host)
@@ -61,8 +87,7 @@ def chat(root: Path, port: int, entry: Path, *, no_open: bool) -> int:
     ) if k in os.environ}
     env["DSH_HOME"] = str(host / "dsh")
     reader = Client(port, read_token.read_text(encoding="ascii").strip())
-    with subprocess.Popen([sys.executable, "-m", "evernook.cli", "serve", str(memory),
-                           "--port", str(port)]) as service:
+    with subprocess.Popen(service_args) as service:
         try:
             for _ in range(50):
                 if service.poll() is not None:

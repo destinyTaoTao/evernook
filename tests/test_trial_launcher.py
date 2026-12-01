@@ -1,4 +1,6 @@
 import contextlib
+import json
+import os
 from io import StringIO
 from pathlib import Path
 import runpy
@@ -50,3 +52,38 @@ class TrialLauncherTests(TestCase):
             capture(self.root, 8764)
             sync.assert_called_once_with(client.return_value, log, Privacy.PRIVATE, follow=True)
             self.assertNotIn("other-session", display.getvalue())
+
+    def test_optional_config_uses_only_explicit_model_file(self):
+        command = self.launcher["service_command"]
+        config = self.root / "models.json"
+        example = Path(__file__).resolve().parents[1] / "examples/models.example.json"
+        (self.root / example.name).write_bytes(example.read_bytes())
+        self.assertNotIn("--models", command(self.root, 8764))
+        config.write_bytes(example.read_bytes())
+        self.assertEqual(command(self.root, 8764)[-2:], ["--models", str(config)])
+        config.write_text("[", encoding="utf-8")
+        with self.assertRaisesRegex(MemoryFailure, "invalid_provider_config"):
+            command(self.root, 8764)
+
+    def test_validates_credentials_only_for_enabled_routes(self):
+        remote = {"base_url": "https://example.invalid", "model": "example", "remote": True,
+                  "key_env": "TRIAL_MODEL_KEY"}
+        config = {"providers": {"micro": {"remote": remote}, "dream": {"local": {
+            "base_url": "http://127.0.0.1:11434/v1", "model": "example"}}}, "remote_tasks": []}
+        path = self.root / "models.json"
+        command = self.launcher["service_command"]
+        with patch.dict(os.environ), contextlib.redirect_stdout(StringIO()) as output:
+            os.environ.pop("TRIAL_MODEL_KEY", None)
+            path.write_text(json.dumps(config))
+            command(self.root, 8764)
+            config["remote_tasks"].append("micro")
+            path.write_text(json.dumps(config))
+            for value in ("", "invalid key"):
+                os.environ["TRIAL_MODEL_KEY"] = value
+                with self.assertRaisesRegex(MemoryFailure, "TRIAL_MODEL_KEY"):
+                    command(self.root, 8764)
+            os.environ["TRIAL_MODEL_KEY"] = "synthetic-test-value"
+            command(self.root, 8764)
+            self.assertIn("micro/NORMAL=远端", output.getvalue())
+            self.assertNotIn("micro/PRIVATE", output.getvalue())
+            self.assertNotIn("synthetic-test-value", output.getvalue())

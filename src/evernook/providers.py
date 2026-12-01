@@ -41,6 +41,14 @@ class Provider:
     thinking: bool | None = None
     query_timeout: float = 1.0
 
+    def api_key(self) -> str | None:
+        if self.key_env is None:
+            return None
+        key = os.environ.get(self.key_env)
+        if not key or len(key) > 4096 or any(c.isspace() for c in key):
+            raise MemoryFailure("provider_key_unavailable")
+        return key
+
 
 def _loopback(host: str) -> bool:
     try:
@@ -159,10 +167,8 @@ class ModelRouter:
             raise MemoryFailure("model_input_too_large")
         response_limit = 4 * 1024 * 1024 if embedding else 262144
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
-        if provider.key_env:
-            key = os.environ.get(provider.key_env)
-            if not key or len(key) > 4096 or any(c.isspace() for c in key):
-                raise MemoryFailure("provider_key_unavailable")
+        key = provider.api_key()
+        if key is not None:
             headers["Authorization"] = "Bearer " + key
         request = Request(provider.base_url.rstrip("/") + method, data=body, headers=headers, method="POST")
         deadline = monotonic() + provider.timeout

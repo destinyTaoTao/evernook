@@ -1,15 +1,15 @@
-# EverNook 0.2.0rc6 试用
+# EverNook 0.2.0rc7 试用
 
-rc6 新增[指定 dsh 会话的自动采集](hosts.md#持续采集一个-dsh-web-会话)和 MCP 空召回提示。基础安装即可查看账本与原话；dsh Web 需要 MCP 可选依赖。
+rc7 的 Windows 启动器可读取试用目录的 models.json，并提供观察与审批快捷入口。rc6 新增[指定 dsh 会话的自动采集](hosts.md#持续采集一个-dsh-web-会话)和 MCP 空召回提示。基础安装即可查看账本与原话；dsh Web 需要 MCP 可选依赖。
 
 ## 安装并启动本机服务
 
-在 PowerShell 7 中确认 `python --version` 输出 3.14.x。把 rc6 wheel、`SHA256SUMS` 和 `dsh-recall.yml` 放在同一目录。从该目录运行以下命令。首次安装会获取 Python 依赖，随后观察页可离线使用。
+在 PowerShell 7 中确认 `python --version` 输出 3.14.x。把 rc7 wheel、`SHA256SUMS` 和 `dsh-recall.yml` 放在同一目录。从该目录运行以下命令。首次安装会获取 Python 依赖，随后观察页可离线使用。
 
 ~~~powershell
 $trial = Join-Path $env:LOCALAPPDATA 'EverNookTrial'
 $memoryRoot = Join-Path $trial 'memory'
-$wheel = 'evernook-0.2.0rc6-py3-none-any.whl'
+$wheel = 'evernook-0.2.0rc7-py3-none-any.whl'
 $actual = (Get-FileHash -LiteralPath $wheel -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
 if ((Get-Content -LiteralPath SHA256SUMS -ErrorAction Stop) -cnotcontains "$actual  $wheel") { throw 'wheel 校验失败' }
 $python = Join-Path $trial 'venv/Scripts/python.exe'
@@ -21,7 +21,7 @@ if (!(Test-Path $memoryRoot)) { & $evernook init $memoryRoot }
 & $evernook serve $memoryRoot --port 18764
 ~~~
 
-已有 rc2 至 rc5 试用环境先停止运行中的服务、观察和 MCP 进程，再用原虚拟环境和原账本路径执行以上安装。已有目录会跳过初始化，已有配对可继续使用。只使用本机功能时，安装命令可简化为 `& $python -m pip install $wheel`。若服务端口已占用，可换一个端口，并同步修改宿主配置。
+已有 rc2 至 rc6 试用环境先停止运行中的服务、观察和 MCP 进程，再用原虚拟环境和原账本路径执行以上安装。已有目录会跳过初始化，已有配对可继续使用。只使用本机功能时，安装命令可简化为 `& $python -m pip install $wheel`。若服务端口已占用，可换一个端口，并同步修改宿主配置。
 
 ## 双击进入专用 dsh Web 会话
 
@@ -29,7 +29,7 @@ if (!(Test-Path $memoryRoot)) { & $evernook init $memoryRoot }
 
 ~~~powershell
 $trial = Join-Path $env:LOCALAPPDATA 'EverNookTrial'
-Copy-Item examples/dsh_trial.py,examples/dsh_trial_guard.mjs,examples/Open-Trial.cmd,examples/Capture-Session.cmd -Destination $trial
+Copy-Item examples/dsh_trial.py,examples/dsh_trial_guard.mjs,examples/Open-Trial.cmd,examples/Capture-Session.cmd,examples/Open-Watch.cmd,examples/Review-Inbox.cmd,examples/models.example.json -Destination $trial
 & "$trial/venv/Scripts/python.exe" "$trial/dsh_trial.py" setup $trial
 ~~~
 
@@ -37,7 +37,9 @@ Copy-Item examples/dsh_trial.py,examples/dsh_trial_guard.mjs,examples/Open-Trial
 2. 在这个 Web 会话中发一条消息，再打开 **Capture-Session.cmd**。按目录里的最后修改时间和会话 ID 选择本次会话，输入 `normal` 或 `private` 开始跟读。在任一步直接回车即可退出选择。首次同步从该会话第一轮开始，之后每轮完成时保存用户和助理原话。
 3. 先在采集窗口按 Ctrl+C 停止跟读，再在 Web 启动窗口按 Ctrl+C 结束服务。下次打开同一会话、选原隐私级别可补读。切换到其他会话，需要重新选择采集对象。
 
-Normal 原话可以按出机规则供其他云模型召回。Private 仅允许授权本机读取账本里的记录，当前 Web 对话仍会发送给 dsh 所配的提供方。此入口启动基础账本与词法召回；后台模型沉淀需要另行配置。服务默认占用环回端口 18764。若该端口被占用，可以分别从终端运行 `dsh_trial.py chat` 和 `dsh_trial.py capture`，两次使用同一试用目录及 `--port`。
+Normal 原话可以按出机规则供其他云模型召回。Private 仅允许授权本机读取账本里的记录，当前 Web 对话仍会发送给 dsh 所配的提供方。试用目录没有 models.json 时使用基础账本和词法召回。要启用后台处理，把 models.example.json 复制为同目录的 models.json，替换为本机已安装的模型名称，再启动聊天。远端 Normal 需要按任务配置 remote 和 remote_tasks，key_env 填环境变量名。启动窗口会列出实际启用的任务和隐私分区，并在配置无效或所需密钥缺失时提示修正。端点连通性和模型输出可在任务运行后核对。服务默认占用环回端口 18764。若该端口被占用，可以分别从终端运行 `dsh_trial.py chat` 和 `dsh_trial.py capture`，两次使用同一试用目录及 `--port`。
+
+在聊天或采集期间可双击 **Open-Watch.cmd** 查看运行，双击 **Review-Inbox.cmd** 在可信终端核对和决定提案。微沉淀在会话结束或空闲后运行，每日梦境默认本机 21:00 触发；关闭聊天窗口也会停止该入口启动的后台服务。次日打开会按已有调度游标补跑。人设草案须确认后才会反映在 SOUL.md。
 
 ## 打开实时观察页
 
@@ -92,6 +94,14 @@ $question | & $evernook dsh-turn --dsh-entry $entry --port 18764 pilot turn-1
 退出试用时，用 Ctrl+C 停止服务，在试用终端执行 `Remove-Item Env:EVERNOOK_TOKEN`。运行目录中有原始记录，保留备份后可自行处置。
 
 ## 候选验证记录
+
+### rc7 模型启动与升级
+
+Windows、Python 3.14.4 下，rc7 wheel 的 33 个包文件与源码逐一核对，安装后完整运行 91 项测试通过，严格类型检查覆盖 28 个源文件。用已安装的 rc6 创建合成账本后，rc7 可用旧配对召回原话，重投返回原回执。
+
+在独立试用目录，通过启动器启动安装版服务，以 RPC 写入合成原话并结束会话，本机模拟模型生成了一条被接纳的情景。该检查替代了 Web 前端进程，覆盖服务传参、后台处理和服务退出。另用安装版调用真实 DeepSeek Flash 处理 20 条合成消息，两次微沉淀和一次梦境分别接纳 7、7、8 条草案。人设提案经显式确认后进入 SOUL.md，另一配对身份可召回。个人首晚的提案准确度、提醒分寸和跨宿主长期质量仍待实际使用检验。
+
+### 早期候选
 
 - rc5 在 Windows 的独立 Python 3.14 环境从 rc4 wheel 升级，71 项测试通过，严格类型检查覆盖 26 个源文件，`pip check` 通过。核对了安装包的 31 个项目文件与构建源码。用 rc4 创建的合成账本在升级后可读。
 - Chrome 在安装后的 rc5 上从图表翻查 50 条可见原话和 49 条当前记忆，核对原话全文、反向关联以及从运行到产出的链接。保持详情打开并撤回来源后，页面清除了原文；390 像素宽度下未发现横向溢出。独立的 Web 与加密 RPC 读取端以各自的游标补读同一批新增、撤回与物理删除，核对最终集合一致。
