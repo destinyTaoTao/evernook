@@ -366,7 +366,8 @@ class Memory:
                 "valid_at": row["valid"], "known_at": row["decided"], "expires_at": row["expires"],
                 "action": row["action"], "privacy": row["privacy"], "sources": sources}
 
-    def _current(self, db: sqlite3.Connection, kind: str, now: str, ceiling: int,
+    @staticmethod
+    def _current(db: sqlite3.Connection, kind: str, now: str, ceiling: int,
                  exclude_evidence: str | None = None) -> list[sqlite3.Row]:
         rows = db.execute("""SELECT a.* FROM memories a WHERE kind=? AND state='active'
             AND (expires IS NULL OR expires>?) AND seq=(SELECT max(b.seq) FROM memories b
@@ -375,7 +376,7 @@ class Memory:
         blocked = {row["slot"]: row["cutoff"] for row in db.execute(
             "SELECT slot,cutoff FROM memory_blocks WHERE kind=?", (kind,))}
         return [r for r in rows if r["body"] and r["action"] != "close" and r["seq"] > blocked.get(r["slot"], 0)
-                and self._visible(db, r, ceiling, exclude_evidence) and (kind != "user" or not db.execute(
+                and Memory._visible(db, r, ceiling, exclude_evidence) and (kind != "user" or not db.execute(
             """SELECT 1 FROM memories WHERE kind='user' AND slot=? AND state='pending' AND base=?
             AND body<>? AND privacy<=? AND NOT EXISTS (
                 SELECT 1 FROM refs x JOIN evidence e ON e.id=x.evidence WHERE x.memory=memories.id AND e.hidden=1

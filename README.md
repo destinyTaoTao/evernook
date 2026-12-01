@@ -58,3 +58,9 @@ evernook export $memoryRoot
 - [dsh Web 交互会话按需召回（从当前源码安装）](docs/hosts.md#在-dsh-web-对话中按需召回)
 - [当前架构与运行边界](docs/current-architecture.md)
 - [验收要求](docs/requirements.md)
+
+## 实时查看记忆
+
+从当前源码安装后，运行 `evernook watch $memoryRoot`。默认浏览器会打开本机只读页面，也可用终端输出的完整临时链接打开。前台每 3 秒读取一次同一账本，展示 Normal 级别的当前记忆、对应引文和最近 30 条可见原话。可以按类别筛选；原话撤回后，依赖它的记忆和引文会在下次刷新时消失。来源时间按浏览器本地时区显示。
+
+链接仅供本机持有者使用；Ctrl+C 停止观察页。页面独立于 dsh，查看现有账本无需启动模型。单条原话预览最多 600 字，每条引文最多 360 字；完整原话仍在账本内。提案确认继续使用 `evernook inbox`。

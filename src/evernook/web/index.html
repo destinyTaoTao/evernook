@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>记忆观察 · EverNook 忆栖</title>
+  <link rel="stylesheet" href="/watch.css"><script defer src="/watch.js"></script>
+</head>
+<body>
+  <header><div class="brand"><span class="mark" aria-hidden="true">栖</span> EverNook <span>忆栖</span></div>
+    <div class="signal" id="signal" role="status">连接中</div></header>
+  <main>
+    <div class="intro"><div><h1>记忆观察</h1><p>同一账本里的生效记忆与原始记录。</p></div>
+      <div class="scope">本机只读 · Normal<br><span id="sync">每 3 秒刷新</span></div></div>
+    <div class="columns">
+      <section><div class="section-head"><h2>当前记忆</h2>
+        <label><span class="sr">记忆类别</span><select id="filter"><option value="">全部类别</option></select></label></div>
+        <p class="section-note">每类最多显示 40 项候选中的生效内容</p>
+        <div id="memories"></div></section>
+      <section><div class="section-head"><h2>最近原话</h2><span class="limit">最近 30 条</span></div>
+        <p class="section-note">按接收顺序排列 · 时间为发生时间</p><div id="evidence"></div></section>
+    </div>
+  </main>
+</body></html>

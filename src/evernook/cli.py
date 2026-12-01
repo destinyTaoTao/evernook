@@ -24,7 +24,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="evernook")
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("init", "pair", "review", "inbox", "vault-init", "vault-reveal", "hide", "purge", "export", "import",
-                 "run-jobs", "ann-rebuild", "status", "backup", "restore", "serve"):
+                 "run-jobs", "ann-rebuild", "status", "backup", "restore", "serve", "watch"):
         sub = commands.add_parser(name)
         sub.add_argument("root", type=Path)
         if name in {"backup", "restore"}:
@@ -147,6 +147,10 @@ def _run(args: argparse.Namespace) -> Any:
         serve(root, args.port, args.models)
         return None
     ledger = Ledger(root)
+    if command == "watch":
+        from .watch import watch
+        watch(ledger)
+        return None
     if command == "pair":
         token = ledger.pair(args.entry, set(args.scopes))
         return {"entry": args.entry, "token": token}

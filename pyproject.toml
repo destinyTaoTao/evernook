@@ -23,7 +23,7 @@ ann = ["usearch==2.26.6"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-evernook = ["schema.sql"]
+evernook = ["schema.sql", "web/*.html", "web/*.css", "web/*.js"]
 
 [tool.mypy]
 strict = true
