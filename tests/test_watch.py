@@ -1,11 +1,16 @@
+from datetime import UTC, datetime, time, timedelta
 from http.client import HTTPConnection
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
 from unittest import TestCase
+from unittest.mock import patch
 
 from evernook import Event, EvidenceRef, Ledger, Privacy
 from evernook.memory import Draft, Memory
+from evernook.meditation import Meditation
+from evernook.providers import ModelRouter, Provider
 from evernook.watch import snapshot, viewer_server
 
 
@@ -17,7 +22,12 @@ class WatchTests(TestCase):
         self.writer = self.ledger.pair("fixture", {"capture"})
 
     def test_snapshot_tracks_sources_and_current_fact_after_revision(self):
-        self.assertEqual(snapshot(self.ledger), {"memories": [], "evidence": []})
+        blank = snapshot(self.ledger)
+        for key in ("memories", "evidence", "reviews"):
+            self.assertEqual(blank[key], [])
+        self.assertEqual([r["count"] for r in blank["activity"]], [0] * 7)
+        self.assertNotIn("diagnostics", blank)
+        self.assertEqual(snapshot(self.ledger, jobs=True)["diagnostics"], {"jobs": {}, "recent": []})
         memory = Memory(self.ledger)
 
         def record(slot, text):
@@ -63,9 +73,72 @@ class WatchTests(TestCase):
                 self.assertEqual(read("/snapshot", {})[0], 403)
                 self.assertEqual(read("/snapshot", {**auth, "Origin": "https://example.org"})[0], 403)
                 self.assertEqual(read("/snapshot", {**auth, "Host": "example.org"})[0], 403)
-                self.assertEqual(read("/snapshot", auth), (200, b'{"evidence":[],"memories":[]}', "no-store"))
+                status, body, cache = read("/snapshot", auth)
+                self.assertEqual((status, cache), (200, "no-store"))
+                self.assertEqual(json.loads(body), snapshot(self.ledger))
+                self.assertEqual(read("/snapshot?jobs=1", auth)[0], 404)
                 self.assertEqual(read("/rpc", auth)[0], 404)
                 self.assertNotIn(b"fixture-access", read("/", {})[1])
             finally:
                 server.shutdown()
                 thread.join()
+
+    def test_activity_counts_local_receipt_days_beyond_recent_list(self):
+        today = datetime.now().astimezone().date()
+        start = datetime.combine(today - timedelta(days=6), time.min).astimezone(UTC)
+        ids = []
+        for i in range(34):
+            ids.append(self.ledger.capture(self.writer, Event("sample", str(i), "user", "同一句样例", "2020-01-01T00:00:00Z")))
+        with self.ledger.transaction(write=True) as db:
+            for key, when in zip(ids, (start - timedelta(microseconds=1), start)):
+                db.execute("UPDATE evidence SET recorded=? WHERE id=?", (when.isoformat(timespec="microseconds"), key))
+        self.ledger.hide(ids[-1])
+        self.ledger.capture(self.writer, Event("sample", "private", "user", "私密标记", privacy=Privacy.PRIVATE))
+        view = snapshot(self.ledger)
+        self.assertEqual(len(view["evidence"]), 30)
+        self.assertEqual(view["activity"][0], {"day": (today - timedelta(days=6)).isoformat(), "count": 1})
+        self.assertEqual(view["activity"][-1], {"day": today.isoformat(), "count": 31})
+
+    def test_model_output_review_distinguishes_saved_drafts_from_adoption(self):
+        router = ModelRouter({"micro": {"local": Provider("http://127.0.0.1:19001", "fixture")}})
+        worker = Meditation(self.ledger, router)
+        text = "样纸展台开在东门。"
+        key = self.ledger.capture(self.writer, Event("show", "first", "user", text))
+        source = [{"id": key, "quote": text}]
+        worker.end_session(self.writer, "show")
+        with patch.object(router, "summarize", return_value=[
+                {"kind":"episode", "slot":"visit", "text":"确认了展台位置。", "sources":source},
+                {"kind":"fact", "slot":"gate", "text":text, "sources":source}]):
+            self.assertEqual(worker.run_due(), "completed")
+        view = snapshot(self.ledger, jobs=True)
+        self.assertEqual(view["diagnostics"]["recent"][0]["accepted"], 2)
+        auto, = view["reviews"]
+        self.assertFalse(auto["confirmed"])
+        self.assertEqual(auto["sources"][0]["quote"], text)
+        pending, = worker.memory.owner_pending_ids()
+        worker.memory.owner_decide(pending, accept=True)
+        view = snapshot(self.ledger)
+        self.assertTrue(next(row for row in view["reviews"] if row["kind"] == "fact")["confirmed"])
+        self.assertEqual(sum(row["count"] for row in view["activity"]), 1)
+        self.ledger.hide(key)
+        self.assertFalse(snapshot(self.ledger)["reviews"])
+
+    def test_review_respects_uncited_inputs_and_private_model_batches(self):
+        router = ModelRouter({"micro": {"local": Provider("http://127.0.0.1:19001", "fixture")}})
+        worker = Meditation(self.ledger, router)
+        for session, privacy in (("public", Privacy.NORMAL), ("personal", Privacy.PRIVATE)):
+            text = "样本来源 " + session
+            key = self.ledger.capture(self.writer, Event(session, "a", "user", text, privacy=privacy))
+            other = self.ledger.capture(self.writer, Event(session, "b", "user", "补充输入", privacy=privacy))
+            if privacy == Privacy.NORMAL:
+                uncited = other
+            worker.end_session(self.writer, session)
+            with patch.object(router, "summarize", return_value=[{"kind": "episode", "slot": "notes", "text": text,
+                              "sources": [{"id": key, "quote": text}]}]):
+                self.assertEqual(worker.run_due(), "completed")
+        self.assertEqual([r["text"] for r in snapshot(self.ledger)["reviews"]], ["样本来源 public"])
+        self.ledger.hide(uncited)
+        for jobs in (False, True):
+            view = snapshot(self.ledger, jobs=jobs)
+            self.assertEqual(view["reviews"], [])
+            self.assertNotIn("样本来源 personal", str(view))

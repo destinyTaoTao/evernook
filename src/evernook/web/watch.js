@@ -30,6 +30,108 @@ function byline(row) {
   return [date(row.occurred), roles[row.role] || row.role, row.entry].join(" · ");
 }
 
+function showRecords(records) {
+  lookup("records").hidden = !records;
+  lookup("overview").hidden = records;
+  lookup("records-tab").setAttribute("aria-pressed", String(records));
+  lookup("overview-tab").setAttribute("aria-pressed", String(!records));
+}
+
+lookup("overview-tab").addEventListener("click", () => showRecords(false));
+lookup("records-tab").addEventListener("click", () => showRecords(true));
+
+function drawActivity(days) {
+  const week = node("div", null, "week");
+  const peak = Math.max(1, ...days.map(row => row.count));
+  for (const row of days) {
+    const day = node("div", null, "day");
+    const plot = node("div", null, "plot");
+    const bar = node("div", null, "bar");
+    bar.style.height = (100 * row.count / peak) + "%";
+    plot.append(bar);
+    day.title = row.day + "，" + row.count + " 条原话";
+    day.append(node("strong", String(row.count)), plot, node("span", row.day.slice(5).replace("-", "/")));
+    week.append(day);
+  }
+  lookup("activity").replaceChildren(week);
+}
+
+function drawDistribution(records) {
+  const counts = new Map();
+  for (const row of records) counts.set(row.kind, (counts.get(row.kind) || 0) + 1);
+  const fragment = document.createDocumentFragment();
+  for (const [kind, count] of [...counts].sort((a, b) => b[1] - a[1])) {
+    const button = node("button", null, "dist-row");
+    const bar = node("progress");
+    bar.max = records.length;
+    bar.value = count;
+    bar.setAttribute("aria-hidden", "true");
+    button.append(node("span", kinds[kind]), bar, node("b", String(count)));
+    button.addEventListener("click", () => {
+      filter.value = kind;
+      drawMemories();
+      showRecords(true);
+      filter.focus();
+    });
+    fragment.append(button);
+  }
+  lookup("distribution-total").textContent = "本页 " + records.length + " 条";
+  if (!counts.size) fragment.append(node("p", "暂无生效记忆。", "empty"));
+  lookup("distribution").replaceChildren(fragment);
+}
+
+function appendQuotes(container, sources) {
+  for (const source of sources) {
+    const quote = node("blockquote", source.quote + (source.clipped ? "…" : ""));
+    quote.append(node("div", byline(source), "meta"));
+    container.append(quote);
+  }
+}
+
+function drawReviews(rows) {
+  const target = lookup("reviews");
+  const opened = new Set(Array.from(target.querySelectorAll("details[open]"), el => el.dataset.id));
+  const focused = document.activeElement.closest("#reviews details")?.dataset.id;
+  const fragment = document.createDocumentFragment();
+  for (const row of rows) {
+    const details = node("details", null, "review");
+    details.dataset.id = row.id;
+    details.open = opened.has(row.id);
+    const summary = node("summary");
+    summary.append(node("span", kinds[row.kind], "type"), document.createTextNode(row.text));
+    details.append(summary, node("span", "生成于 " + date(row.created) + " · " + (row.confirmed ? "经确认采纳" : "自动采纳") +
+      "于 " + date(row.decided), "meta"));
+    appendQuotes(details, row.sources);
+    fragment.append(details);
+  }
+  if (!rows.length) fragment.append(node("p", "尚无可展示的已采纳沉淀。", "empty"));
+  target.replaceChildren(fragment);
+  if (focused) Array.from(target.children).find(el => el.dataset.id === focused)?.querySelector("summary")?.focus({preventScroll:true});
+}
+
+function drawJobs(diagnostics) {
+  const target = lookup("jobs");
+  lookup("scope").textContent = diagnostics ? "Normal 内容 · 全库任务诊断" : "本机只读 · Normal";
+  if (!diagnostics) {
+    target.replaceChildren(node("p", "在可信终端运行 evernook watch <账本目录> --jobs，可查看全库任务计数和最近处理结果。", "section-note"));
+    return;
+  }
+  const states = {completed:"完成", retry:"失败待重试", partial:"本批已处理", model_unconfigured:"未配置模型", no_evidence:"无可用证据"};
+  const counts = node("div", null, "job-counts");
+  for (const [key, label] of Object.entries({queued:"待处理", leased:"处理中", retry:"等待重试", finished:"已完成"})) {
+    counts.append(node("span", label + " " + (diagnostics.jobs[key] || 0)));
+  }
+  target.replaceChildren(node("p", "全库统计含私密分区 · 每个任务仅保留最近一次结果", "section-note"), counts);
+  for (const run of diagnostics.recent) {
+    const row = node("div", null, "job-row");
+    row.append(node("strong", (run.kind === "dream" ? "每日冥想" : "会话沉淀") + " · " + (states[run.state] || run.state)),
+      node("div", date(run.at) + " · 存入草案 " + run.accepted + " · 丢弃 " + run.rejected +
+        (run.error ? " · " + run.error : ""), "meta"));
+    target.append(row);
+  }
+  if (!diagnostics.recent.length) target.append(node("p", "尚无任务执行结果。", "empty"));
+}
+
 function drawMemories() {
   const target = lookup("memories");
   const opened = new Set(Array.from(target.querySelectorAll("details[open]"), el => el.dataset.id));
@@ -46,11 +148,7 @@ function drawMemories() {
       details.dataset.id = row.id;
       details.open = opened.has(row.id);
       details.append(node("summary", "查看引文（" + row.sources.length + "）"));
-      for (const source of row.sources) {
-        const quote = node("blockquote", source.quote + (source.clipped ? "…" : ""));
-        quote.append(node("div", byline(source), "meta"));
-        details.append(quote);
-      }
+      appendQuotes(details, row.sources);
       article.append(details);
     }
     fragment.append(article);
@@ -78,6 +176,7 @@ function clearData(message) {
   lookup("sync").textContent = "每 3 秒刷新";
   lookup("memories").replaceChildren();
   lookup("evidence").replaceChildren();
+  for (const id of ["activity", "distribution", "distribution-total", "reviews", "jobs"]) lookup(id).replaceChildren();
 }
 
 async function refresh() {
@@ -97,8 +196,14 @@ async function refresh() {
     if (request !== generation) return;
     const previous = data;
     data = next;
-    if (JSON.stringify(previous?.memories) !== JSON.stringify(next.memories)) drawMemories();
+    if (JSON.stringify(previous?.memories) !== JSON.stringify(next.memories)) {
+      drawMemories();
+      drawDistribution(next.memories);
+    }
     if (JSON.stringify(previous?.evidence) !== JSON.stringify(next.evidence)) drawEvidence(next.evidence);
+    if (JSON.stringify(previous?.activity) !== JSON.stringify(next.activity)) drawActivity(next.activity);
+    if (JSON.stringify(previous?.reviews) !== JSON.stringify(next.reviews)) drawReviews(next.reviews);
+    if (!previous || JSON.stringify(previous.diagnostics) !== JSON.stringify(next.diagnostics)) drawJobs(next.diagnostics);
     lookup("signal").textContent = "实时更新";
     lookup("signal").classList.add("live");
     lookup("sync").textContent = "同步于 " + new Date().toLocaleTimeString("zh-CN", {hour12:false});

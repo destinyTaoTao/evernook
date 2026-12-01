@@ -122,13 +122,19 @@ class Meditation:
         with self.ledger.transaction() as db:
             if token is not None:
                 self.ledger.authorize(db, token, "confirm")
-            counts = {row[0]: row[1] for row in db.execute(
-                "SELECT CASE WHEN finished IS NOT NULL THEN 'finished' WHEN lease_until>? THEN 'leased' "
-                "WHEN retry>? THEN 'retry' ELSE 'queued' END AS stage,count(*) FROM jobs GROUP BY stage",
-                (timestamp(), timestamp()))}
+            return self.job_status(db)
+
+    @staticmethod
+    def job_status(db: sqlite3.Connection) -> dict[str, Any]:
+        now = timestamp()
+        counts = {row[0]: row[1] for row in db.execute(
+            "SELECT CASE WHEN finished IS NOT NULL THEN 'finished' WHEN lease_until>? THEN 'leased' "
+            "WHEN retry>? THEN 'retry' ELSE 'queued' END AS stage,count(*) FROM jobs GROUP BY stage", (now, now))}
+        recent = []
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='job_outcomes'").fetchone():
             recent = [dict(row) for row in db.execute("""SELECT j.kind,o.state,o.at,o.accepted,o.rejected,o.error
                 FROM job_outcomes o JOIN jobs j ON j.id=o.id ORDER BY o.at DESC LIMIT 10""")]
-            return {"jobs": counts, "recent": recent}
+        return {"jobs": counts, "recent": recent}
 
     def run_due(self) -> str:
         now = timestamp()

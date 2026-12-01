@@ -9,9 +9,28 @@
   <header><div class="brand"><span class="mark" aria-hidden="true">栖</span> EverNook <span>忆栖</span></div>
     <div class="signal" id="signal" role="status">连接中</div></header>
   <main>
-    <div class="intro"><div><h1>记忆观察</h1><p>同一账本里的生效记忆与原始记录。</p></div>
-      <div class="scope">本机只读 · Normal<br><span id="sync">每 3 秒刷新</span></div></div>
-    <div class="columns">
+    <div class="intro"><div><h1>记忆观察</h1><p>从原话采集，到沉淀与生效。</p></div>
+      <div class="scope"><span id="scope">本机只读 · Normal</span><br><span id="sync">每 3 秒刷新</span></div></div>
+    <nav class="views" aria-label="观察视图">
+      <button type="button" id="overview-tab" aria-controls="overview" aria-pressed="true">系统概览</button>
+      <button type="button" id="records-tab" aria-controls="records" aria-pressed="false">记忆与原话</button>
+    </nav>
+    <div id="overview">
+      <div class="charts">
+        <section><div class="section-head"><h2>原话采集趋势</h2><span class="limit">近 7 天</span></div>
+          <p class="section-note">按本机接收日期 · 仅计仍可见的原话</p>
+          <div id="activity"></div></section>
+        <section><div class="section-head"><h2>当前记忆构成</h2><span class="limit" id="distribution-total"></span></div>
+          <p class="section-note">本页生效条目 · 点击类别查看明细</p>
+          <div id="distribution"></div></section>
+      </div>
+      <div class="columns lower">
+        <section><div class="section-head"><h2>沉淀复盘</h2></div>
+          <p class="section-note">近期已采纳的模型产物 · 展开核对生效时间与引文</p><div id="reviews"></div></section>
+        <section><div class="section-head"><h2>任务诊断</h2></div><div id="jobs"></div></section>
+      </div>
+    </div>
+    <div class="columns" id="records" hidden>
       <section><div class="section-head"><h2>当前记忆</h2>
         <label><span class="sr">记忆类别</span><select id="filter"><option value="">全部类别</option></select></label></div>
         <p class="section-note">每类最多显示 40 项候选中的生效内容</p>

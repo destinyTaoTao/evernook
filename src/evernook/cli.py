@@ -27,7 +27,9 @@ def _parser() -> argparse.ArgumentParser:
                  "run-jobs", "ann-rebuild", "status", "backup", "restore", "serve", "watch"):
         sub = commands.add_parser(name)
         sub.add_argument("root", type=Path)
-        if name in {"backup", "restore"}:
+        if name == "watch":
+            sub.add_argument("--jobs", action="store_true", help="Include aggregate diagnostics for all job partitions")
+        elif name in {"backup", "restore"}:
             sub.add_argument("snapshot", type=Path)
         elif name == "pair":
             sub.add_argument("entry")
@@ -149,7 +151,7 @@ def _run(args: argparse.Namespace) -> Any:
     ledger = Ledger(root)
     if command == "watch":
         from .watch import watch
-        watch(ledger)
+        watch(ledger, jobs=args.jobs)
         return None
     if command == "pair":
         token = ledger.pair(args.entry, set(args.scopes))

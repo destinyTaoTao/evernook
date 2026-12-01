@@ -1,15 +1,15 @@
-# EverNook 0.2.0rc3 试用
+# EverNook 0.2.0rc4 试用
 
-rc3 包含本机实时观察页、可信终端提案收件箱和 dsh Web 紧凑召回。基础安装即可查看账本与原话；dsh Web 需要 MCP 可选依赖。
+rc4 包含本机实时观察页、可信终端提案收件箱和 dsh Web 紧凑召回。基础安装即可查看账本与原话；dsh Web 需要 MCP 可选依赖。
 
 ## 安装并启动本机服务
 
-在 PowerShell 7 中确认 `python --version` 输出 3.14.x。把 rc3 wheel、`SHA256SUMS` 和 `dsh-recall.yml` 放在同一目录。从该目录运行以下命令。首次安装会获取 Python 依赖，随后观察页可离线使用。
+在 PowerShell 7 中确认 `python --version` 输出 3.14.x。把 rc4 wheel、`SHA256SUMS` 和 `dsh-recall.yml` 放在同一目录。从该目录运行以下命令。首次安装会获取 Python 依赖，随后观察页可离线使用。
 
 ~~~powershell
 $trial = Join-Path $env:LOCALAPPDATA 'EverNookTrial'
 $memoryRoot = Join-Path $trial 'memory'
-$wheel = 'evernook-0.2.0rc3-py3-none-any.whl'
+$wheel = 'evernook-0.2.0rc4-py3-none-any.whl'
 $actual = (Get-FileHash -LiteralPath $wheel -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
 if ((Get-Content -LiteralPath SHA256SUMS -ErrorAction Stop) -cnotcontains "$actual  $wheel") { throw 'wheel 校验失败' }
 $python = Join-Path $trial 'venv/Scripts/python.exe'
@@ -21,9 +21,11 @@ if (!(Test-Path $memoryRoot)) { & $evernook init $memoryRoot }
 & $evernook serve $memoryRoot --port 18764
 ~~~
 
-已有 rc2 试用环境先停止运行中的服务、观察和 MCP 进程，再用原虚拟环境和原账本路径执行以上安装。已有目录会跳过初始化，已有配对可继续使用。只使用本机功能时，安装命令可简化为 `& $python -m pip install $wheel`。若服务端口已占用，可换一个端口，并同步修改宿主配置。
+已有 rc2 或 rc3 试用环境先停止运行中的服务、观察和 MCP 进程，再用原虚拟环境和原账本路径执行以上安装。已有目录会跳过初始化，已有配对可继续使用。只使用本机功能时，安装命令可简化为 `& $python -m pip install $wheel`。若服务端口已占用，可换一个端口，并同步修改宿主配置。
 
 ## 打开实时观察页
+
+rc4 的“系统概览”提供七日采集趋势、类型分布和沉淀复盘，可切换到“记忆与原话”核对明细。在下面的命令末尾加 `--jobs`，还可查看全库任务的最近处理结果和重试状态。
 
 在另一终端运行以下命令，浏览器会打开同一账本。观察页在每次刷新时一起读取生效记忆和最近原话。可保持页面打开，继续下一节写入合成记录并观察变化。Ctrl+C 关闭观察页进程。
 
@@ -74,6 +76,8 @@ $question | & $evernook dsh-turn --dsh-entry $entry --port 18764 pilot turn-1
 退出试用时，用 Ctrl+C 停止服务，在试用终端执行 `Remove-Item Env:EVERNOOK_TOKEN`。运行目录中有原始记录，保留备份后可自行处置。
 
 ## 候选验证记录
+
+- rc4 在独立 Windows 环境安装 wheel 后通过 48 项测试，严格类型检查覆盖 22 个源文件。用隔离的合成账本在 Chrome 核对了七日采集数量、按类型进入明细、展开沉淀引文和全库任务诊断。页面打开期间撤回来源后，对应计数和复盘随刷新更新。另核对了 390 像素宽度的布局和离线示例的交互。本轮沉淀使用可重复的模型输出样本。
 
 - rc3 在 Windows、Python 3.14.4 上使用全新环境安装 wheel。安装的 26 个包文件与构建源码逐一核对，包含观察页的 HTML、CSS 和 JavaScript。启用 MCP、ANN 和开发依赖后，安装包运行 45 项测试全部通过，`pip check` 通过，严格类型检查覆盖 22 个源文件。
 - 用 GitHub Release 草稿中经过 SHA-256 核对的 rc2 wheel 创建合成账本，再在原虚拟环境升级到仅含基础依赖的 rc3。旧配对、幂等回执、置顶原话、生效事实、待审提案、Private 读取范围和已有撤回均通过核对。Chrome 从安装后的观察页读到旧事实和引文，保留页面时撤回旧来源并新增原话，下一次刷新显示新记录、移除旧事实及引文。
