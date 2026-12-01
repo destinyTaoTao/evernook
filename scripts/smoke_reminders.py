@@ -46,7 +46,7 @@ def ask(client, entry, question):
 
     def generate(prompt):
         bundle = json.loads(prompt.split("\n", 1)[1])["memory"]
-        injected.update({k: [i["text"] for i in bundle[k]] for k in ("active", "care", "memories", "evidence")})
+        injected.update({k: [i["text"] for i in bundle.get(k, ())] for k in ("active", "care", "memories", "evidence")})
         print("injected", injected, flush=True)
         return run_headless(entry, prompt)
 

@@ -8,10 +8,35 @@ from unittest.mock import Mock
 from evernook import Event, EvidenceRef, Ledger, MemoryFailure
 from evernook.dsh import run_turn
 from evernook.memory import Draft
+from evernook.models import encode
+from evernook.prompt import compact_context
 from evernook.service import Application, Client, server_for
 
 
 class DshTurnTests(TestCase):
+    def test_compact_context_preserves_source_links_and_roles(self):
+        with TemporaryDirectory() as temporary:
+            ledger = Ledger.create(Path(temporary) / "memory")
+            token = ledger.pair("fixture", {"capture", "recall"})
+            text = "雨天检查蓝色纸盒。"
+            key = ledger.capture(token, Event("s", "first", "user", text, "2026-10-01T09:00:00+08:00"))
+            ledger.pin(token, key)
+            app = Application(ledger)
+            draft = app.memory.propose(Draft("active", "box", text, (EvidenceRef(key, 0, len(text), text),)))
+            app.memory.owner_decide(draft, accept=True)
+            raw = app.context(token, text)
+            prompt = compact_context(raw)
+            hit = next(row for row in prompt["evidence"] if row["text"] == text)
+            self.assertEqual(hit["occurred_at"], "2026-10-01T01:00:00Z")
+            self.assertEqual(hit["role"], "user")
+            self.assertTrue(hit["pinned"])
+            self.assertEqual(prompt["active"][0]["sources"], [hit["source"]])
+            self.assertNotIn(key, encode(prompt))
+            self.assertLess(len(encode(prompt).encode()), len(encode(raw).encode()))
+            self.assertEqual(compact_context({"truncated": True}), {"truncated": True})
+            ledger.hide(key)
+            self.assertNotIn(text, encode(compact_context(app.context(token, text))))
+
     def test_current_only_answer_excludes_history_while_originals_remain_available(self):
         with TemporaryDirectory() as temporary:
             ledger = Ledger.create(Path(temporary) / "memory")
@@ -38,7 +63,7 @@ class DshTurnTests(TestCase):
                     self.assertNotIn(old, str(current))
                     run_turn(client, "s", "history", "之前的集合地点是哪儿？请给原话", model)
                     history = json.loads(model.call_args.args[0].split("\n", 1)[1])["memory"]
-                    self.assertIn(first, {row["id"] for row in history["evidence"]})
+                    self.assertIn(old, {row["text"] for row in history["evidence"]})
                 finally:
                     server.shutdown()
                     thread.join()
@@ -67,9 +92,11 @@ class DshTurnTests(TestCase):
                     self.assertIn(draft, {item["id"] for item in client.call("context", query=question)["memories"]})
                     result = run_turn(client, "current", "1", question, model)
                     self.assertEqual(result["user_id"], receipt["id"])
-                    self.assertIn(older, model.call_args.args[0])
-                    self.assertNotIn(receipt["id"], model.call_args.args[0])
-                    self.assertNotIn(draft, model.call_args.args[0])
+                    sent = json.loads(model.call_args.args[0].split("\n", 1)[1])
+                    self.assertIn("合成证据：纸盒编号 R-34", {row["text"] for row in sent["memory"]["evidence"]})
+                    self.assertNotIn(question, str(sent["memory"]))
+                    self.assertNotIn("纸盒编号待核验", str(sent["memory"]))
+                    self.assertNotIn(older, str(sent["memory"]))
                 finally:
                     server.shutdown()
                     thread.join()

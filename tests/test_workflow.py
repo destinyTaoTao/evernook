@@ -363,7 +363,7 @@ class WorkflowTests(TestCase):
                 params = StdioServerParameters(
                     command=sys.executable, args=["-B", "-m", "evernook.cli", "mcp", "--port", str(server.server_address[1])],
                     env={**os.environ, "EVERNOOK_TOKEN": self.local, "PYTHONIOENCODING": "utf-8"})
-                async def check():
+                async def check(compact):
                     with anyio.fail_after(15):
                         async with stdio_client(params) as (reader, writer):
                             async with ClientSession(reader, writer) as session:
@@ -371,9 +371,20 @@ class WorkflowTests(TestCase):
                                 catalog = await session.list_tools()
                                 self.assertEqual([tool.name for tool in catalog.tools], ["recall"])
                                 result = await session.call_tool("recall", {"query": "黄色咖啡杯"})
-                                self.assertEqual(result.structured_content["evidence"][0]["id"], ev)
+                                row = result.structured_content["evidence"][0]
+                                self.assertEqual(row["text"], "黄色咖啡杯")
+                                if compact:
+                                    self.assertEqual(row["source"], "E1")
+                                    self.assertNotIn("id", row)
+                                else:
+                                    self.assertEqual(row["id"], ev)
                                 self.assertNotIn("仅本地", json.dumps(result.structured_content, ensure_ascii=False))
-                anyio.run(check)
+                anyio.run(check, False)
+                token_file = self.ledger.root / "local.token"
+                token_file.write_text(self.local, encoding="utf-8")
+                params.args += ["--compact", "--token-file", str(token_file)]
+                params.env.pop("EVERNOOK_TOKEN")
+                anyio.run(check, True)
             finally:
                 server.shutdown()
                 thread.join(5)

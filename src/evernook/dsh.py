@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from .models import MemoryFailure, bounded_text, encode, identifier
+from .prompt import compact_context
 from .providers import redact_for_egress
 from .service import Client
 
@@ -99,7 +100,7 @@ def run_turn(client: Client, session: str, turn: str, question: str,
         "For a current fact prefer its confirmed fact entry. When asked for current items only, "
         "omit historical alternatives and commentary. For a historical question use the original evidence. "
         "If the user asks you to remember an unsupported detail, say that you do not know it.\n"
-        + encode({"current_question": safe_question, "memory": memory})
+        + encode({"current_question": safe_question, "memory": compact_context(memory)})
     )
     answer = bounded_text(generate(prompt), 64 * 1024)
     # A detected secret is intentionally not presented by this cloud-only text pilot.

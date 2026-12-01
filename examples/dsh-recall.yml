@@ -1,0 +1,9 @@
+# Replace both paths with absolute paths on this machine. Use a recall-only pairing.
+- insert:
+    - id: evernook-recall
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: evernook
+        transport: stdio
+        command: 'C:/path/to/venv/Scripts/evernook.exe'
+        args: ['mcp', '--compact', '--port', '8764', '--token-file', 'C:/path/to/owner-only/dsh-recall.token']

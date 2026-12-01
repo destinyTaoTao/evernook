@@ -57,6 +57,8 @@ def _parser() -> argparse.ArgumentParser:
     rpc.add_argument("--port", type=int, default=8764)
     mcp = commands.add_parser("mcp")
     mcp.add_argument("--port", type=int, default=8764)
+    mcp.add_argument("--compact", action="store_true", help="Use turn-local source labels for model input")
+    mcp.add_argument("--token-file", type=Path, help="Read the paired token from a trusted local file")
     return parser
 
 
@@ -85,7 +87,8 @@ def _run(args: argparse.Namespace) -> Any:
         return Client(args.port, _token()).call(args.operation, **payload)
     if command == "mcp":
         from .mcp_server import serve_stdio
-        serve_stdio(args.port, _token())
+        token = args.token_file.read_text(encoding="utf-8-sig").strip() if args.token_file else _token()
+        serve_stdio(args.port, token, compact=args.compact)
         return None
     root: Path = args.root.absolute()
     if command == "init":

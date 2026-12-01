@@ -28,7 +28,7 @@ def run_case(root: Path, entry: Path, *, recall: bool) -> str:
             assert any(evidence == item["id"] for item in context["evidence"]), "Source was not retrieved"
 
             def generate(prompt: str) -> str:
-                assert (evidence in prompt) == recall
+                assert ("EVC-621" in prompt) == recall
                 return run_headless(entry, prompt)
 
             result = run_turn(client, "pilot", "question", question, generate, recall=recall)

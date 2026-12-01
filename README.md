@@ -55,5 +55,6 @@ evernook export $memoryRoot
 安装 dsh 后，可以通过 evernook dsh-turn 使用同一账本完成单轮文本问答。它读取共享记忆、保存原问题和答复，再返回结果。使用专用配对身份，并从标准输入传入可交给云模型的文本。回滚对照可以加 --no-recall。具体命令见宿主接入文档。
 
 - [宿主协议与接线样例](docs/hosts.md)
+- [dsh Web 交互会话按需召回（从当前源码安装）](docs/hosts.md#在-dsh-web-对话中按需召回)
 - [当前架构与运行边界](docs/current-architecture.md)
 - [验收要求](docs/requirements.md)

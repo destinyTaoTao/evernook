@@ -66,3 +66,7 @@ $question | & $evernook dsh-turn --dsh-entry $entry --port 18764 pilot turn-1
 - rc1 已验证安装后的 CLI 跨身份读取、同源重投、进程重启、撤回与三份 Markdown 投影。真实 dsh 的跨日召回开关对照和同轮重放，以及真实 DeepSeek 的 20 条合成消息沉淀，也在 rc1 完成。
 
 真实模型验证使用预设合成输入。更广的中文问答质量、实际桌宠接入和日用稳定性仍需验收。[测试范围与既有本机测量](current-architecture.md)
+
+### rc2 发布后的源码验证
+
+从源码在全新环境安装含 MCP 的 wheel，以隔离的 dsh 0.2.2-rc.5 Web profile 加载[只读接入示例](../examples/dsh-recall.yml)。在宿主进程内调用已注册的 `mcp__evernook__recall`，读到了另一配对身份写入的合成编号，同词的 Private 原话未返回。这次验证覆盖宿主加载、工具调用及真实本机服务；浏览器对话、模型自主选工具及长期日用仍待验收。[接入步骤](hosts.md#在-dsh-web-对话中按需召回)

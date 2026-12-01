@@ -70,7 +70,9 @@ def verify(root, entry):
 
                 def generate(prompt):
                     bundle = json.loads(prompt.split("\n", 1)[1])["memory"]
-                    assert any(row["id"] == ids[i] and row["text"] == original and row["role"] == "user"
+                    raw = reader.call("context", query=question, budget=8192, egress=True)
+                    assert any(row["id"] == ids[i] and row["text"] == original for row in raw["evidence"])
+                    assert any(row["text"] == original and row["role"] == "user"
                                for row in bundle["evidence"]), (label, bundle["evidence"])
                     return run_headless(entry, prompt)
 

@@ -35,6 +35,26 @@ $env:EVERNOOK_TOKEN = (evernook pair $memoryRoot dsh-pilot capture recall | Conv
 
 该入口使用 dsh 的 DeepSeek API 路由，需要在当前终端提供 DEEPSEEK_API_KEY。只提供可按 Normal 处理的问题。人设和画像的确认使用本机 evernook review。Web、TUI 和 Maneki 可经下面的协议接入。
 
+### 在 dsh Web 对话中按需召回
+
+从当前源码安装 `.[mcp]`，启动 EverNook 服务。dsh 0.2.2-rc.5 的 Web profile 可以通过 stdio MCP 加载 `mcp__evernook__recall`。在可信 PowerShell 中为它创建仅召回身份，把令牌写入已初始化的 owner-only 账本目录：
+
+~~~powershell
+$pair = evernook pair $memoryRoot dsh-web-read recall | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw '配对失败' }
+[IO.File]::WriteAllText((Join-Path $memoryRoot 'dsh-web-read.token'), $pair.token)
+~~~
+
+把[接入示例](../examples/dsh-recall.yml)复制到本机，将其中的命令、令牌文件和端口改成实际值。然后用该文件启动一次 Web 会话：
+
+~~~powershell
+dsh web --patch ./dsh-recall.yml
+~~~
+
+可先在另一个采集身份下保存带唯一编号的合成记录，再在 Web 对话中要求“调用 EverNook 查蓝色纸样盒的编号，并引用原话”。工具每次向服务取可出机的上下文，返回原话角色、UTC 时间和本次结果内的来源编号。历史文字一律作为背景资料。关闭此次 Web 会话即退出该接入。该入口只提供按需读取；自动采集和会话结束回执仍由具备采集权限的宿主提供。
+
+普通 `rpc context` 和默认 `mcp` 保留完整回执 ID 和原文跨度。单轮 `dsh-turn` 和 `mcp --compact` 给模型的投影省略空层、账本 ID 和检索元数据。预算按服务端完整记忆包的 UTF-8 字节计算。
+
 ### JavaScript/TypeScript 宿主
 
 在读取用户输入的可靠回调保存一条消息，然后从另一入口查找。将独占令牌从宿主配置注入进程。不要把令牌或拥有写权限的客户端暴露给模型。
