@@ -60,6 +60,7 @@ $question | & $evernook dsh-turn --dsh-entry $entry --port 18764 pilot turn-1
 ## 候选验证记录
 
 - rc2 在 Windows、Python 3.14.4 上独立安装 wheel（含可选 MCP 和 ANN）。40 项测试通过，环境依赖检查通过，严格类型检查覆盖 20 个源文件。
+- 从 Release 草稿重新下载 rc2 wheel 并核对 SHA-256，在仅安装基础依赖的新环境中验证了 60 条合成消息的同一段长会话。三次独立启动 `run-jobs` 调用真实 DeepSeek，逐页核对处理回执，累计正好覆盖前 24、48、60 条；第四次返回 `idle`。这轮每批接纳 2 条派生记录。随后用另一配对身份运行真实 dsh，分别查到第 1、31、60 条用户原话。三次注入的证据 ID、角色和原文均匹配，最终答复逐字包含对应整句。可用安装 wheel 的解释器运行 [长会话验收脚本](../scripts/smoke_long_session.py)，参数为 dsh 的 `lib/bin.js` 路径；该脚本调用计费模型。
 - rc2 使用三个独立合成账本，分别运行真实 DeepSeek 会话沉淀、每日沉淀和 dsh Headless 问答。“这周不用提醒我买纸盒”未产生待办或关怀提醒，答复保留了否定意思。
 - 两组地点场景都先验证“到东门集合”和“买票”两条提醒已经生效，再由账本所有者确认“原先说错了”或“现在改到西门”的事实提案。每日沉淀后，当前视图和 dsh 的当前事项只保留买票，回答的地点为西门。原话仍可单独查证。仓库内可用安装 wheel 的解释器运行 `scripts/smoke_reminders.py`，依次传入 dsh 入口路径和 `negation`、`correction` 或 `change`。每组都会调用计费模型。
 - rc1 已验证安装后的 CLI 跨身份读取、同源重投、进程重启、撤回与三份 Markdown 投影。真实 dsh 的跨日召回开关对照和同轮重放，以及真实 DeepSeek 的 20 条合成消息沉淀，也在 rc1 完成。
