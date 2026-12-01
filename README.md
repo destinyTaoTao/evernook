@@ -2,7 +2,7 @@
 
 EverNook 为个人助理和 AI 桌宠提供共享的本地记忆。桌宠、终端和 IDE 可以连接同一个账本，延续人设、用户画像、未完成事项、共同经历、时态事实和可追查的原话。宿主管理对话和工具，EverNook 管理记忆及其来源。
 
-**当前试用候选为 0.2.0rc5。** 在 Windows 固定 NTFS 上使用 Python 3.14 和 SQLite FTS5。可先用本机观察页查看记忆和来源，再用 dsh Web 按需召回。已有 rc2 试用账本可以继续使用。[安装、升级与试用](docs/trial.md)
+**当前试用候选为 0.2.0rc6。** 在 Windows 固定 NTFS 上使用 Python 3.14 和 SQLite FTS5。可先用本机观察页查看记忆和来源，再用 dsh Web 按需召回或同步指定会话。已有 rc2 试用账本可以继续使用。[安装、升级与试用](docs/trial.md)
 
 ## 从一条记忆开始
 
@@ -56,6 +56,7 @@ evernook export $memoryRoot
 
 - [宿主协议与接线样例](docs/hosts.md)
 - [dsh Web 交互会话按需召回](docs/hosts.md#在-dsh-web-对话中按需召回)
+- [持续采集指定的 dsh 会话](docs/hosts.md#持续采集一个-dsh-web-会话)
 - [当前架构与运行边界](docs/current-architecture.md)
 - [验收要求](docs/requirements.md)
 

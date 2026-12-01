@@ -54,6 +54,11 @@ def _parser() -> argparse.ArgumentParser:
     dsh.add_argument("--no-recall", action="store_true")
     dsh.add_argument("session")
     dsh.add_argument("turn")
+    sync = commands.add_parser("dsh-sync", help="Capture completed text turns from one dsh v4 session log")
+    sync.add_argument("log", type=Path)
+    sync.add_argument("--privacy", choices=("normal", "private"), required=True)
+    sync.add_argument("--port", type=int, default=8764)
+    sync.add_argument("--follow", action="store_true", help="Keep reading appended turns until interrupted")
     rpc = commands.add_parser("rpc")
     rpc.add_argument("operation")
     rpc.add_argument("--port", type=int, default=8764)
@@ -111,6 +116,9 @@ def _inbox(memory: Memory) -> dict[str, int]:
 
 def _run(args: argparse.Namespace) -> Any:
     command = args.command
+    if command == "dsh-sync":
+        from .dsh_sync import sync_session
+        return sync_session(Client(args.port, _token()), args.log, Privacy[args.privacy.upper()], follow=args.follow)
     if command == "dsh-turn":
         from .dsh import run_headless, run_turn
         question = sys.stdin.buffer.read(4097).decode("utf-8")

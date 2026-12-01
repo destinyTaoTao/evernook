@@ -356,6 +356,7 @@ class WorkflowTests(TestCase):
 
         ev = self.ledger.capture(self.capture, Event("s", "1", "user", "黄色咖啡杯"))
         self.ledger.capture(self.capture, Event("s", "2", "user", "黄色咖啡杯仅本地", privacy=Privacy.PRIVATE))
+        self.ledger.capture(self.capture, Event("s", "3", "user", "longfixture " * 128))
         with server_for(Application(self.ledger), 0) as server:
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
@@ -379,6 +380,12 @@ class WorkflowTests(TestCase):
                                 else:
                                     self.assertEqual(row["id"], ev)
                                 self.assertNotIn("仅本地", json.dumps(result.structured_content, ensure_ascii=False))
+                                empty = await session.call_tool("recall", {"query": "unrelatedquartz"})
+                                self.assertIs(empty.structured_content["exhausted"], True)
+                                self.assertEqual(empty.structured_content["empty_reason"], "no_visible_results")
+                                limited = await session.call_tool("recall", {"query": "longfixture", "budget": 512})
+                                self.assertIs(limited.structured_content["exhausted"], False)
+                                self.assertEqual(limited.structured_content["empty_reason"], "result_limited")
                 anyio.run(check, False)
                 token_file = self.ledger.root / "local.token"
                 token_file.write_text(self.local, encoding="utf-8")

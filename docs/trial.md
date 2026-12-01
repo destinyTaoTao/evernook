@@ -1,15 +1,15 @@
-# EverNook 0.2.0rc5 试用
+# EverNook 0.2.0rc6 试用
 
-rc5 包含本机实时观察页、可信终端提案收件箱和 dsh Web 紧凑召回。基础安装即可查看账本与原话；dsh Web 需要 MCP 可选依赖。
+rc6 新增[指定 dsh 会话的自动采集](hosts.md#持续采集一个-dsh-web-会话)和 MCP 空召回提示。基础安装即可查看账本与原话；dsh Web 需要 MCP 可选依赖。
 
 ## 安装并启动本机服务
 
-在 PowerShell 7 中确认 `python --version` 输出 3.14.x。把 rc5 wheel、`SHA256SUMS` 和 `dsh-recall.yml` 放在同一目录。从该目录运行以下命令。首次安装会获取 Python 依赖，随后观察页可离线使用。
+在 PowerShell 7 中确认 `python --version` 输出 3.14.x。把 rc6 wheel、`SHA256SUMS` 和 `dsh-recall.yml` 放在同一目录。从该目录运行以下命令。首次安装会获取 Python 依赖，随后观察页可离线使用。
 
 ~~~powershell
 $trial = Join-Path $env:LOCALAPPDATA 'EverNookTrial'
 $memoryRoot = Join-Path $trial 'memory'
-$wheel = 'evernook-0.2.0rc5-py3-none-any.whl'
+$wheel = 'evernook-0.2.0rc6-py3-none-any.whl'
 $actual = (Get-FileHash -LiteralPath $wheel -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
 if ((Get-Content -LiteralPath SHA256SUMS -ErrorAction Stop) -cnotcontains "$actual  $wheel") { throw 'wheel 校验失败' }
 $python = Join-Path $trial 'venv/Scripts/python.exe'
@@ -21,11 +21,11 @@ if (!(Test-Path $memoryRoot)) { & $evernook init $memoryRoot }
 & $evernook serve $memoryRoot --port 18764
 ~~~
 
-已有 rc2、rc3 或 rc4 试用环境先停止运行中的服务、观察和 MCP 进程，再用原虚拟环境和原账本路径执行以上安装。已有目录会跳过初始化，已有配对可继续使用。只使用本机功能时，安装命令可简化为 `& $python -m pip install $wheel`。若服务端口已占用，可换一个端口，并同步修改宿主配置。
+已有 rc2 至 rc5 试用环境先停止运行中的服务、观察和 MCP 进程，再用原虚拟环境和原账本路径执行以上安装。已有目录会跳过初始化，已有配对可继续使用。只使用本机功能时，安装命令可简化为 `& $python -m pip install $wheel`。若服务端口已占用，可换一个端口，并同步修改宿主配置。
 
 ## 打开实时观察页
 
-rc5 的“系统概览”提供七日采集趋势、类型分布和沉淀复盘，可切换到“记忆与原话”核对明细。在下面的命令末尾加 `--jobs`，还可查看全库任务的逐次运行、重试和当前可见的输入及产出。
+观察页的“系统概览”提供七日采集趋势、类型分布和沉淀复盘，可切换到“记忆与原话”核对明细。在下面的命令末尾加 `--jobs`，还可查看全库任务的逐次运行、重试和当前可见的输入及产出。
 
 在另一终端运行以下命令，浏览器会打开同一账本。观察页在每次刷新时一起读取生效记忆和最近原话。可保持页面打开，继续下一节写入合成记录并观察变化。Ctrl+C 关闭观察页进程。
 
@@ -107,3 +107,11 @@ $question | & $evernook dsh-turn --dsh-entry $entry --port 18764 pilot turn-1
 | 撤回原话，另开全新会话 | 4 次召回，各返回 0 条原话 | “未知。” |
 
 这是一次合成对照，覆盖了真实模型自主选工具。它也显示查无结果时模型会重复查询。已有会话早先收到的内容、长期选择工具的稳定性和两周日用质量仍需分别评估。
+
+### rc6 会话采集与安装验证
+
+从源码安装后，在 Windows 和 dsh 0.2.2-rc.5 的独立目录中，用 Chrome 在 Web 聊天框提交合成问题。独立的 `dsh-sync --follow` 进程跟读默认 Zstandard 会话日志，账本收到一条来自用户的原话和一条最终答复，另一仅召回身份查到了用户原话。使用 Headless 在同一会话连续运行两轮，跟读收到四条原话，停止同步并从头重放后仍为四条。两次验证使用本机模拟模型端点。[会话采集步骤](hosts.md#持续采集一个-dsh-web-会话)
+
+自动化回归另覆盖部分写入后的重试、损坏压缩帧、拒收分叉、Private 隔离与撤回或删除后的重放。MCP 已验证两种输出格式的空结果及截断提示。真实模型的重复查询次数和两周真实使用体验仍待测量。
+
+在 Python 3.14.4 的独立环境先从 rc5 提交构建并安装 wheel，创建合成账本，再原地升级 rc6 wheel。旧配对可召回原文，重复写入返回原证据 ID。rc6 安装环境完整运行 74 项测试通过，严格类型检查覆盖 27 个源文件，32 个包文件与工作树逐字节一致。安装版也通过上述 Headless 两轮跟读与重放检查。

@@ -76,7 +76,7 @@ $env:EVERNOOK_TOKEN = (evernook pair $memoryRoot dsh-pilot capture recall | Conv
 
 ### 在 dsh Web 对话中按需召回
 
-按[试用说明](trial.md)安装 rc5 wheel 和 MCP 可选依赖，启动 EverNook 服务。dsh 0.2.2-rc.5 的 Web profile 可以通过 stdio MCP 加载 `mcp__evernook__recall`。在可信 PowerShell 中为它创建仅召回身份，把令牌写入已初始化的 owner-only 账本目录：
+按[试用说明](trial.md)安装 rc6 wheel 和 MCP 可选依赖，启动 EverNook 服务。dsh 0.2.2-rc.5 的 Web profile 可以通过 stdio MCP 加载 `mcp__evernook__recall`。在可信 PowerShell 中为它创建仅召回身份，把令牌写入已初始化的 owner-only 账本目录：
 
 ~~~powershell
 $pair = evernook pair $memoryRoot dsh-web-read recall | ConvertFrom-Json
@@ -93,6 +93,24 @@ dsh web --patch ./dsh-recall.yml
 可先在另一个采集身份下保存带唯一编号的合成记录，再在 Web 对话中要求“调用 EverNook 查蓝色纸样盒的编号，并引用原话”。工具每次向服务取可出机的上下文，返回原话角色、UTC 时间和本次结果内的来源编号。历史文字一律作为背景资料。关闭此次 Web 会话即退出该接入。该入口只提供按需读取；自动采集和会话结束回执仍由具备采集权限的宿主提供。
 
 普通 `rpc context` 和默认 `mcp` 保留完整回执 ID 和原文跨度。单轮 `dsh-turn` 和 `mcp --compact` 给模型的投影省略空层、账本 ID 和检索元数据。预算按服务端完整记忆包的 UTF-8 字节计算。
+
+### 持续采集一个 dsh Web 会话
+
+rc6 的 `evernook dsh-sync` 可以和上述只读 MCP 同时使用。先在一个专用于记忆试用的 dsh 会话中发送消息，在该会话的持久化目录找到 `session.v4.jsonl.zstd`（明文配置下为 `session.v4.jsonl`）。同步器从文件开头读取，首次启动也会采集该会话之前已完成的文本轮次。选择日志前请确认会话和隐私级别。已有 rc5 环境请先升级同步器。
+
+在另一个可信终端使用仅采集身份。下例中的日志路径和服务端口需要换成本机的实际值。
+
+~~~powershell
+$env:EVERNOOK_TOKEN = (evernook pair $memoryRoot dsh-sync capture | ConvertFrom-Json).token
+$log = 'C:/path/to/selected/session.v4.jsonl.zstd'
+evernook dsh-sync $log --port 18764 --privacy normal --follow
+~~~
+
+`normal` 允许该会话的记忆按已有出机规则参与模型任务或跨宿主召回。`private` 用于整段会话仅供已授权本机读取。普通模型工具继续使用自己的仅召回配对。未加 `--follow` 时同步到当前文件尾并报告处理的完整文本轮数；加上后等待后续追加，Ctrl+C 退出。重启时复用原配对、原文件和原隐私级别。相同原话得到相同回执，重放不会复活已撤回或删除的来源。若服务离线或尾部损坏，按错误提示检查服务或让 dsh 恢复日志，再用原命令重试。
+
+支持 dsh 0.2.2-rc.5 的 v4 顶层普通会话。每轮成功结束后才写入其中直接来自用户的纯文本消息和最后一条模型文本答复，使用日志事件序号和发生时间。推理块、工具结果、注入消息、附件、取消的轮次和分叉会话不参与采集。每轮写完后提交 `session.end`。消息超过账本的 64 KiB 上限、单个压缩批次或明文行超过 16 MiB 时会报错。同步有持久化延迟，宿主有可能先显示答复。用户或模型在另一轮重新说出的同一内容会成为独立原话，撤回时可按证据逐条核对。
+
+MCP 在所有可见层都为空时给出 `exhausted: true` 和 `empty_reason: no_visible_results`，表示同一查询已无可报告的结果。若服务端标记了截断，空包会带 `exhausted: false` 和 `result_limited`。截断可来自字节预算或出机过滤。
 
 ### JavaScript/TypeScript 宿主
 
@@ -130,7 +148,7 @@ const receipt = await rpc("capture", {
 await rpc("session.end", { session: "fixture-dsh" });
 ~~~
 
-### Maneki 或其他 Python 宿主
+### Python 对话宿主
 
 ~~~python
 import os
@@ -149,6 +167,6 @@ print(bundle["evidence"])
 
 ## 用户确认
 
-安装 rc5 后，在可信本机终端运行 `evernook inbox <账本目录>`，可按顺序查看本次打开时已有的待审提案。终端同时显示摘要、隐私级别、时间和被引用的整条原话。输入 `y` 同意、`n` 拒绝、回车跳过或 `q` 退出。每个决定单独保存；审查期间来源被撤回或版本已变化时，该项不会获批。对夹杂闲聊或带条件的事项，模型可给出简短提案，可信人员核对原话后决定。
+安装试用包后，在可信本机终端运行 `evernook inbox <账本目录>`，可按顺序查看本次打开时已有的待审提案。终端同时显示摘要、隐私级别、时间和被引用的整条原话。输入 `y` 同意、`n` 拒绝、回车跳过或 `q` 退出。每个决定单独保存；审查期间来源被撤回或版本已变化时，该项不会获批。对夹杂闲聊或带条件的事项，模型可给出简短提案，可信人员核对原话后决定。
 
 可信交互层应向用户展示具体提案和此刻的依据。保存当前用户的明确确认消息，将 proposal 绑定到展示的提案 ID，并按意图设置 approve。随后使用独立 confirm 凭据提交同一个提案 ID、确认事件 ID 与同一批准值。一个确认只能绑定一条提案。confirm 凭据只进可信交互或维护终端。自动模型、MCP 和普通会话身份不得读取或持有。缺少独立可信交互凭据时，可在本机终端运行 evernook review <账本目录> <提案 ID>。核心人设和画像也可从可信本机编辑 Markdown 的用户设定区。
