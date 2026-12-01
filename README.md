@@ -53,7 +53,7 @@ evernook run-dream $memoryRoot --models .\models.json
 
 改时或重新开启从下一次指定时刻生效。休眠、关机或停服跨过一个或多个时刻，服务恢复后按最近一次错过的本地日期补一轮，有新证据才建任务。关闭期间保留待办，已领取的任务可完成，微沉淀继续运行。手动命令可在关闭期间运行，优先处理最早到期且可领取的梦境，返回日期、分区结果和重试时间。相同日期已完成时不会重复调用模型。旧命令 `run-jobs --daily` 仍从通用队列领取一项。
 
-`evernook status` 可查看近期处理、草案丢弃和错误码。提供方支持时可设置 json_mode=true。DeepSeek 等支持 thinking 参数的提供方可以设置 thinking=false，将输出预算留给 JSON 草案。
+`evernook status` 和 `watch --jobs` 可查看近期处理结果。升级后，发生草案丢弃的新运行会按原因计数，例如 `unsupported_dream_date` 表示日期缺少引文支持。进入 inbox 的提案计入已保存，是否采纳还要看审查结果。提供方支持时可设置 json_mode=true。DeepSeek 等支持 thinking 参数的提供方可以设置 thinking=false，将输出预算留给 JSON 草案。
 
 当前主线的会话沉淀可分段整理新增长原文。升级后如需重新整理旧版已处理的长消息，运行 `evernook backfill-long <账本目录> <证据ID>`。下一次后台处理会从头分段提取，保留已有记录。
 

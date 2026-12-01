@@ -1,5 +1,6 @@
 """Durable, source-fenced micro and daily model jobs."""
 
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -9,7 +10,6 @@ import sqlite3
 from typing import Any
 from uuid import uuid4
 
-from .catalog import NO_RECEIPTS
 from .ledger import Ledger
 from .memory import ACTION_KINDS, Draft, MAX_BASIS, Memory
 from .models import EvidenceRef, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
@@ -88,7 +88,8 @@ def schedule_micro(db: sqlite3.Connection, entry: str, session: str, branch: str
 class Meditation:
     def __init__(self, ledger: Ledger, router: ModelRouter):
         self.ledger, self.memory, self.router = ledger, Memory(ledger), router
-        self.ledger.ensure_tables(DIAGNOSTICS | runs.RUN_TABLES | dream_schedule.TABLE | consolidation.TABLE)
+        self.ledger.ensure_tables(DIAGNOSTICS | runs.RUN_TABLES | dream_schedule.TABLE | consolidation.TABLE,
+                                  indexes=runs.RUN_INDEXES)
 
     def end_session(self, token: str, session: str, *, branch: str = "main") -> str:
         with self.ledger.transaction(write=True) as db:
@@ -202,13 +203,19 @@ class Meditation:
 
     @staticmethod
     def _outcome(db: sqlite3.Connection, run: int, job: sqlite3.Row, state: str, outputs: Sequence[str] = (),
-                 conversion_rejected: int = 0, validation_rejected: int = 0, error: str | None = None,
+                 conversion_rejected: Counter[str] | None = None, validation_rejected: Counter[str] | None = None,
+                 error: str | None = None,
                  retry_at: str | None = None) -> None:
         at = timestamp()
-        runs.finish(db, run, state, at, outputs, conversion_rejected, validation_rejected, error, retry_at)
+        conversion = conversion_rejected or Counter()
+        validation = validation_rejected or Counter()
+        reasons = conversion + validation
+        runs.finish(db, run, state, at, outputs, conversion.total(), validation.total(), error, retry_at)
+        db.executemany("INSERT INTO run_rejections VALUES (?,?,?)",
+                       [(run, reason, count) for reason, count in reasons.items()])
         if state != "stale":
             db.execute("""INSERT OR REPLACE INTO job_outcomes VALUES (?,?,?,?,?,?,?)""",
-                       (job["id"], state, at, job["cutoff"], len(outputs), conversion_rejected + validation_rejected,
+                       (job["id"], state, at, job["cutoff"], len(outputs), reasons.total(),
                         runs.safe_error(error)))
 
     def status(self, token: str | None = None) -> dict[str, Any]:
@@ -226,10 +233,18 @@ class Meditation:
         recent = []
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='job_outcomes'").fetchone():
             has_partitions = db.execute("SELECT 1 FROM sqlite_master WHERE name='dream_partitions'").fetchone()
+            has_reasons = db.execute("SELECT 1 FROM sqlite_master WHERE name='run_rejections'").fetchone()
             recent = [dict(row) for row in db.execute("""SELECT j.id,j.kind,o.state,o.at,o.accepted,o.rejected,o.error
                 FROM job_outcomes o JOIN jobs j ON j.id=o.id ORDER BY o.at DESC LIMIT 10""")]
             for item in recent:
                 job = item.pop("id")
+                if item["rejected"] and has_reasons:
+                    reasons = db.execute("""SELECT d.reason,d.count FROM run_rejections d WHERE d.run=(
+                        SELECT a.seq FROM run_attempts a JOIN run_results r ON r.run=a.seq
+                        WHERE a.job=? AND r.at=? AND r.state=? ORDER BY a.seq DESC LIMIT 1)""",
+                        (job, item["at"], item["state"])).fetchall()
+                    if reasons:
+                        item["rejection_reasons"] = dict(reasons)
                 if item["kind"] == "dream" and has_partitions:
                     item["day"] = job.removeprefix("dream:")
                     item["partitions"] = {tier.name.lower(): state
@@ -256,7 +271,7 @@ class Meditation:
             partitions = self._dream_states(db, job["id"]) if daily else {}
         partition_error: MemoryFailure | None = None
         drafts: list[tuple[Draft, consolidation.Merge | None, frozenset[str], Privacy]] = []
-        conversion_rejected = 0
+        conversion_rejected: Counter[str] = Counter()
         processed_windows: dict[str, tuple[int, int]] = {}
         try:
             for privacy in (Privacy.NORMAL, Privacy.PRIVATE):
@@ -275,6 +290,11 @@ class Meditation:
                         self._outcome(db, run, job, "stale", conversion_rejected=conversion_rejected)
                         return "stale"
                     current = {row["id"] for row in self._sources(db, job)}
+                    batch = [row for row in batch if row["id"] in current]
+                    if not batch:
+                        if daily:
+                            partitions[privacy] = "no_visible_sources"
+                        continue
                     heads = db.execute("""SELECT * FROM memories m WHERE kind='fact' AND state='active'
                         AND privacy=? AND seq=(SELECT max(seq) FROM memories WHERE kind=m.kind
                         AND slot=m.slot AND state='active')
@@ -292,16 +312,7 @@ class Meditation:
                     context_ids = []
                     facts, active = [], []
                     history = []
-                    historical_sources: set[str] = set()
-                    historical = db.execute(f"""SELECT m.*,t.topic FROM memories m JOIN memory_topics t ON t.memory=m.id
-                        WHERE m.kind IN ('episode','experience','insight') AND m.state='active'
-                        AND m.privacy=? AND m.decided BETWEEN ? AND ? AND (m.expires IS NULL OR m.expires>?)
-                        AND m.seq=(SELECT max(h.seq) FROM memories h WHERE h.kind=m.kind AND h.slot=m.slot AND h.state='active')
-                        AND m.seq>coalesce((SELECT cutoff FROM memory_blocks WHERE kind=m.kind AND slot=m.slot),0)
-                        AND {NO_RECEIPTS}
-                        ORDER BY m.decided DESC, m.seq DESC LIMIT 16""",
-                        (int(privacy), timestamp((datetime.fromisoformat(job["cutoff"]) - timedelta(days=7)).isoformat()), now, now)).fetchall() if daily else []
-                    historical = [row for row in historical if self.memory._visible(db, row, int(privacy))][:8]
+                    historical = consolidation.history_candidates(db, privacy, job["cutoff"], now) if daily else []
                     for row in [*eligible_heads, *active_rows, *historical]:
                         linked = {item[0] for item in db.execute(
                             "SELECT evidence FROM refs WHERE memory=? UNION SELECT evidence FROM memory_basis WHERE memory=?",
@@ -320,33 +331,34 @@ class Meditation:
                         else:
                             anchors = db.execute("""SELECT e.id,c.local_at FROM refs r JOIN evidence e ON e.id=r.evidence
                                 LEFT JOIN evidence_clock c ON c.evidence=e.id
-                                WHERE r.memory=? ORDER BY e.occurred DESC,e.id LIMIT 2""", (row["id"],)).fetchall()
+                                WHERE r.memory=? AND e.privacy=? AND e.recorded<=?
+                                GROUP BY e.id ORDER BY e.occurred DESC,e.id LIMIT 2""",
+                                (row["id"], int(privacy), job["cutoff"])).fetchall()
                             history.append({"id": row["id"], "kind": row["kind"], "topic": row["topic"],
                                             "day": (anchors[0]["local_at"] or "")[:10] if anchors else "",
                                             "source_ids": [ref["id"] for ref in anchors], "text": row["body"]})
-                            historical_sources.update(ref["id"] for ref in anchors)
+                    # Give each candidate one citation before spending the remaining historical budget.
+                    historical_sources = list(dict.fromkeys(row["source_ids"][i] for i in range(2)
+                        for row in history if len(row["source_ids"]) > i))[:10]
                     if historical_sources:
+                        for item in history:
+                            item["source_ids"] = [key for key in item["source_ids"] if key in historical_sources]
                         marks = ",".join("?" for _ in historical_sources)
                         older = db.execute(f"""SELECT id,role,body,privacy,recorded,
                             (SELECT local_at FROM evidence_clock WHERE evidence=evidence.id) AS local_at FROM evidence
                             WHERE id IN ({marks}) AND hidden=0 AND privacy=? AND recorded<=?
                             AND NOT EXISTS (SELECT 1 FROM approval_intents a WHERE a.evidence=evidence.id)
-                            ORDER BY recorded DESC LIMIT 10""", (*sorted(historical_sources), int(privacy), job["cutoff"])).fetchall()
-                        selected = [row for row in batch if row["id"] in current and row["id"] not in historical_sources][:14]
-                        batch = [*selected, *older]
-                        current.update(row["id"] for row in older)
+                            ORDER BY recorded DESC""", (*historical_sources, int(privacy), job["cutoff"])).fetchall()
+                        selected = [row for row in batch if row["id"] not in historical_sources]
+                        batch = [*selected[:24 - len(older)], *older]
                     ordered = batch if job["kind"] == "micro" else list(reversed(batch))
                     batch_inputs = [{"id": row["id"], "role": row["role"], "text": row["body"],
                                      "local_at": row["local_at"] or ""}
-                                    for row in ordered if row["id"] in current][:24]
+                                    for row in ordered][:24]
                     if job["kind"] == "micro":
                         offsets = {row["id"]: row["next_offset"] for row in batch}
                         for item in batch_inputs:
                             item["offset"] = str(offsets[item["id"]])
-                    if not batch_inputs:
-                        if daily:
-                            partitions[privacy] = "no_visible_sources"
-                        continue
                     db.executemany("INSERT INTO run_inputs VALUES (?,?)", [(run, row["id"]) for row in batch_inputs])
                     db.executemany("INSERT INTO run_memories VALUES (?,'context',?)", [(run, key) for key in context_ids])
                 try:
@@ -363,8 +375,8 @@ class Meditation:
                     processed_windows.update({row["id"]: (int(row["offset"]), len(row["text"])) for row in batch_inputs})
                 basis = frozenset(dependencies | {row["id"] for row in batch_inputs})
                 converted = self._convert(job, privacy, batch_inputs, output, provider.remote,
-                                          {fact["id"] for fact in facts}, {row["id"] for row in history})
-                conversion_rejected += len(output) - len(converted)
+                                          {fact["id"] for fact in facts}, {row["id"] for row in history},
+                                          conversion_rejected)
                 drafts.extend((draft, merge, basis, privacy) for draft, merge in converted)
         except MemoryFailure as failure:
             with self.ledger.transaction(write=True) as db:
@@ -395,7 +407,7 @@ class Meditation:
                 self._outcome(db, run, job, "no_evidence", retry_at=retry)
                 return "no_evidence"
             outputs = []
-            validation_rejected = 0
+            validation_rejected: Counter[str] = Counter()
             page_sources = [f"{key}@{offset}" if offset else key for key, (offset, _) in processed_windows.items()]
             batch_key = _key("page", *page_sources) if job["kind"] == "micro" else job["cutoff"]
             for index, (draft, merge, basis, privacy) in enumerate(drafts):
@@ -408,9 +420,9 @@ class Meditation:
                     else:
                         self.memory._propose(db, draft, materialize=True, draft_id=memory_id, basis=basis)
                     outputs.append(memory_id)
-                except MemoryFailure:
+                except MemoryFailure as failure:
                     # Reject only the invalid claim. Source edits and competing proposals can change eligibility.
-                    validation_rejected += 1
+                    validation_rejected[runs.draft_error(str(failure))] += 1
             if daily:
                 db.executemany("INSERT OR REPLACE INTO dream_partitions VALUES (?,?,?)",
                                [(job["id"], int(tier), state) for tier, state in partitions.items()])
@@ -472,7 +484,7 @@ class Meditation:
     @staticmethod
     def _convert(job: sqlite3.Row, privacy: Privacy, rows: list[dict[str, str]],
                  output: list[dict[str, Any]], remote: bool, fact_ids: set[str],
-                 history_ids: set[str]) -> list[tuple[Draft, consolidation.Merge | None]]:
+                 history_ids: set[str], rejected: Counter[str]) -> list[tuple[Draft, consolidation.Merge | None]]:
         source = {row["id"]: row for row in rows}
         result = []
         slots = set()
@@ -483,10 +495,10 @@ class Meditation:
                     "insight", "care", "experience", "soul", "user", "fact"
                 }
                 if not isinstance(kind, str) or kind not in allowed:
-                    continue
+                    raise MemoryFailure("invalid_draft")
                 topic = item.get("topic")
                 if topic is not None and (not isinstance(topic, str) or topic not in TOPICS):
-                    continue
+                    raise MemoryFailure("invalid_topic")
                 merge = None
                 if "merge_of" in item:
                     parents = item["merge_of"]
@@ -495,7 +507,7 @@ class Meditation:
                             or item.get("valid_at") is not None or item.get("expires_at") is not None
                             or any(not isinstance(key, str) or key not in history_ids for key in parents)
                             or len(set(parents)) != len(parents)):
-                        continue
+                        raise MemoryFailure("invalid_merge")
                     merge = consolidation.Merge(tuple(parents), item["merge_subject"])
                 slot = identifier(item["slot"])
                 if kind == "episode":
@@ -506,10 +518,10 @@ class Meditation:
                 elif kind in {"active", "care", "insight"}:
                     slot = f"{privacy.name.lower()}:{slot}"
                 if (kind, slot) in slots or slot == "owner":
-                    continue
+                    raise MemoryFailure("duplicate_slot" if (kind, slot) in slots else "invalid_draft")
                 citations = item["sources"]
                 if not isinstance(citations, list) or not 1 <= len(citations) <= 12:
-                    continue
+                    raise MemoryFailure("invalid_evidence")
                 refs = []
                 for ref in citations:
                     row = source[ref["id"]]
@@ -521,7 +533,7 @@ class Meditation:
                 versions = item.get("fact_versions", [])
                 if (not isinstance(versions, list) or len(versions) > 12
                         or any(not isinstance(version, str) or version not in fact_ids for version in versions)):
-                    continue
+                    raise MemoryFailure("invalid_fact_dependency")
                 # Some providers repeat a revision's target as its sole dependency.
                 # The ledger tracks that relationship through target on fact revisions.
                 if (kind == "fact" and item.get("action") in ("change", "correct", "dispute", "retract")
@@ -538,6 +550,8 @@ class Meditation:
                     draft = replace(draft, text=draft.text.strip())
                 result.append((draft, merge))
                 slots.add((kind, slot))
-            except (KeyError, TypeError, MemoryFailure):
-                continue
+            except MemoryFailure as failure:
+                rejected[runs.draft_error(str(failure))] += 1
+            except (KeyError, TypeError):
+                rejected["invalid_draft"] += 1
         return result

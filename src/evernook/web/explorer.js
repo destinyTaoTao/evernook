@@ -113,6 +113,8 @@ const explorer = (() => {
         field(el,"开始",format(row.started_at));
         field(el,"结果时间",format(row.at));
         if (row.accepted != null) field(el,"存入草案",row.accepted + "　丢弃 " + row.rejected);
+        if (row.rejection_reasons) field(el,"丢弃原因",Object.entries(row.rejection_reasons)
+          .map(([reason,count]) => reason + " × " + count).join(" · "));
         field(el,"原因",row.error);
         for (const [key,label,toLink] of [["input_ids","输入原话",evidenceLink],["context_ids","上下文记忆",memoryLink],["output_ids","产出记忆",memoryLink]]) {
           const group = node("details"); group.append(node("summary",label + "（" + row[key].length + "）"));

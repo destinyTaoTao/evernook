@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta
 import re
 import sqlite3
 
-from .catalog import NO_RECEIPTS
+from .catalog import NO_RECEIPTS, _SOURCE_VISIBLE
 from .lexical import normalize
 from .memory import Draft, Memory
 from .models import EvidenceRef, MemoryFailure, Privacy, timestamp
@@ -40,31 +40,59 @@ def _resolve(token: str, day: date) -> date:
 
 
 def anchor_dates(text: str, refs: tuple[EvidenceRef, ...], sources: dict[str, dict[str, str]]) -> str:
-    """Only resolve quoted relative words against their own source's original offset."""
-    # Keep date arithmetic local. A guessed date in the provider's summary is unsafe
-    # even when it accidentally agrees with the UTC date or the night of the job.
-    if any(not any(m.group() in ref.quote for ref in refs) for m in _DATE.finditer(text)):
-        raise MemoryFailure("unsupported_dream_date")
+    """Resolve calendar words at the original offset of each cited span."""
+    quoted_dates = {m.group() for ref in refs for m in _DATE.finditer(ref.quote)}
+    by_token: dict[str, set[str | None]] = {}
+    for ref in refs:
+        for word in _RELATIVE.finditer(ref.quote):
+            token = word.group().casefold()
+            resolved = None
+            try:
+                moment = datetime.fromisoformat(sources[ref.id].get("local_at", ""))
+                if moment.utcoffset() is not None:
+                    resolved = _resolve(token, moment.date()).isoformat()
+            except (ValueError, OverflowError):
+                pass
+            by_token.setdefault(token, set()).add(resolved)
+
+    # With several possible days, a prewritten date loses its link to a particular word.
+    supported_days = {day for days in by_token.values() for day in days} | quoted_dates
+    for written in _DATE.finditer(text):
+        if written.group() not in quoted_dates and supported_days != {written.group()}:
+            raise MemoryFailure("unsupported_dream_date")
 
     def resolve(match: re.Match[str]) -> str:
-        token = match.group().casefold()
-        days = set()
-        for ref in refs:
-            if not any(m.group().casefold() == token for m in _RELATIVE.finditer(ref.quote)):
-                continue
-            at = sources[ref.id].get("local_at")
-            if not at:
-                return match.group()
-            try:
-                moment = datetime.fromisoformat(at)
-                if moment.utcoffset() is None:
-                    return match.group()
-                days.add(_resolve(token, moment.date()))
-            except (ValueError, OverflowError):
-                return match.group()
-        return days.pop().isoformat() if len(days) == 1 else match.group()
+        days = by_token.get(match.group().casefold())
+        if days and len(days) == 1:
+            return next(iter(days)) or match.group()
+        return match.group()
 
     return _RELATIVE.sub(resolve, text)
+
+
+def history_candidates(db: sqlite3.Connection, privacy: Privacy, cutoff: str, now: str) -> list[sqlite3.Row]:
+    """Reserve up to four of eight places for one older topic, rotating by actual exposure."""
+    week = timestamp((datetime.fromisoformat(cutoff) - timedelta(days=7)).isoformat())
+    eligible = f"""SELECT m.id,m.seq,m.decided,t.topic FROM memories m JOIN memory_topics t ON t.memory=m.id
+        WHERE m.kind IN ('episode','experience','insight') AND m.state='active' AND m.privacy=?1
+        AND m.decided<=?2 AND (m.expires IS NULL OR m.expires>?2) AND {_SOURCE_VISIBLE}
+        AND m.seq=(SELECT max(h.seq) FROM memories h WHERE h.kind=m.kind AND h.slot=m.slot AND h.state='active')
+        AND m.seq>coalesce((SELECT cutoff FROM memory_blocks WHERE kind=m.kind AND slot=m.slot),0)"""
+    sql = f"""WITH eligible AS ({eligible}), older AS MATERIALIZED (
+        SELECT e.*,coalesce((SELECT max(run) FROM run_memories WHERE role='context' AND memory=e.id),0) AS seen
+        FROM eligible e
+        WHERE e.decided<?3
+    ), backlog AS (
+        SELECT id,seq FROM older WHERE topic=(SELECT topic FROM older ORDER BY seen,seq LIMIT 1)
+        ORDER BY seen,seq LIMIT 4
+    ), recent AS (
+        SELECT id,seq FROM eligible WHERE decided>=?3 ORDER BY decided DESC,seq DESC
+        LIMIT (8-(SELECT count(*) FROM backlog))
+    ), chosen AS (
+        SELECT id,0 AS priority FROM backlog UNION ALL SELECT id,1 FROM recent
+    ) SELECT m.*,t.topic FROM chosen c JOIN memories m ON m.id=c.id JOIN memory_topics t ON t.memory=m.id
+      ORDER BY c.priority,m.decided DESC,m.seq DESC"""
+    return db.execute(sql, (int(privacy), now, week)).fetchall()
 
 
 def publish_merge(db: sqlite3.Connection, memory: Memory, draft: Draft, memory_id: str,

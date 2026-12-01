@@ -53,14 +53,15 @@ class Ledger:
                 db.execute("""CREATE TABLE IF NOT EXISTS evidence_clock(
                     evidence TEXT PRIMARY KEY REFERENCES evidence(id) ON DELETE CASCADE, local_at TEXT NOT NULL)""")
 
-    def ensure_tables(self, tables: dict[str, str]) -> None:
+    def ensure_tables(self, tables: dict[str, str], *, indexes: dict[str, str] | None = None) -> None:
+        indexes = indexes or {}
         with self.transaction() as db:
-            present = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        missing = tables.keys() - present
-        if missing:
+            present = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type IN ('table','index')")}
+        if tables.keys() - present or indexes.keys() - present:
             with self.transaction(write=True) as db:
-                for name in sorted(missing):
-                    db.execute(tables[name])
+                for objects in (tables, indexes):
+                    for name in sorted(objects.keys() - present):
+                        db.execute(objects[name])
 
     @classmethod
     def create(cls, root: Path) -> "Ledger":

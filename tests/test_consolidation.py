@@ -10,6 +10,7 @@ from evernook import consolidation
 from evernook.catalog import query
 from evernook.memory import Draft
 from evernook.meditation import Meditation
+from evernook.models import timestamp
 from evernook.providers import ModelRouter, Provider
 from evernook.vector import VectorSearch
 
@@ -189,3 +190,84 @@ class ConsolidationTests(TestCase):
         self.assertEqual(consolidation.anchor_dates("明天记录", (ref, two), sources), "明天记录")
         with self.assertRaisesRegex(MemoryFailure, "unsupported_dream_date"):
             consolidation.anchor_dates("2026-05-10记录", (two,), sources)
+
+    def test_dream_accepts_unique_source_derived_iso_day_and_reports_wrong_day(self):
+        source = self.parent("calendar", "昨天完成样例校对", at="2026-01-01T00:30:00+14:00")[1]
+        draft = {"kind": "insight", "slot": "correct", "text": "2025-12-31完成样例校对", "sources": [source]}
+        self.run_daily([draft, {**draft, "slot": "incorrect", "text": "2026-01-01完成样例校对"}])
+        recent = self.worker.status()["recent"][0]
+        self.assertEqual((recent["accepted"], recent["rejected"]), (1, 1))
+        self.assertEqual(recent["rejection_reasons"], {"unsupported_dream_date": 1})
+
+    def test_written_date_requires_unambiguous_cited_relative_day(self):
+        refs = (EvidenceRef("a", 0, 2, "明天"), EvidenceRef("b", 0, 2, "明天"))
+        for second in ({}, {"local_at": "2026-01-02T12:00:00+08:00"}):
+            with self.subTest(second=second), self.assertRaisesRegex(MemoryFailure, "unsupported_dream_date"):
+                consolidation.anchor_dates("2026-01-02取样", refs, {"a": {"local_at": "2026-01-01T23:00:00-10:00"},
+                                                             "b": second})
+
+    def test_dream_can_merge_cross_week_parents_with_a_full_recent_window(self):
+        parents = [self.parent("old-a", "样例索引按批次校对"), self.parent("old-b", "样例索引通过校对")]
+        with self.ledger.transaction(write=True) as db:
+            for key, source in parents:
+                db.execute("UPDATE memories SET decided='2001-01-01T00:00:00Z' WHERE id=?", (key,))
+                db.execute("UPDATE evidence SET recorded='2001-01-01T00:00:00Z' WHERE id=?", (source["id"],))
+        for i in range(12):
+            self.parent(f"recent-{i}", f"合成课堂记录 {i}", topic="学习研究")
+
+        def summarize(task, privacy, sources, *, facts, active, background):
+            self.assertLessEqual(len(background), 8)
+            self.assertLessEqual(len(sources), 24)
+            self.assertTrue({key for key, _ in parents} <= {item["id"] for item in background})
+            self.assertTrue({ref["id"] for _, ref in parents} <= {s["id"] for s in sources})
+            return [self.merge(parents)]
+
+        with patch.object(self.router, "summarize", side_effect=summarize):
+            self.assertEqual(self.worker.run_dream()["status"], "completed")
+        self.assertEqual({r["id"] for r in self.read("memories", state="historical")["items"]},
+                         {key for key, _ in parents})
+
+    def test_dream_fills_unused_historical_places_with_recent_sources(self):
+        _, anchor = self.parent("older", "合成的历史引文")
+        recent = [self.ledger.capture(self.token, Event("recent", str(i), "user", f"合成原话 {i}"))
+                  for i in range(24)]
+        with patch.object(self.router, "summarize", return_value=[]) as model:
+            self.assertEqual(self.worker.run_dream()["status"], "completed")
+        sources = model.call_args.args[2]
+        self.assertCountEqual([row["id"] for row in sources], [anchor["id"], *recent[1:]])
+
+    def test_old_context_alone_cannot_restart_a_withdrawn_partition(self):
+        _, anchor = self.parent("old", "合成的旧引文")
+        with self.ledger.transaction(write=True) as db:
+            db.execute("UPDATE evidence SET recorded='2001-01-01T00:00:00Z' WHERE id=?", (anchor["id"],))
+        recent = self.ledger.capture(self.token, Event("recent", "one", "user", "本次合成输入"))
+        job = self.worker.queue_daily()
+        select = self.router.selected
+
+        def withdraw_before_recheck(task, privacy):
+            if privacy == Privacy.NORMAL:
+                self.ledger.hide(recent)
+            return select(task, privacy)
+
+        with patch.object(self.router, "selected", side_effect=withdraw_before_recheck), \
+             patch.object(self.router, "summarize", return_value=[]) as model:
+            self.assertEqual(self.worker.run_due(job_id=job), "completed")
+            model.assert_not_called()
+        self.assertEqual(self.worker.status()["recent"][0]["partitions"]["normal"], "no_visible_sources")
+
+    def test_older_topics_rotate_without_exposing_hidden_or_private_parents(self):
+        hidden = self.parent("hidden", "合成的旧条目")
+        self.parent("private", "另一个合成条目", level=Privacy.PRIVATE)
+        first = {self.parent(str(i), f"项目样例 {i}")[0] for i in range(4)}
+        second = {self.parent(f"study-{i}", f"学习样例 {i}", topic="学习研究")[0] for i in range(2)}
+        with self.ledger.transaction(write=True) as db:
+            db.execute("UPDATE memories SET decided='2001-01-01T00:00:00Z'")
+        self.ledger.hide(hidden[1]["id"])
+        self.run_daily([])
+        with self.ledger.transaction() as db:
+            seen = {row[0] for row in db.execute("""SELECT rm.memory FROM run_memories rm
+                JOIN memories m ON m.id=rm.memory WHERE rm.role='context' AND m.privacy=0""")}
+            self.assertEqual(seen, first)
+            now = timestamp()
+            self.assertEqual({row["id"] for row in consolidation.history_candidates(db, Privacy.NORMAL, now, now)},
+                             second)

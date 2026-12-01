@@ -75,6 +75,7 @@ class RunHistoryTests(TestCase):
         self.assertTrue(retry["retry_at"])
         for page in (partial, completed):
             self.assertEqual(page["rejection_counts"], {"conversion": 1, "validation": 1})
+            self.assertEqual(page["rejection_reasons"], {"invalid_draft": 2})
             self.assertEqual((page["accepted"], len(page["output_ids"]), page["rejected"]), (1, 1, 2))
             self.assertEqual(self.query(run_id=page["id"])["items"], [page])
         self.assertNotEqual(partial["output_ids"], completed["output_ids"])

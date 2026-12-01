@@ -23,12 +23,32 @@ RUN_TABLES = {
     "run_memories": """CREATE TABLE IF NOT EXISTS run_memories(
         run INTEGER NOT NULL REFERENCES run_attempts(seq), role TEXT NOT NULL,
         memory TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE, PRIMARY KEY(run,role,memory))""",
+    "run_rejections": """CREATE TABLE IF NOT EXISTS run_rejections(
+        run INTEGER NOT NULL REFERENCES run_attempts(seq), reason TEXT NOT NULL, count INTEGER NOT NULL,
+        PRIMARY KEY(run,reason))""",
+}
+RUN_INDEXES = {
+    "run_memory_exposure": """CREATE INDEX IF NOT EXISTS run_memory_exposure ON run_memories(memory,run DESC)
+                              WHERE role='context'""",
+    "run_attempts_job": "CREATE INDEX IF NOT EXISTS run_attempts_job ON run_attempts(job,seq DESC)",
 }
 
 STATES = {"running", "interrupted", "stale", "retry", "partial", "completed", "no_evidence", "model_unconfigured"}
 ERRORS = {"invalid_model_response", "invalid_model_task", "model_input_too_large", "model_output_truncated",
           "model_response_too_large", "provider_failed", "provider_key_unavailable", "provider_timeout",
           "provider_unconfigured", "unsafe_model_input"}
+
+# Diagnostics may be visible across privacy partitions. Only persist fixed ledger codes.
+_DRAFT_ERRORS = {"unsupported_dream_date", "unsupported_merge_subject", "unsupported_merge_parent",
+                 "invalid_merge_parent", "incompatible_merge", "invalid_merge", "invalid_evidence",
+                 "invalid_topic", "invalid_fact_dependency", "invalid_timestamp", "duplicate_slot",
+                 "fact_revision_conflict", "fact_already_exists", "proposal_revision_conflict",
+                 "invalid_change_date", "invalid_correction_date", "fact_user_source_required",
+                 "sensitive_draft", "too_many_model_sources", "active_item_missing"}
+
+
+def draft_error(code: str) -> str:
+    return code if code in _DRAFT_ERRORS else "invalid_draft"
 
 
 def safe_error(code: str | None) -> str | None:
@@ -90,6 +110,7 @@ def query_runs(db: sqlite3.Connection, ceiling: int, *, limit: int = 20, cursor:
     rows = db.execute(view + "SELECT * FROM history" + filters + " ORDER BY seq DESC LIMIT ?",
                       [*args, limit + 1]).fetchall()
     items = []
+    has_reasons = db.execute("SELECT 1 FROM sqlite_master WHERE name='run_rejections'").fetchone()
     for row in rows[:limit]:
         seq = row["seq"]
         inputs = [link[0] for link in db.execute(f"""SELECT e.id FROM run_inputs i JOIN evidence e ON e.id=i.evidence
@@ -106,5 +127,9 @@ def query_runs(db: sqlite3.Connection, ceiling: int, *, limit: int = 20, cursor:
                       "accepted": row["accepted"], "rejected": None if conversion is None else conversion + validation,
                       "rejection_counts": {"conversion": conversion, "validation": validation},
                       "input_ids": inputs, "context_ids": context, "output_ids": outputs})
+        if has_reasons and items[-1]["rejected"]:
+            reasons = dict(db.execute("SELECT reason,count FROM run_rejections WHERE run=?", (seq,)))
+            if reasons:
+                items[-1]["rejection_reasons"] = reasons
     return {"items": items, "total": total, "next_cursor": str(rows[limit-1]["seq"]) if len(rows) > limit else None,
             "recorded_since": since[0] if since else None}
