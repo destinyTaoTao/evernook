@@ -1,6 +1,6 @@
 """Evidence-backed layers, time queries, proposals and bounded context."""
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import hashlib
@@ -265,17 +265,29 @@ class Memory:
             _, scopes = self.ledger.authorize(db, token, "confirm")
             self._decide(db, memory_id, approval_id, accept, int("private_confirm" in scopes))
 
+    def owner_pending_ids(self) -> Iterator[str]:
+        with self.ledger.transaction() as db:
+            last = db.execute("SELECT coalesce(max(seq),0) FROM memories").fetchone()[0]
+        cursor = 0
+        while cursor < last:
+            with self.ledger.transaction() as db:
+                batch = db.execute("""SELECT seq,id FROM memories WHERE state='pending'
+                    AND seq>? AND seq<=? ORDER BY seq LIMIT 30""", (cursor, last)).fetchall()
+            if not batch:
+                return
+            cursor = batch[-1]["seq"]
+            yield from (row["id"] for row in batch)
+
     def owner_proposal(self, memory_id: str) -> dict[str, Any]:
         with self.ledger.transaction() as db:
             row = db.execute("SELECT * FROM memories WHERE id=? AND state='pending'", (identifier(memory_id),)).fetchone()
             if row is None or not self._visible(db, row, 1):
                 raise MemoryFailure("proposal_unavailable")
             item = self._item(db, row)
-            if row["kind"] in ACTION_KINDS:
-                # In the trusted local review, show the whole utterance, including any omitted qualifier.
-                item["originals"] = [dict(source) for source in db.execute(
-                    """SELECT DISTINCT e.id,e.role,e.body AS text FROM evidence e JOIN refs r ON r.evidence=e.id
-                       WHERE r.memory=? ORDER BY e.id""", (memory_id,))]
+            # Show the full cited utterance so the owner can see omitted qualifiers.
+            item["originals"] = [dict(source) for source in db.execute(
+                """SELECT DISTINCT e.id,e.role,e.occurred AS occurred_at,e.body AS text FROM evidence e JOIN refs r ON r.evidence=e.id
+                   WHERE r.memory=? ORDER BY e.id""", (memory_id,))]
             return item
 
     def owner_decide(self, memory_id: str, *, accept: bool) -> None:

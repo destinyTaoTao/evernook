@@ -23,7 +23,7 @@ from .vector import VectorSearch
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="evernook")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("init", "pair", "review", "vault-init", "vault-reveal", "hide", "purge", "export", "import",
+    for name in ("init", "pair", "review", "inbox", "vault-init", "vault-reveal", "hide", "purge", "export", "import",
                  "run-jobs", "ann-rebuild", "status", "backup", "restore", "serve"):
         sub = commands.add_parser(name)
         sub.add_argument("root", type=Path)
@@ -67,6 +67,44 @@ def _token() -> str:
     if not token:
         raise MemoryFailure("token_required")
     return token
+
+
+def _terminal_value(value: object) -> str:
+    return re.sub(r"[\x7f-\x9f\u2028-\u202e\u2066-\u2069]", lambda m: ascii(m[0])[1:-1], encode(value))
+
+
+def _inbox(memory: Memory) -> dict[str, int]:
+    counts = {"approved": 0, "rejected": 0, "skipped": 0, "unavailable": 0}
+    for key in memory.owner_pending_ids():
+        try:
+            proposal = memory.owner_proposal(key)
+            print(f"\n提案 {key} [{proposal['kind']} / {proposal['slot']} / {proposal['action']}]")
+            print("建议：", _terminal_value(proposal["text"]))
+            print("隐私：", Privacy(proposal["privacy"]).name, " 生效：", proposal["valid_at"])
+            if proposal["expires_at"]:
+                print("到期：", proposal["expires_at"])
+            for original in proposal["originals"]:
+                print(f"原话 ({original['role']}, {original['occurred_at']})：", _terminal_value(original["text"]))
+            while True:
+                try:
+                    answer = input("同意 y / 拒绝 n / 跳过 Enter 或 s / 退出 q：").strip().lower()
+                except EOFError:
+                    return counts
+                if answer in {"", "s", "q", "y", "n"}:
+                    break
+            if answer == "q":
+                return counts
+            if answer in {"", "s"}:
+                counts["skipped"] += 1
+                continue
+            memory.owner_decide(key, accept=answer == "y")
+            counts["approved" if answer == "y" else "rejected"] += 1
+        except MemoryFailure as exc:
+            if str(exc) not in {"proposal_unavailable", "proposal_revision_conflict"}:
+                raise
+            print("提案或依据已变化，跳过本条。")
+            counts["unavailable"] += 1
+    return counts
 
 
 def _run(args: argparse.Namespace) -> Any:
@@ -128,13 +166,15 @@ def _run(args: argparse.Namespace) -> Any:
             raise MemoryFailure("purge_confirmation_required")
         ledger.hide(args.id, purge=command == "purge")
         return {"id": args.id, "status": command}
-    if command == "review":
+    if command in {"review", "inbox"}:
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             raise MemoryFailure("trusted_terminal_required")
         memory = Memory(ledger)
+        if command == "inbox":
+            return _inbox(memory)
         proposal = memory.owner_proposal(args.id)
         # Escape terminal control characters before presenting untrusted model text.
-        print(re.sub(r"[\x7f-\x9f\u202a-\u202e\u2066-\u2069]", lambda m: ascii(m[0])[1:-1], encode(proposal)))
+        print(_terminal_value(proposal))
         answer = input(f"Type 'approve {args.id}' or 'reject {args.id}': ").strip()
         if answer not in {f"approve {args.id}", f"reject {args.id}"}:
             raise MemoryFailure("confirmation_required")

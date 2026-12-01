@@ -207,7 +207,8 @@ class ModelRouter:
             '"sources":[{"id":"source id","quote":"distinct contiguous phrase copied from the source"}]}]}. '
             "Use one or two precise raw citations per draft. Fact heads and history are background; cite only sources. "
             "For active items, reuse the same slot and action close when a commitment is completed. "
-            "For a new active or care request, copy the entire user message verbatim into text and quote. "
+            "For active or care, keep a short standalone request verbatim when possible. For a longer message "
+            "write a concise text preserving the timing, intent and conditions; quote the supporting user words. "
             "A request not to be reminded must never create a positive reminder. "
             "When fact heads are supplied, for each active or care item list the ids it depends on in fact_versions. "
             "Use an empty list only for an independently supported item. "
