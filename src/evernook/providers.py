@@ -17,6 +17,7 @@ from .models import MemoryFailure, Privacy, bounded_text, encode
 from .safety import credential_signal
 
 TASKS = frozenset({"micro", "dream", "embedding"})
+SOURCE_WINDOW = 560
 PII = re.compile(
     r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b|(?<!\w)(?:\+?\d[\d() -]{7,}\d)(?!\w)|"
     r"https?://[^\s<>\"']+|[A-Za-z]:[\\/][^\s<>\"']+",
@@ -79,6 +80,30 @@ def redact_for_egress(text: str) -> str:
 
 def model_preview(text: str, remote: bool, size: int) -> str:
     return (redact_for_egress(text) if remote else text)[:size]
+
+
+def source_preview(row: dict[str, str], remote: bool) -> str:
+    text = row["text"]
+    if "offset" not in row:
+        return model_preview(text, remote, SOURCE_WINDOW)
+    start = int(row["offset"])
+    end = min(start + SOURCE_WINDOW, len(text))
+    if not remote:
+        return text[start:end]
+    if credential_signal(text):
+        raise MemoryFailure("unsafe_model_input")
+    # Match the whole original so a boundary cannot reveal half an email or URL.
+    parts: list[str] = []
+    cursor = start
+    for match in PII.finditer(text):
+        if match.end() <= start:
+            continue
+        if match.start() >= end:
+            break
+        parts.extend((text[cursor:max(cursor, match.start())], "[redacted]"))
+        cursor = min(end, match.end())
+    parts.append(text[cursor:end])
+    return "".join(parts)
 
 
 def _draft_object(content: object) -> Any:
@@ -171,7 +196,7 @@ class ModelRouter:
         if provider is None:
             raise MemoryFailure("provider_unconfigured")
         sources = [{"id": row["id"], "role": row["role"], "day": row.get("day", ""),
-                    "text": model_preview(row["text"], provider.remote, 560)}
+                    "text": source_preview(row, provider.remote)}
                    for row in evidence]
         aliases: dict[tuple[str, str], str] = {}
         fact_heads: list[dict[str, str]] = []

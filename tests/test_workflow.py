@@ -117,6 +117,52 @@ class WorkflowTests(TestCase):
             self.assertEqual(seen, expected)
             self.assertEqual(worker.run_due(), "idle")
 
+    def test_long_source_windows_resume_and_keep_original_citation_offsets(self):
+        router = ModelRouter({"micro": {"remote": Provider("https://unused.example/v1", "fixture", True)}},
+                             remote_tasks=frozenset({"micro"}))
+        quotes = ["开始的决定", "中间的决定", "末尾的决定"]
+        email = " synth@example.net "
+        original = quotes[0].ljust(554, "甲") + email + quotes[1].ljust(560, "乙") + quotes[2]
+        source = self.ledger.capture(self.capture, Event("long", "1", "user", original))
+        worker = Meditation(self.ledger, router)
+        worker.end_session(self.capture, "long")
+        for index, quote in enumerate(quotes):
+            worker = Meditation(Ledger(self.ledger.root), router)
+            reply = {"drafts": [{"kind": "episode", "slot": "ep", "text": quote,
+                                 "sources": [{"id": source, "quote": quote}]}]}
+            with patch.object(router, "_request", return_value={"choices": [
+                    {"message": {"content": json.dumps(reply)}}]}) as request:
+                self.assertEqual(worker.run_due(), "completed" if index == 2 else "partial")
+                payload = json.loads(request.call_args.args[2]["messages"][-1]["content"])
+                preview = payload["sources"][0]["text"]
+                self.assertIn(quote, preview)
+                self.assertNotIn("synth", preview)
+                self.assertNotIn("example.net", preview)
+            with self.ledger.transaction() as db:
+                ref = db.execute("SELECT start,end FROM refs WHERE evidence=? AND start=?",
+                                 (source, original.index(quote))).fetchone()
+                self.assertEqual(original[ref["start"]:ref["end"]], quote)
+                self.assertEqual(db.execute("SELECT count(*) FROM micro_processed").fetchone()[0], int(index == 2))
+        self.assertEqual(worker.run_due(), "idle")
+        self.assertEqual(worker.backfill_long(source), "already_tracked")
+        self.assertEqual(self.ledger.read(self.reader, source)["text"], original)
+
+    def test_long_legacy_source_only_replays_on_request(self):
+        router = ModelRouter({"micro": {"local": Provider("http://127.0.0.1:10001", "fixture")}})
+        worker = Meditation(self.ledger, router)
+        key = self.ledger.capture(self.capture, Event("legacy", "1", "user", "长" * 700))
+        job = worker.end_session(self.capture, "legacy")
+        with self.ledger.transaction(write=True) as db:
+            db.execute("INSERT INTO micro_processed VALUES (?)", (key,))
+            db.execute("UPDATE jobs SET finished=due WHERE id=?", (job,))
+        self.assertEqual(worker.run_due(), "idle")
+        self.assertEqual(worker.backfill_long(key), "queued")
+        self.assertEqual(worker.backfill_long(key), "already_tracked")
+        with patch.object(router, "summarize", return_value=[]):
+            self.assertEqual(worker.run_due(), "partial")
+            self.assertEqual(worker.run_due(), "completed")
+        self.assertEqual(worker.run_due(), "idle")
+
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

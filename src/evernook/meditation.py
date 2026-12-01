@@ -12,7 +12,7 @@ from uuid import uuid4
 from .ledger import Ledger
 from .memory import ACTION_KINDS, Draft, MAX_BASIS, Memory
 from .models import EvidenceRef, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
-from .providers import ModelRouter, model_preview
+from .providers import ModelRouter, SOURCE_WINDOW, source_preview
 from . import runs
 
 IDLE = timedelta(minutes=3)
@@ -21,7 +21,10 @@ DIAGNOSTICS = {"job_outcomes": """CREATE TABLE IF NOT EXISTS job_outcomes(
     state TEXT NOT NULL, at TEXT NOT NULL, cutoff TEXT NOT NULL,
     accepted INTEGER NOT NULL, rejected INTEGER NOT NULL, error TEXT)""",
     "micro_processed": """CREATE TABLE IF NOT EXISTS micro_processed(
-        evidence TEXT PRIMARY KEY REFERENCES evidence(id) ON DELETE CASCADE)"""}
+        evidence TEXT PRIMARY KEY REFERENCES evidence(id) ON DELETE CASCADE)""",
+    "micro_progress": """CREATE TABLE IF NOT EXISTS micro_progress(
+        evidence TEXT PRIMARY KEY REFERENCES evidence(id) ON DELETE CASCADE,
+        next_offset INTEGER NOT NULL CHECK(next_offset>=0))"""}
 
 
 def _quote_bounds(original: str, quote: str, preview: str) -> tuple[int, int]:
@@ -92,6 +95,24 @@ class Meditation:
                 db.execute("UPDATE jobs SET finished=NULL,due=?,retry=NULL WHERE id=?", (now, key))
             return key
 
+    def backfill_long(self, evidence: str) -> str:
+        """Explicitly revisit a long source completed by a prefix-only worker."""
+        with self.ledger.transaction(write=True) as db:
+            row = db.execute("""SELECT entry,session,branch FROM evidence
+                WHERE id=? AND hidden=0 AND privacy<2 AND length(body)>?""",
+                (identifier(evidence), SOURCE_WINDOW)).fetchone()
+            if row is None:
+                raise MemoryFailure("long_source_unavailable")
+            if db.execute("SELECT 1 FROM micro_progress WHERE evidence=?", (evidence,)).fetchone():
+                return "already_tracked"
+            if not db.execute("DELETE FROM micro_processed WHERE evidence=?", (evidence,)).rowcount:
+                return "not_completed_by_legacy_worker"
+            db.execute("INSERT INTO micro_progress VALUES (?,0)", (evidence,))
+            job = schedule_micro(db, row["entry"], row["session"], row["branch"], timestamp(), idle=False)
+            db.execute("UPDATE jobs SET finished=NULL,due=?,retry=NULL,lease=NULL,lease_until=NULL WHERE id=?",
+                       (timestamp(), job))
+            return "queued"
+
     def queue_daily(self, *, scheduled: bool = False, now: datetime | None = None) -> str | None:
         local = now or datetime.now().astimezone()
         if scheduled and local.hour < 21:
@@ -159,7 +180,7 @@ class Meditation:
         drafts: list[tuple[Draft, frozenset[str]]] = []
         conversion_rejected = 0
         processed = False
-        processed_ids: list[str] = []
+        processed_windows: dict[str, tuple[int, int]] = {}
         try:
             for privacy in (Privacy.NORMAL, Privacy.PRIVATE):
                 batch = [row for row in sources if row["privacy"] == privacy]
@@ -225,13 +246,18 @@ class Meditation:
                     ordered = batch if job["kind"] == "micro" else list(reversed(batch))
                     batch_inputs = [{"id": row["id"], "role": row["role"], "text": row["body"],
                                      "day": row["occurred"][:10]} for row in ordered if row["id"] in current][:24]
+                    if job["kind"] == "micro":
+                        offsets = {row["id"]: row["next_offset"] for row in batch}
+                        for item in batch_inputs:
+                            item["offset"] = str(offsets[item["id"]])
                     if not batch_inputs:
                         continue
                     db.executemany("INSERT INTO run_inputs VALUES (?,?)", [(run, row["id"]) for row in batch_inputs])
                     db.executemany("INSERT INTO run_memories VALUES (?,'context',?)", [(run, key) for key in context_ids])
                 output = self.router.summarize(job["kind"], privacy, batch_inputs, facts=facts, active=active, background=history)
                 processed = True
-                processed_ids.extend(row["id"] for row in batch_inputs)
+                if job["kind"] == "micro":
+                    processed_windows.update({row["id"]: (int(row["offset"]), len(row["text"])) for row in batch_inputs})
                 basis = frozenset(dependencies | {row["id"] for row in batch_inputs})
                 converted = self._convert(job, privacy, batch_inputs, output, provider.remote,
                                           {fact["id"] for fact in facts})
@@ -266,7 +292,8 @@ class Meditation:
                 return "no_evidence"
             outputs = []
             validation_rejected = 0
-            batch_key = (_key("page", *processed_ids) if job["kind"] == "micro" else job["cutoff"])
+            page_sources = [f"{key}@{offset}" if offset else key for key, (offset, _) in processed_windows.items()]
+            batch_key = _key("page", *page_sources) if job["kind"] == "micro" else job["cutoff"]
             for index, (draft, basis) in enumerate(drafts):
                 try:
                     memory_id = self.memory._propose(db, draft, materialize=True,
@@ -276,8 +303,13 @@ class Meditation:
                     # Reject only the invalid claim. Source edits and competing proposals can change eligibility.
                     validation_rejected += 1
             if job["kind"] == "micro":
-                db.executemany("""INSERT INTO micro_processed SELECT id FROM evidence WHERE id=?""",
-                               [(key,) for key in processed_ids])
+                for key, (offset, length) in processed_windows.items():
+                    end = min(offset + SOURCE_WINDOW, length)
+                    if length > SOURCE_WINDOW:
+                        db.execute("""INSERT OR REPLACE INTO micro_progress(evidence,next_offset)
+                            SELECT id,? FROM evidence WHERE id=? AND hidden=0""", (end, key))
+                    if end == length:
+                        db.execute("INSERT INTO micro_processed SELECT id FROM evidence WHERE id=?", (key,))
                 remaining = self._sources(db, job)
                 if remaining:
                     ready = any(self.router.selected("micro", Privacy(row["privacy"])) for row in remaining)
@@ -293,18 +325,20 @@ class Meditation:
 
     @staticmethod
     def _sources(db: sqlite3.Connection, job: sqlite3.Row) -> list[sqlite3.Row]:
-        common = """SELECT id,role,body,privacy,recorded,occurred FROM evidence WHERE hidden=0 AND privacy<2 AND recorded<=?
+        common = """ FROM evidence WHERE hidden=0 AND privacy<2 AND recorded<=?
                     AND NOT EXISTS (SELECT 1 FROM approval_intents WHERE approval_intents.evidence=evidence.id)"""
         if job["kind"] == "micro":
             rows: list[sqlite3.Row] = []
             for privacy in (Privacy.NORMAL, Privacy.PRIVATE):
-                rows.extend(db.execute(common + """ AND entry=? AND session=? AND branch=? AND privacy=?
+                rows.extend(db.execute("""SELECT id,role,body,privacy,recorded,occurred,
+                    coalesce((SELECT next_offset FROM micro_progress WHERE evidence=evidence.id),0) AS next_offset"""
+                    + common + """ AND entry=? AND session=? AND branch=? AND privacy=?
                     AND NOT EXISTS (SELECT 1 FROM micro_processed p WHERE p.evidence=evidence.id)
                     ORDER BY recorded,rowid LIMIT 24""",
                     (job["cutoff"], job["entry"], job["session"], job["branch"], int(privacy))))
             return rows
         earliest = timestamp((datetime.fromisoformat(job["cutoff"]) - timedelta(days=7)).isoformat())
-        return db.execute(common + " AND recorded>=? ORDER BY recorded DESC LIMIT 48",
+        return db.execute("SELECT id,role,body,privacy,recorded,occurred" + common + " AND recorded>=? ORDER BY recorded DESC LIMIT 48",
                           (job["cutoff"], earliest)).fetchall()
 
     @staticmethod
@@ -323,7 +357,10 @@ class Meditation:
                     continue
                 slot = identifier(item["slot"])
                 if kind == "episode":
-                    slot = _key("session", job["id"], str(privacy), rows[0]["id"])
+                    page = rows[0]["id"]
+                    if rows[0].get("offset", "0") != "0":
+                        page += "@" + rows[0]["offset"]
+                    slot = _key("session", job["id"], str(privacy), page)
                 elif kind in {"active", "care", "insight"}:
                     slot = f"{privacy.name.lower()}:{slot}"
                 if (kind, slot) in slots or slot == "owner":
@@ -335,8 +372,10 @@ class Meditation:
                 for ref in citations:
                     row = source[ref["id"]]
                     quote = bounded_text(ref["quote"], 4096)
-                    start, end = _quote_bounds(row["text"], quote, model_preview(row["text"], remote, 560))
-                    refs.append(EvidenceRef(row["id"], start, end, row["text"][start:end]))
+                    offset = int(row.get("offset", "0"))
+                    original = row["text"][offset:offset + SOURCE_WINDOW] if "offset" in row else row["text"]
+                    start, end = _quote_bounds(original, quote, source_preview(row, remote))
+                    refs.append(EvidenceRef(row["id"], offset + start, offset + end, original[start:end]))
                 versions = item.get("fact_versions", [])
                 if (not isinstance(versions, list) or len(versions) > 12
                         or any(not isinstance(version, str) or version not in fact_ids for version in versions)):

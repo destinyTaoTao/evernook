@@ -24,7 +24,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="evernook")
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("init", "pair", "review", "inbox", "vault-init", "vault-reveal", "hide", "purge", "export", "import",
-                 "run-jobs", "ann-rebuild", "status", "backup", "restore", "serve", "watch"):
+                 "run-jobs", "backfill-long", "ann-rebuild", "status", "backup", "restore", "serve", "watch"):
         sub = commands.add_parser(name)
         sub.add_argument("root", type=Path)
         if name == "watch":
@@ -34,7 +34,7 @@ def _parser() -> argparse.ArgumentParser:
         elif name == "pair":
             sub.add_argument("entry")
             sub.add_argument("scopes", choices=sorted(SCOPES), nargs="+")
-        elif name in {"vault-reveal", "hide", "purge", "review"}:
+        elif name in {"vault-reveal", "hide", "purge", "review", "backfill-long"}:
             sub.add_argument("id")
             if name == "purge":
                 sub.add_argument("--confirm", required=True)
@@ -200,6 +200,8 @@ def _run(args: argparse.Namespace) -> Any:
         return {"id": Memory(ledger).import_view(args.view)}
     if command == "status":
         return Meditation(ledger, ModelRouter()).status()
+    if command == "backfill-long":
+        return {"status": Meditation(ledger, ModelRouter()).backfill_long(args.id)}
     router = ModelRouter.from_file(args.models) if args.models else ModelRouter()
     if command == "ann-rebuild":
         return {"indexed": VectorSearch(ledger, router).rebuild(Privacy.PRIVATE if args.private else Privacy.NORMAL)}
