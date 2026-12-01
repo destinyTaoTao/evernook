@@ -10,6 +10,20 @@ const explorer = (() => {
     retry:"失败待重试", stale:"任务已被替代", model_unconfigured:"未配置模型", no_evidence:"缺少证据"};
   const results = lookup("catalog-results"), info = lookup("catalog-info");
   let route = {resource:"memories"}, stack = [], next = null, active, previous = "", readCheckpoint;
+  let overviewOrigin;
+
+  function position() {
+    const el = document.activeElement;
+    return {y:window.scrollY, el, destination:el.dataset.destination};
+  }
+
+  function restore(origin) {
+    if (!origin) return;
+    const target = origin.el.isConnected ? origin.el : origin.destination &&
+      Array.from(document.querySelectorAll("[data-destination]")).find(el => el.dataset.destination === origin.destination);
+    (target || lookup(lookup("records").hidden ? "overview-tab" : "catalog-heading")).focus({preventScroll:true});
+    window.scrollTo(0, origin.y);
+  }
   const format = value => value ? date(value) : "—";
 
   function clear() {
@@ -26,10 +40,10 @@ const explorer = (() => {
   function controls() {
     const resource = lookup("resource").value;
     lookup("kind-label").hidden = lookup("state-label").hidden = resource !== "memories";
-    document.querySelectorAll("#catalog-form .where").forEach(el => { el.hidden = resource === "runs"; });
+    lookup("extra-filters").hidden = resource === "runs";
   }
 
-  function renderRoute() {
+  async function renderRoute(origin) {
     clear();
     const isList = ["memories","evidence","sessions","runs"].includes(route.resource);
     if (isList) {
@@ -46,16 +60,22 @@ const explorer = (() => {
       }
     }
     controls();
-    lookup("catalog-heading").textContent = names[route.resource];
-    lookup("catalog-back").hidden = !stack.length;
-    showRecords(true);
+    lookup("catalog-form").hidden = !isList || Boolean(route.run_id);
+    lookup("extra-filters").open = ["entry","session","branch","since","until"].some(key => route[key]);
+    lookup("catalog-heading").textContent = route.resource === "memories" && route.state === "pending" ?
+      "待确认记忆" : names[route.resource];
+    lookup("catalog-back").textContent = stack.length ? "返回上一页" : "返回概览";
+    const selected = route;
+    const ready = showRecords(true);
     lookup("catalog-heading").focus({preventScroll:true});
     lookup("records").scrollIntoView({block:"start"});
+    await ready;
+    if (origin && selected === route && !lookup("records").hidden) restore(origin);
   }
 
   function open(args) {
-    if (!lookup("records").hidden) stack.push(route);
-    else stack = [];
+    if (!lookup("records").hidden) stack.push({route, origin:position()});
+    else {stack = []; overviewOrigin = position();}
     route = args;
     renderRoute();
   }
@@ -63,6 +83,7 @@ const explorer = (() => {
   function link(label, args) {
     const button = node("button",label,"record-link");
     button.type = "button";
+    button.dataset.destination = JSON.stringify(args);
     button.addEventListener("click", () => open(args));
     return button;
   }
@@ -108,18 +129,28 @@ const explorer = (() => {
   }
 
   function detail(row) {
-    const el = node("article",null,"memory");
-    el.append(node("p",row.text));
-    if (route.resource === "evidence_detail") {
-      field(el,"说话人",roles[row.role] || row.role);
-      field(el,"入口 / 会话 / 分支",[row.entry,row.session,row.branch].join(" / "));
-      field(el,"发生",format(row.occurred_at)); field(el,"接收",format(row.recorded_at));
+    const layout = node("article",null,"detail-layout");
+    const el = node("div",null,"detail-reading");
+    const aside = node("aside",null,"detail-info");
+    const fields = node("dl");
+    aside.append(node("h3","记录信息"), fields);
+    layout.append(el,aside);
+    function attribute(label, value) {
+      if (value != null && value !== "") fields.append(node("dt",label), node("dd",value));
+    }
+    const isEvidence = route.resource === "evidence_detail";
+    el.append(node("div",isEvidence ? (roles[row.role] || row.role) + "原话" :
+      (kinds[row.kind] || row.kind) + " · " + (states[row.state] || row.state),"detail-kind"),
+      node("p",row.text,"detail-text"));
+    if (isEvidence) {
+      attribute("入口",row.entry); attribute("会话",row.session); attribute("分支",row.branch);
+      attribute("发生时间",format(row.occurred_at)); attribute("接收时间",format(row.recorded_at));
       el.append(link("反查关联记忆",{resource:"related",id:row.id}));
     } else {
-      field(el,kinds[row.kind],states[row.state] || row.state); field(el,"生成",format(row.created_at));
-      field(el,"生效时间",format(row.valid_at)); field(el,"决定时间",format(row.decided_at));
-      field(el,"条目标识",row.slot); field(el,"操作",actions[row.action] || row.action);
-      if (row.expires_at) field(el,"到期时间",format(row.expires_at));
+      attribute("生成时间",format(row.created_at)); attribute("生效时间",format(row.valid_at));
+      if (row.decided_at) attribute("决定时间",format(row.decided_at));
+      if (row.expires_at) attribute("到期时间",format(row.expires_at));
+      attribute("条目标识",row.slot); attribute("操作",actions[row.action] || row.action);
       if (row.target) el.append(memoryLink(row.target,"查看此次操作指向的版本"));
       if (row.kind === "fact") el.append(link("查看这个事实的历次版本",{resource:"fact_versions",slot:row.slot}));
       if (row.fact_versions.length) el.append(link("查看依赖的事实版本",{resource:"fact_dependencies",id:row.id}));
@@ -133,7 +164,7 @@ const explorer = (() => {
       for (const s of row.basis) basis.append(evidenceLink(s.id,s.session + " / " + format(s.occurred_at)));
       el.append(basis);
     }
-    return el;
+    return layout;
   }
 
   async function refresh(overviewCheckpoint) {
@@ -162,6 +193,9 @@ const explorer = (() => {
       if (route.day) caption = route.day + "　" + caption;
       if (route.resource === "runs") caption += page.recorded_since ? "。记录始于 " + format(page.recorded_since) : "。启用逐次记录后显示新运行。";
       info.textContent = caption;
+      if (route.resource === "memories" && route.state === "pending") {
+        info.textContent += "。请在本机终端使用 evernook inbox 审核提案。";
+      }
       if (list) results.replaceChildren(...(page.items.length ? page.items.map(record) : [node("p","该范围内暂无可见记录。","empty")]));
       else results.replaceChildren(detail(page));
       previous = signature;
@@ -192,6 +226,15 @@ const explorer = (() => {
     open(args);
   });
   lookup("catalog-next").addEventListener("click",() => { if (next !== null) open({...route,cursor:next}); });
-  lookup("catalog-back").addEventListener("click",() => { if (stack.length) {route=stack.pop(); renderRoute();} });
+  lookup("catalog-back").addEventListener("click",() => {
+    if (stack.length) {
+      const previousPage = stack.pop();
+      route = previousPage.route;
+      renderRoute(previousPage.origin);
+    } else {
+      showRecords(false);
+      restore(overviewOrigin);
+    }
+  });
   return {open,link,refresh,clear};
 })();

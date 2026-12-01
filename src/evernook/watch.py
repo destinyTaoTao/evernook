@@ -12,6 +12,7 @@ from typing import Any, cast
 import webbrowser
 
 from .browse import browse
+from . import dream_schedule
 from .catalog import query, readable_memory
 from .changes import checkpoint
 from .ledger import Ledger
@@ -41,8 +42,14 @@ def _activity(db: sqlite3.Connection, now: str) -> list[dict[str, Any]]:
     return [{"day": day.isoformat(), "count": counts.get(day.isoformat(), 0)} for day in days]
 
 
+def _totals(db: sqlite3.Connection, distribution: Callable[[sqlite3.Connection], dict[str, Any]] | None = None) -> dict[str, Any]:
+    return {"distribution": distribution(db) if distribution else query(db, 0, "distribution"),
+            "pending_total": query(db, 0, "memories", state="pending", limit=1)["total"]}
+
+
 def snapshot(ledger: Ledger, *, jobs: bool = False, previews: bool = True,
-             distribution: Callable[[sqlite3.Connection], dict[str, Any]] | None = None) -> dict[str, Any]:
+             distribution: Callable[[sqlite3.Connection], dict[str, Any]] | None = None,
+             totals: Callable[[sqlite3.Connection], dict[str, Any]] | None = None) -> dict[str, Any]:
     now = timestamp()
     items = []
     with ledger.transaction() as db:
@@ -85,13 +92,15 @@ def snapshot(ledger: Ledger, *, jobs: bool = False, previews: bool = True,
             originals = [dict(row) for row in recent]
         result: dict[str, Any] = {
             "activity": _activity(db, now), "reviews": reviews,
-            "distribution": distribution(db) if distribution else query(db, 0, "distribution")}
+            **(totals(db) if totals else _totals(db, distribution))}
         if previews:
             result.update(memories=items, evidence=originals)
         else:
             result["checkpoint"] = checkpoint(db, 0)
         if jobs:
             result["diagnostics"] = Meditation.job_status(db)
+            configured = db.execute("SELECT 1 FROM sqlite_master WHERE name='dream_schedule'").fetchone()
+            result["dream_at"] = dream_schedule.read(db)[0] if configured else dream_schedule.DEFAULT_AT
         return result
 
 
@@ -109,7 +118,7 @@ def viewer_server(ledger: Ledger, access: str, *, jobs: bool = False) -> Threadi
         previous = cached
         if previous and previous[0] == stamp:
             return previous[1]
-        values = query(db, 0, "distribution")
+        values = _totals(db)
         cached = (stamp, values)
         return values
 
@@ -160,7 +169,7 @@ def viewer_server(ledger: Ledger, access: str, *, jobs: bool = False) -> Threadi
             if not self._authorized():
                 return
             try:
-                body = encode(snapshot(ledger, jobs=jobs, previews=self.path == "/snapshot", distribution=counts)).encode()
+                body = encode(snapshot(ledger, jobs=jobs, previews=self.path == "/snapshot", totals=counts)).encode()
             except (MemoryFailure, OSError, sqlite3.Error):
                 self._send(503)
                 return

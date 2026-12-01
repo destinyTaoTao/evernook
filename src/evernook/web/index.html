@@ -15,10 +15,26 @@
     <div class="signal" id="signal" role="status">连接中</div>
   </div></header>
   <main>
-    <div class="intro"><h1>记忆观察台</h1>
+    <div class="intro"><div><h1>记忆观察台</h1><p id="overview-date"></p></div>
       <div class="scope"><span id="scope">本机只读 · Normal</span><span id="sync">每 3 秒刷新</span></div>
     </div>
     <div id="overview">
+      <section class="pulse" aria-label="系统近况">
+        <button type="button" id="today-open" disabled><span>今日采集</span><strong id="today-count">—</strong><small>查看原话</small></button>
+        <button type="button" id="pending-open" disabled><span>待确认记忆</span><strong id="pending-count">—</strong><small>查看提案</small></button>
+        <button type="button" id="runs-open" aria-controls="jobs" disabled><span>沉淀运行</span><strong id="queue-state">—</strong><small id="queue-hint">查看任务状态</small></button>
+      </section>
+      <div class="charts">
+        <section class="panel"><div class="section-head"><h2>原话采集趋势</h2><span class="limit" id="week-total"></span></div>
+          <p class="section-note">最近 7 天 · 选择日期查看原话</p><div id="activity"></div></section>
+        <section class="panel ops"><div class="section-head"><h2 id="jobs-heading" tabindex="-1">沉淀任务</h2></div><div id="jobs"></div></section>
+      </div>
+      <div class="columns">
+        <section class="panel"><div class="section-head"><h2>当前记忆构成</h2><span class="limit" id="distribution-total"></span></div>
+          <p class="section-note">按类别查看生效记忆</p><div id="distribution"></div></section>
+        <section class="panel"><div class="section-head"><h2>近期采纳</h2></div>
+          <p class="section-note">展开核对采纳时间和引用原话</p><div id="reviews"></div></section>
+      </div>
       <section class="trace" aria-labelledby="trace-heading">
         <div class="trace-head"><div><h2 id="trace-heading">沉淀溯源</h2><p>对照一条已采纳的记忆与它引用的原话。</p></div>
           <div class="pager" role="group" aria-label="选择沉淀">
@@ -29,32 +45,23 @@
         </div>
         <div id="trace-body"></div>
       </section>
-      <div class="charts">
-        <section class="panel"><div class="section-head"><h2>原话采集趋势</h2><span class="limit">近 7 天</span></div>
-          <p class="section-note">选择日期，查看当天收到的可见原话</p><div id="activity"></div></section>
-        <section class="panel"><div class="section-head"><h2>当前记忆构成</h2><span class="limit" id="distribution-total"></span></div>
-          <p class="section-note">选择类别，查看全部生效记忆</p><div id="distribution"></div></section>
-      </div>
-      <div class="columns lower">
-        <section class="panel"><div class="section-head"><h2>沉淀复盘</h2></div>
-          <p class="section-note">展开记录，核对生成时间、采纳时间与引文</p><div id="reviews"></div></section>
-        <section class="panel"><div class="section-head"><h2>任务诊断</h2></div><div id="jobs"></div></section>
-      </div>
     </div>
     <section class="panel" id="records" hidden aria-labelledby="catalog-heading">
+      <div class="section-head catalog-head"><h2 id="catalog-heading" tabindex="-1">记忆</h2>
+        <button type="button" id="catalog-back">返回概览</button></div>
       <form id="catalog-form">
         <label>浏览<select id="resource"><option value="memories">记忆</option><option value="evidence">原话</option><option value="sessions">会话</option><option value="runs" hidden>沉淀运行</option></select></label>
         <label id="kind-label">类别<select id="filter"><option value="">全部类别</option></select></label>
         <label id="state-label">状态<select id="state"><option value="current">当前生效</option><option value="adopted">历次采纳</option><option value="historical">历史版本</option><option value="pending">待确认</option><option value="rejected">已拒绝</option><option value="all">全部状态</option></select></label>
+        <details id="extra-filters"><summary>更多筛选</summary><div class="extra-fields">
         <label class="where">入口<input id="entry" placeholder="全部入口" maxlength="160"></label>
         <label class="where">会话<input id="session" placeholder="全部会话" maxlength="160"></label>
         <label class="where">分支<input id="branch" placeholder="全部分支" maxlength="160"></label>
         <label class="where">起始时间<input id="since" type="datetime-local" step="1"></label>
         <label class="where">截止时间<input id="until" type="datetime-local" step="1"></label>
+        </div></details>
         <button type="submit">查询</button>
       </form>
-      <div class="section-head"><h2 id="catalog-heading" tabindex="-1">记忆</h2>
-        <button type="button" id="catalog-back" hidden>返回上一页</button></div>
       <p id="catalog-info" class="section-note" role="status"></p>
       <div id="catalog-results"></div>
       <button type="button" id="catalog-next" hidden>下一页</button>

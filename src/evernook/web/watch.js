@@ -36,16 +36,32 @@ function showRecords(records) {
   lookup("overview").hidden = records;
   lookup("records-tab").setAttribute("aria-pressed", String(records));
   lookup("overview-tab").setAttribute("aria-pressed", String(!records));
-  if (records) explorer.refresh();
-  else explorer.clear();
+  if (records) return explorer.refresh();
+  explorer.clear();
 }
 
 lookup("overview-tab").addEventListener("click", () => showRecords(false));
-lookup("records-tab").addEventListener("click", () => showRecords(true));
+lookup("records-tab").addEventListener("click", () => {
+  if (lookup("records").hidden) explorer.open({resource:"memories"});
+});
+lookup("today-open").addEventListener("click", () => explorer.open({resource:"evidence",day:data.activity.at(-1).day}));
+lookup("pending-open").addEventListener("click", () => explorer.open({resource:"memories",state:"pending"}));
+lookup("runs-open").addEventListener("click", () => {
+  const history = lookup("jobs").querySelector("details");
+  if (history) history.open = true;
+  lookup("jobs-heading").focus({preventScroll:true});
+  lookup("jobs-heading").scrollIntoView({block:"center"});
+});
 
 function drawActivity(days) {
   const week = node("div", null, "week");
   const peak = Math.max(1, ...days.map(row => row.count));
+  const today = days.at(-1);
+  lookup("today-open").disabled = false;
+  lookup("today-count").textContent = String(today.count);
+  lookup("overview-date").textContent = new Date(today.day + "T12:00:00").toLocaleDateString("zh-CN",
+    {year:"numeric", month:"long", day:"numeric", weekday:"long"});
+  lookup("week-total").textContent = "共 " + days.reduce((sum, row) => sum + row.count, 0) + " 条";
   for (const row of days) {
     const day = node("button", null, "day");
     day.type = "button";
@@ -55,6 +71,8 @@ function drawActivity(days) {
     bar.style.height = (100 * row.count / peak) + "%";
     plot.append(bar);
     day.title = row.day + "，" + row.count + " 条原话";
+    day.setAttribute("aria-label", day.title);
+    day.dataset.day = row.day;
     day.append(node("strong", String(row.count)), plot, node("span", row.day.slice(5).replace("-", "/")));
     week.append(day);
   }
@@ -112,7 +130,7 @@ function drawTrace(rows) {
   link.append(joint, node("span", row.confirmed ? "人工确认" : "自动采纳"));
   const output = node("div", null, "trace-output");
   output.append(node("h3", "沉淀结果 / " + (kinds[row.kind] || row.kind)), node("p", row.text),
-    node("div", "采纳于 " + date(row.decided), "meta"));
+    node("div", "采纳于 " + date(row.decided), "meta"), explorer.link("查看记忆详情", {resource:"memory_detail",id:row.id}));
   flow.append(input, link, output);
   target.replaceChildren(flow);
 }
@@ -147,6 +165,7 @@ function drawReviews(rows) {
     details.append(summary, node("span", "生成于 " + date(row.created) + " · " + (row.confirmed ? "经确认采纳" : "自动采纳") +
       "于 " + date(row.decided), "meta"));
     appendQuotes(details, row.sources);
+    details.append(explorer.link("查看记忆详情", {resource:"memory_detail",id:row.id}));
     fragment.append(details);
   }
   if (!rows.length) fragment.append(node("p", "尚无可展示的已采纳沉淀。", "empty"));
@@ -154,20 +173,37 @@ function drawReviews(rows) {
   if (focused) Array.from(target.children).find(el => el.dataset.id === focused)?.querySelector("summary")?.focus({preventScroll:true});
 }
 
-function drawJobs(diagnostics) {
+function drawJobs(diagnostics, at) {
   const target = lookup("jobs");
   lookup("scope").textContent = diagnostics ? "Normal 内容 · 全库任务诊断" : "本机只读 · Normal";
   lookup("resource").querySelector('[value="runs"]').hidden = !diagnostics;
+  lookup("runs-open").disabled = !diagnostics;
   if (!diagnostics) {
-    target.replaceChildren(node("p", "在可信终端运行 evernook watch <账本目录> --jobs，可查看全库任务计数和最近处理结果。", "section-note"));
+    lookup("queue-state").textContent = "未开启";
+    lookup("queue-hint").textContent = "需开启任务诊断";
+    target.replaceChildren(node("p", "本次观察未开启任务诊断。", "empty"),
+      node("p", "在本机终端重新打开观察台，可查看全库任务统计和梦境时间。", "section-note"),
+      node("code", "evernook watch <账本目录> --jobs", "command"));
     return;
   }
   const states = {completed:"完成", retry:"失败待重试", partial:"本批已处理", model_unconfigured:"未配置模型", no_evidence:"无可用证据"};
   const counts = node("div", null, "job-counts");
+  const jobs = diagnostics.jobs;
+  lookup("queue-state").textContent = jobs.retry ? jobs.retry + " 待重试" : jobs.leased ? jobs.leased + " 处理中" :
+    jobs.queued ? jobs.queued + " 待处理" : "空闲";
+  lookup("queue-hint").textContent = "查看任务状态";
   for (const [key, label] of Object.entries({queued:"待处理", leased:"处理中", retry:"等待重试", finished:"已完成"})) {
-    counts.append(node("span", label + " " + (diagnostics.jobs[key] || 0)));
+    const item = node("div");
+    item.append(node("strong", String(jobs[key] || 0)), node("span", label));
+    counts.append(item);
   }
-  target.replaceChildren(node("p", "全库统计含私密分区 · 每个任务仅保留最近一次结果", "section-note"), counts);
+  const schedule = node("p", null, "schedule");
+  schedule.append(node("span", "每日梦境"), node("strong", at == null ? "自动调度已关闭" : "本机时间 " + at));
+  target.replaceChildren(node("p", "全库任务 · 含私密分区", "section-note"), counts, schedule);
+  const history = node("details", null, "job-history");
+  history.open = Boolean(drawJobs.expanded);
+  history.addEventListener("toggle", () => { if (history.isConnected) drawJobs.expanded = history.open; });
+  history.append(node("summary", "最近任务结果（" + diagnostics.recent.length + "）"));
   for (const run of diagnostics.recent) {
     const row = node("div", null, "job-row");
     row.append(node("strong", (run.kind === "dream" ? "每日冥想" : "会话沉淀") + " · " + (states[run.state] || run.state)),
@@ -178,9 +214,10 @@ function drawJobs(diagnostics) {
       row.append(node("div", Object.entries(run.partitions).map(([tier, state]) =>
         (tier === "private" ? "Private" : "Normal") + " · " + (labels[state] || state)).join(" / "), "meta"));
     }
-    target.append(row);
+    history.append(row);
   }
-  if (!diagnostics.recent.length) target.append(node("p", "尚无任务执行结果。", "empty"));
+  if (diagnostics.recent.length) target.append(history);
+  else target.append(node("p", "尚无任务执行结果。", "empty"));
   target.append(explorer.link("查看逐次运行记录", {resource:"runs"}));
 }
 
@@ -192,7 +229,12 @@ function clearData(message) {
   lookup("signal").classList.remove("live");
   lookup("sync").textContent = "每 3 秒刷新";
   explorer.clear();
-  for (const id of ["activity", "distribution", "distribution-total", "reviews", "jobs", "trace-body", "trace-index"]) lookup(id).replaceChildren();
+  for (const id of ["today-open","pending-open","runs-open"]) lookup(id).disabled = true;
+  for (const id of ["today-count","pending-count","queue-state"]) lookup(id).textContent = "—";
+  lookup("resource").querySelector('[value="runs"]').hidden = true;
+  lookup("scope").textContent = "本机只读";
+  lookup("queue-hint").textContent = "查看任务状态";
+  for (const id of ["overview-date","week-total","activity", "distribution", "distribution-total", "reviews", "jobs", "trace-body", "trace-index"]) lookup(id).replaceChildren();
 }
 
 async function refresh() {
@@ -212,10 +254,13 @@ async function refresh() {
     if (request !== generation) return;
     const previous = data;
     data = next;
+    lookup("pending-count").textContent = String(next.pending_total);
+    lookup("pending-open").disabled = false;
     if (JSON.stringify(previous?.distribution) !== JSON.stringify(next.distribution)) drawDistribution(next.distribution);
     if (JSON.stringify(previous?.activity) !== JSON.stringify(next.activity)) drawActivity(next.activity);
     if (JSON.stringify(previous?.reviews) !== JSON.stringify(next.reviews)) drawReviews(next.reviews);
-    if (!previous || JSON.stringify(previous.diagnostics) !== JSON.stringify(next.diagnostics)) drawJobs(next.diagnostics);
+    if (!previous || previous.dream_at !== next.dream_at || JSON.stringify(previous.diagnostics) !== JSON.stringify(next.diagnostics))
+      drawJobs(next.diagnostics, next.dream_at);
     if (!lookup("records").hidden) await explorer.refresh(next.checkpoint);
     if (request !== generation) return;
     lookup("signal").textContent = "实时更新";

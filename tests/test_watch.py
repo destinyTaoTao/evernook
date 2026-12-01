@@ -12,6 +12,7 @@ from evernook.memory import Draft, Memory
 from evernook.meditation import Meditation
 from evernook.providers import ModelRouter, Provider
 from evernook.watch import snapshot, viewer_server
+from evernook import dream_schedule
 
 
 class WatchTests(TestCase):
@@ -27,6 +28,9 @@ class WatchTests(TestCase):
             self.assertEqual(blank[key], [])
         self.assertEqual([r["count"] for r in blank["activity"]], [0] * 7)
         self.assertNotIn("diagnostics", blank)
+        self.assertNotIn("dream_at", blank)
+        self.assertEqual(blank["pending_total"], 0)
+        self.assertEqual(snapshot(self.ledger, jobs=True)["dream_at"], "21:00")
         self.assertEqual(snapshot(self.ledger, jobs=True)["diagnostics"], {"jobs": {}, "recent": []})
         memory = Memory(self.ledger)
 
@@ -42,6 +46,7 @@ class WatchTests(TestCase):
         self.ledger.capture(self.writer, Event("demo", "private", "user", "仅本机 PVT", privacy=Privacy.PRIVATE))
         proposed = memory.propose(Draft("soul", "voice", "等待批准", (first,)))
         before = snapshot(self.ledger)
+        self.assertEqual(before["pending_total"], 1)
         self.assertEqual([row["id"] for row in before["memories"]], [item, fact])
         self.assertEqual(before["memories"][0]["sources"][0]["quote"], first.quote)
         self.assertNotIn(proposed, str(before))
@@ -54,6 +59,23 @@ class WatchTests(TestCase):
         after = snapshot(self.ledger)
         self.assertFalse(after["memories"])
         self.assertEqual([r["text"] for r in after["evidence"]], [first.quote])
+
+    def test_overview_pending_count_follows_visibility_and_schedule_is_privileged(self):
+        memory = Memory(self.ledger)
+        for privacy in (Privacy.NORMAL, Privacy.PRIVATE):
+            text = "合成画像建议"
+            key = self.ledger.capture(self.writer, Event("fixture", privacy.name, "user", text, privacy=privacy))
+            memory.propose(Draft("user", privacy.name, text, (EvidenceRef(key, 0, len(text), text),)))
+            if privacy == Privacy.NORMAL:
+                normal = key
+        self.assertEqual(snapshot(self.ledger, previews=False)["pending_total"], 1)
+        self.ledger.hide(normal)
+        self.assertEqual(snapshot(self.ledger, previews=False)["pending_total"], 0)
+        self.ledger.ensure_tables(dream_schedule.TABLE)
+        for at in ("02:15", None):
+            dream_schedule.set_time(self.ledger, at, datetime.now().astimezone())
+            self.assertEqual(snapshot(self.ledger, jobs=True)["dream_at"], at)
+            self.assertNotIn("dream_at", snapshot(self.ledger))
 
     def test_only_local_authenticated_reader_gets_snapshot(self):
         with viewer_server(self.ledger, "fixture-access") as server:
