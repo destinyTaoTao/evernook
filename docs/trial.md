@@ -23,6 +23,22 @@ if (!(Test-Path $memoryRoot)) { & $evernook init $memoryRoot }
 
 已有 rc2 至 rc5 试用环境先停止运行中的服务、观察和 MCP 进程，再用原虚拟环境和原账本路径执行以上安装。已有目录会跳过初始化，已有配对可继续使用。只使用本机功能时，安装命令可简化为 `& $python -m pip install $wheel`。若服务端口已占用，可换一个端口，并同步修改宿主配置。
 
+## 双击进入专用 dsh Web 会话
+
+使用 Windows、上节安装了 MCP 的试用虚拟环境、Node.js 和通过 npm 安装的 dsh 0.2.2-rc.5。为 dsh 配置可用的模型。保留上节安装的环境，先用 Ctrl+C 停止手动启动的试用服务。在仓库根目录的 PowerShell 执行一次：
+
+~~~powershell
+$trial = Join-Path $env:LOCALAPPDATA 'EverNookTrial'
+Copy-Item examples/dsh_trial.py,examples/dsh_trial_guard.mjs,examples/Open-Trial.cmd,examples/Capture-Session.cmd -Destination $trial
+& "$trial/venv/Scripts/python.exe" "$trial/dsh_trial.py" setup $trial
+~~~
+
+1. 双击试用目录里的 **Open-Trial.cmd**。它启动本机记忆服务和 dsh Web，浏览器会打开一个专用工作区。会话保存在 `trial-host/dsh`。Web 使用仅召回身份，桌面试用的模型工具只放行 EverNook 召回。
+2. 在这个 Web 会话中发一条消息，再打开 **Capture-Session.cmd**。按目录里的最后修改时间和会话 ID 选择本次会话，输入 `normal` 或 `private` 开始跟读。在任一步直接回车即可退出选择。首次同步从该会话第一轮开始，之后每轮完成时保存用户和助理原话。
+3. 先在采集窗口按 Ctrl+C 停止跟读，再在 Web 启动窗口按 Ctrl+C 结束服务。下次打开同一会话、选原隐私级别可补读。切换到其他会话，需要重新选择采集对象。
+
+Normal 原话可以按出机规则供其他云模型召回。Private 仅允许授权本机读取账本里的记录，当前 Web 对话仍会发送给 dsh 所配的提供方。此入口启动基础账本与词法召回；后台模型沉淀需要另行配置。服务默认占用环回端口 18764。若该端口被占用，可以分别从终端运行 `dsh_trial.py chat` 和 `dsh_trial.py capture`，两次使用同一试用目录及 `--port`。
+
 ## 打开实时观察页
 
 观察页的“系统概览”提供七日采集趋势、类型分布和沉淀复盘，可切换到“记忆与原话”核对明细。在下面的命令末尾加 `--jobs`，还可查看全库任务的逐次运行、重试和当前可见的输入及产出。
@@ -115,3 +131,5 @@ $question | & $evernook dsh-turn --dsh-entry $entry --port 18764 pilot turn-1
 自动化回归另覆盖部分写入后的重试、损坏压缩帧、拒收分叉、Private 隔离与撤回或删除后的重放。MCP 已验证两种输出格式的空结果及截断提示。真实模型的重复查询次数和两周真实使用体验仍待测量。
 
 在 Python 3.14.4 的独立环境先从 rc5 提交构建并安装 wheel，创建合成账本，再原地升级 rc6 wheel。旧配对可召回原文，重复写入返回原证据 ID。rc6 安装环境完整运行 74 项测试通过，严格类型检查覆盖 27 个源文件，32 个包文件与工作树逐字节一致。安装版也通过上述 Headless 两轮跟读与重放检查。
+
+随后用上述双击入口的启动程序、已安装的 rc6 wheel、Chrome 和本机模拟提供方验证了同一轮读写。另一身份先保存随机编号，模型按测试脚本调用 MCP，在工具结果中取得编号后作答。分别在会话选择和隐私选择处取消，账本都只有最初的证据；选择 Normal 后得到两条本轮问答，重新跟读仍是两条，另一身份可召回本轮用户原话。新增入口回归后完整测试共 76 项通过。
