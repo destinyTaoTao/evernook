@@ -96,6 +96,17 @@ article p { white-space:pre-wrap; overflow-wrap:anywhere; margin:5px 0 }
 .job-counts { display:flex; gap:7px 16px; flex-wrap:wrap; font-size:14px; margin:12px 0 }
 .job-row { font-size:14px }
 .empty { padding:12px 0; color:var(--muted) }
+.week button { padding:0; border:0; background:none }
+.week button:hover { background:#f1f0fb }
+#catalog-form { display:flex; flex-wrap:wrap; align-items:end; gap:12px; padding-bottom:18px; margin-bottom:18px; border-bottom:1px solid var(--line) }
+#catalog-form label { display:grid; gap:4px; font-size:13px; color:var(--muted) }
+#catalog-form input { width:10em; max-width:100%; font:inherit; color:var(--ink); border:1px solid #bec5d8; border-radius:4px; padding:5px }
+#catalog-form input[type=datetime-local] { width:auto }
+#catalog-form button,#catalog-next,#catalog-back { background:white; border:1px solid var(--line); border-radius:5px; padding:5px 12px }
+#catalog-form button { background:var(--violet); color:white }
+.record-link { background:transparent; color:var(--violet); padding:2px 0; border:0; text-decoration:underline; text-underline-offset:3px; font-size:14px; margin-right:10px }
+.trace-input .record-link { color:var(--source) }
+#catalog-results h3 { font-size:17px; margin:14px 0 6px }
 @media(max-width:760px) {
   .charts,.columns { grid-template-columns:1fr }
   .scope { flex-direction:column; align-items:flex-end; font-size:12px }

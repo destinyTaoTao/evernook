@@ -1,8 +1,8 @@
 """Durable, source-fenced micro and daily model jobs."""
 
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-import re
 import unicodedata
 import hashlib
 import sqlite3
@@ -13,6 +13,7 @@ from .ledger import Ledger
 from .memory import ACTION_KINDS, Draft, MAX_BASIS, Memory
 from .models import EvidenceRef, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
 from .providers import ModelRouter, model_preview
+from . import runs
 
 IDLE = timedelta(minutes=3)
 DIAGNOSTICS = {"job_outcomes": """CREATE TABLE IF NOT EXISTS job_outcomes(
@@ -78,7 +79,7 @@ def schedule_micro(db: sqlite3.Connection, entry: str, session: str, branch: str
 class Meditation:
     def __init__(self, ledger: Ledger, router: ModelRouter):
         self.ledger, self.memory, self.router = ledger, Memory(ledger), router
-        self.ledger.ensure_tables(DIAGNOSTICS)
+        self.ledger.ensure_tables(DIAGNOSTICS | runs.RUN_TABLES)
 
     def end_session(self, token: str, session: str, *, branch: str = "main") -> str:
         with self.ledger.transaction(write=True) as db:
@@ -113,10 +114,15 @@ class Meditation:
         return job
 
     @staticmethod
-    def _outcome(db: sqlite3.Connection, job: sqlite3.Row, state: str, accepted: int = 0,
-                 rejected: int = 0, error: str | None = None) -> None:
-        db.execute("""INSERT OR REPLACE INTO job_outcomes VALUES (?,?,?,?,?,?,?)""",
-                   (job["id"], state, timestamp(), job["cutoff"], accepted, rejected, error))
+    def _outcome(db: sqlite3.Connection, run: int, job: sqlite3.Row, state: str, outputs: Sequence[str] = (),
+                 conversion_rejected: int = 0, validation_rejected: int = 0, error: str | None = None,
+                 retry_at: str | None = None) -> None:
+        at = timestamp()
+        runs.finish(db, run, state, at, outputs, conversion_rejected, validation_rejected, error, retry_at)
+        if state != "stale":
+            db.execute("""INSERT OR REPLACE INTO job_outcomes VALUES (?,?,?,?,?,?,?)""",
+                       (job["id"], state, at, job["cutoff"], len(outputs), conversion_rejected + validation_rejected,
+                        runs.safe_error(error)))
 
     def status(self, token: str | None = None) -> dict[str, Any]:
         with self.ledger.transaction() as db:
@@ -134,6 +140,8 @@ class Meditation:
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='job_outcomes'").fetchone():
             recent = [dict(row) for row in db.execute("""SELECT j.kind,o.state,o.at,o.accepted,o.rejected,o.error
                 FROM job_outcomes o JOIN jobs j ON j.id=o.id ORDER BY o.at DESC LIMIT 10""")]
+            for item in recent:
+                item["error"] = runs.safe_error(item["error"])
         return {"jobs": counts, "recent": recent}
 
     def run_due(self) -> str:
@@ -146,9 +154,10 @@ class Meditation:
             if job is None:
                 return "idle"
             db.execute("UPDATE jobs SET lease=?,lease_until=? WHERE id=?", (lease, expires, job["id"]))
+            run = runs.start(db, job["id"], lease, now)
             sources = self._sources(db, job)
         drafts: list[tuple[Draft, frozenset[str]]] = []
-        rejected = 0
+        conversion_rejected = 0
         processed = False
         processed_ids: list[str] = []
         try:
@@ -157,8 +166,9 @@ class Meditation:
                 provider = self.router.selected(job["kind"], privacy)
                 if not batch or provider is None:
                     continue
-                with self.ledger.transaction() as db:
+                with self.ledger.transaction(write=True) as db:
                     if db.execute("SELECT lease FROM jobs WHERE id=?", (job["id"],)).fetchone()[0] != lease:
+                        self._outcome(db, run, job, "stale", conversion_rejected=conversion_rejected)
                         return "stale"
                     current = {row["id"] for row in self._sources(db, job)}
                     heads = db.execute("""SELECT * FROM memories m WHERE kind='fact' AND state='active'
@@ -175,6 +185,7 @@ class Meditation:
                     active_rows = [row for row in self.memory._current(db, "active", now, int(privacy))
                                    if row["privacy"] == int(privacy)][:12]
                     dependencies: set[str] = set()
+                    context_ids = []
                     facts, active = [], []
                     history = []
                     historical_sources: set[str] = set()
@@ -191,6 +202,7 @@ class Meditation:
                         if len(dependencies | linked) > MAX_BASIS - 24:
                             continue
                         dependencies.update(linked)
+                        context_ids.append(row["id"])
                         if row["kind"] == "fact":
                             facts.append({"id": row["id"], "slot": row["slot"], "text": row["body"]})
                         elif row["kind"] == "active":
@@ -210,19 +222,20 @@ class Meditation:
                         selected = [row for row in batch if row["id"] in current and row["id"] not in historical_sources][:14]
                         batch = [*selected, *older]
                         current.update(row["id"] for row in older)
-                ordered = batch if job["kind"] == "micro" else list(reversed(batch))
-                batch_inputs = [{"id": row["id"], "role": row["role"], "text": row["body"],
-                              "day": row["occurred"][:10]}
-                             for row in ordered if row["id"] in current][:24]
-                if not batch_inputs:
-                    continue
+                    ordered = batch if job["kind"] == "micro" else list(reversed(batch))
+                    batch_inputs = [{"id": row["id"], "role": row["role"], "text": row["body"],
+                                     "day": row["occurred"][:10]} for row in ordered if row["id"] in current][:24]
+                    if not batch_inputs:
+                        continue
+                    db.executemany("INSERT INTO run_inputs VALUES (?,?)", [(run, row["id"]) for row in batch_inputs])
+                    db.executemany("INSERT INTO run_memories VALUES (?,'context',?)", [(run, key) for key in context_ids])
                 output = self.router.summarize(job["kind"], privacy, batch_inputs, facts=facts, active=active, background=history)
                 processed = True
                 processed_ids.extend(row["id"] for row in batch_inputs)
                 basis = frozenset(dependencies | {row["id"] for row in batch_inputs})
                 converted = self._convert(job, privacy, batch_inputs, output, provider.remote,
                                           {fact["id"] for fact in facts})
-                rejected += len(output) - len(converted)
+                conversion_rejected += len(output) - len(converted)
                 drafts.extend((draft, basis) for draft in converted)
         except MemoryFailure as failure:
             with self.ledger.transaction(write=True) as db:
@@ -230,35 +243,38 @@ class Meditation:
                 updated = db.execute("UPDATE jobs SET failures=failures+1,retry=?,lease=NULL,lease_until=NULL "
                                      "WHERE id=? AND lease=? AND finished IS NULL", (next_retry, job["id"], lease))
                 if updated.rowcount:
-                    error = str(failure)
-                    self._outcome(db, job, "retry", rejected=rejected,
-                                  error=error if re.fullmatch(r"[a-z_]{1,48}", error) else "model_failed")
+                    self._outcome(db, run, job, "retry", conversion_rejected=conversion_rejected,
+                                  error=str(failure), retry_at=next_retry)
+                else:
+                    self._outcome(db, run, job, "stale", conversion_rejected=conversion_rejected)
             raise
         with self.ledger.transaction(write=True) as db:
             latest = db.execute("SELECT * FROM jobs WHERE id=?", (job["id"],)).fetchone()
             if latest["finished"] or latest["lease"] != lease:
+                self._outcome(db, run, job, "stale", conversion_rejected=conversion_rejected)
                 return "stale"
             if sources and not any(self.router.selected(job["kind"], Privacy(row["privacy"])) for row in sources):
                 # Keep the task for a future model configuration while allowing unrelated work.
                 retry = timestamp((datetime.now(UTC) + timedelta(hours=1)).isoformat())
                 db.execute("UPDATE jobs SET retry=?,lease=NULL,lease_until=NULL WHERE id=?", (retry, job["id"]))
-                self._outcome(db, job, "model_unconfigured")
+                self._outcome(db, run, job, "model_unconfigured", retry_at=retry)
                 return "model_unconfigured"
             if job["kind"] == "dream" and not processed:
                 retry = timestamp((datetime.now(UTC) + timedelta(minutes=15)).isoformat())
                 db.execute("UPDATE jobs SET retry=?,lease=NULL,lease_until=NULL WHERE id=?", (retry, job["id"]))
-                self._outcome(db, job, "no_evidence")
+                self._outcome(db, run, job, "no_evidence", retry_at=retry)
                 return "no_evidence"
-            accepted = 0
+            outputs = []
+            validation_rejected = 0
             batch_key = (_key("page", *processed_ids) if job["kind"] == "micro" else job["cutoff"])
             for index, (draft, basis) in enumerate(drafts):
                 try:
-                    self.memory._propose(db, draft, materialize=True,
-                                         draft_id=_key("memory", job["id"], batch_key, str(index)), basis=basis)
-                    accepted += 1
+                    memory_id = self.memory._propose(db, draft, materialize=True,
+                                    draft_id=_key("memory", job["id"], batch_key, str(index)), basis=basis)
+                    outputs.append(memory_id)
                 except MemoryFailure:
                     # Reject only the invalid claim. Source edits and competing proposals can change eligibility.
-                    rejected += 1
+                    validation_rejected += 1
             if job["kind"] == "micro":
                 db.executemany("""INSERT INTO micro_processed SELECT id FROM evidence WHERE id=?""",
                                [(key,) for key in processed_ids])
@@ -268,10 +284,11 @@ class Meditation:
                     next_page_retry = None if ready else timestamp((datetime.now(UTC) + timedelta(hours=1)).isoformat())
                     db.execute("UPDATE jobs SET lease=NULL,lease_until=NULL,retry=?,due=?,failures=0 WHERE id=?",
                                (next_page_retry, timestamp(), job["id"]))
-                    self._outcome(db, job, "partial", accepted, rejected)
+                    self._outcome(db, run, job, "partial", outputs, conversion_rejected, validation_rejected,
+                                  retry_at=next_page_retry)
                     return "partial"
             db.execute("UPDATE jobs SET finished=?,lease=NULL,lease_until=NULL WHERE id=?", (timestamp(), job["id"]))
-            self._outcome(db, job, "completed", accepted, rejected)
+            self._outcome(db, run, job, "completed", outputs, conversion_rejected, validation_rejected)
         return "completed"
 
     @staticmethod

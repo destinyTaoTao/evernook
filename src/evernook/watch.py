@@ -1,14 +1,19 @@
 """A local, read-only view of Normal evidence and current memory."""
 
 from datetime import UTC, datetime, time, timedelta
+from collections.abc import Callable
 from hmac import compare_digest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
+import json
 import secrets
 import sqlite3
 from typing import Any, cast
 import webbrowser
 
+from .browse import browse
+from .catalog import query, readable_memory
+from .changes import checkpoint
 from .ledger import Ledger
 from .memory import Memory
 from .meditation import Meditation
@@ -16,7 +21,7 @@ from .models import MemoryFailure, encode, timestamp
 
 
 def _quotes(db: sqlite3.Connection, memory_id: str) -> list[dict[str, Any]]:
-    refs = db.execute("""SELECT e.entry,e.role,e.occurred,
+    refs = db.execute("""SELECT e.id,e.entry,e.role,e.occurred,
                          substr(e.body,r.start+1,min(360,r.end-r.start)) AS quote,
                          (r.end-r.start)>360 AS clipped
                          FROM refs r JOIN evidence e ON e.id=r.evidence
@@ -36,54 +41,83 @@ def _activity(db: sqlite3.Connection, now: str) -> list[dict[str, Any]]:
     return [{"day": day.isoformat(), "count": counts.get(day.isoformat(), 0)} for day in days]
 
 
-def snapshot(ledger: Ledger, *, jobs: bool = False) -> dict[str, Any]:
+def snapshot(ledger: Ledger, *, jobs: bool = False, previews: bool = True,
+             distribution: Callable[[sqlite3.Connection], dict[str, Any]] | None = None) -> dict[str, Any]:
     now = timestamp()
     items = []
     with ledger.transaction() as db:
         db.execute("PRAGMA query_only=ON")
         # All layers, including their quotes, share a single read transaction.
-        current = [row for kind in ("soul", "user", "active", "care", "episode", "experience", "insight")
-                   for row in Memory._current(db, kind, now, 0)]
-        slots = db.execute("""SELECT slot FROM memories WHERE kind='fact' AND state='active' AND privacy=0
-                              GROUP BY slot ORDER BY max(seq) DESC LIMIT 40""")
-        for slot in slots:
-            fact = Memory._fact(db, slot[0], now, now, 0)
-            if fact is not None and fact["action"] not in {"dispute", "retract"} and (
-                    fact["expires"] is None or fact["expires"] > now):
-                current.append(fact)
-        for row in sorted(current, key=lambda item: item["seq"], reverse=True):
-            items.append({"id": row["id"], "kind": row["kind"], "text": row["body"],
-                          "decided": row["decided"], "sources": _quotes(db, row["id"])})
+        if previews:
+            current = [row for kind in ("soul", "user", "active", "care", "episode", "experience", "insight")
+                       for row in Memory._current(db, kind, now, 0)]
+            slots = db.execute("""SELECT slot FROM memories WHERE kind='fact' AND state='active' AND privacy=0
+                                  GROUP BY slot ORDER BY max(seq) DESC LIMIT 40""")
+            for slot in slots:
+                fact = Memory._fact(db, slot[0], now, now, 0)
+                if fact is not None and fact["action"] not in {"dispute", "retract"} and (
+                        fact["expires"] is None or fact["expires"] > now):
+                    current.append(fact)
+            for row in sorted(current, key=lambda item: item["seq"], reverse=True):
+                if readable_memory(db, 0, row["id"]) is None:
+                    continue
+                items.append({"id": row["id"], "kind": row["kind"], "text": row["body"],
+                              "decided": row["decided"], "sources": _quotes(db, row["id"])})
+
         # Model-produced drafts have a persisted input basis. Owner edits and direct proposals do not.
         reviews = []
         candidates = db.execute("""SELECT m.* FROM memories m WHERE m.state='active' AND m.privacy=0
                                    AND EXISTS (SELECT 1 FROM memory_basis b WHERE b.memory=m.id)
                                    ORDER BY m.seq DESC LIMIT 60""")
         for row in candidates:
-            if Memory._visible(db, row, 0):
+            if readable_memory(db, 0, row["id"]) is not None:
                 reviews.append({"id": row["id"], "kind": row["kind"], "text": row["body"],
                                 "created": row["known"], "decided": row["decided"], "confirmed": bool(row["approval"]),
                                 "sources": _quotes(db, row["id"])})
                 if len(reviews) == 10:
                     break
-        recent = db.execute("""SELECT e.entry,e.role,e.occurred,substr(e.body,1,600) AS text,
-                               length(e.body)>600 AS clipped FROM evidence e
-                               WHERE e.privacy=0 AND e.hidden=0 AND NOT EXISTS (
-                                 SELECT 1 FROM approval_intents a WHERE a.evidence=e.id)
-                               ORDER BY e.recorded DESC,e.rowid DESC LIMIT 30""")
-        result: dict[str, Any] = {"memories": items, "evidence": [dict(row) for row in recent],
-                                  "activity": _activity(db, now), "reviews": reviews}
+        if previews:
+            recent = db.execute("""SELECT e.entry,e.role,e.occurred,substr(e.body,1,600) AS text,
+                                   length(e.body)>600 AS clipped FROM evidence e
+                                   WHERE e.privacy=0 AND e.hidden=0 AND NOT EXISTS (
+                                     SELECT 1 FROM approval_intents a WHERE a.evidence=e.id)
+                                   ORDER BY e.recorded DESC,e.rowid DESC LIMIT 30""")
+            originals = [dict(row) for row in recent]
+        result: dict[str, Any] = {
+            "activity": _activity(db, now), "reviews": reviews,
+            "distribution": distribution(db) if distribution else query(db, 0, "distribution")}
+        if previews:
+            result.update(memories=items, evidence=originals)
+        else:
+            result["checkpoint"] = checkpoint(db, 0)
         if jobs:
             result["diagnostics"] = Meditation.job_status(db)
         return result
 
 
 ASSETS = {"/": ("index.html", "text/html"), "/watch.js": ("watch.js", "text/javascript"),
+          "/explorer.js": ("explorer.js", "text/javascript"),
           "/watch.css": ("watch.css", "text/css")}
 
 
 def viewer_server(ledger: Ledger, access: str, *, jobs: bool = False) -> ThreadingHTTPServer:
+    cached: tuple[str, dict[str, Any]] | None = None
+
+    def counts(db: sqlite3.Connection) -> dict[str, Any]:
+        nonlocal cached
+        stamp = checkpoint(db, 0)
+        previous = cached
+        if previous and previous[0] == stamp:
+            return previous[1]
+        values = query(db, 0, "distribution")
+        cached = (stamp, values)
+        return values
+
     class Handler(BaseHTTPRequestHandler):
+        def setup(self) -> None:
+            self.request.settimeout(10)
+            super().setup()
+
         def log_message(self, format: str, *args: Any) -> None:
             pass
 
@@ -99,28 +133,66 @@ def viewer_server(ledger: Ledger, access: str, *, jobs: bool = False) -> Threadi
             self.end_headers()
             self.wfile.write(body)
 
-        def do_GET(self) -> None:
+        def _local(self) -> bool:
             host = "127.0.0.1:" + str(cast(tuple[str, int], self.server.server_address)[1])
             if self.headers.get("Host") != host or self.headers.get("Origin") not in (None, "http://" + host):
                 self._send(403)
+                return False
+            return True
+
+        def _authorized(self) -> bool:
+            auth = self.headers.get("Authorization", "")
+            if auth.isascii() and compare_digest(auth, "Bearer " + access):
+                return True
+            self._send(403)
+            return False
+
+        def do_GET(self) -> None:
+            if not self._local():
                 return
             if self.path in ASSETS:
                 name, mime = ASSETS[self.path]
                 self._send(200, files("evernook").joinpath("web", name).read_bytes(), mime)
                 return
-            if self.path != "/snapshot":
+            if self.path not in {"/overview", "/snapshot"}:
                 self._send(404)
                 return
-            auth = self.headers.get("Authorization", "")
-            if not auth.isascii() or not compare_digest(auth, "Bearer " + access):
-                self._send(403)
+            if not self._authorized():
                 return
             try:
-                body = encode(snapshot(ledger, jobs=jobs)).encode()
+                body = encode(snapshot(ledger, jobs=jobs, previews=self.path == "/snapshot", distribution=counts)).encode()
             except (MemoryFailure, OSError, sqlite3.Error):
                 self._send(503)
                 return
             self._send(200, body, "application/json")
+
+        def do_POST(self) -> None:
+            if not self._local() or not self._authorized():
+                return
+            if self.path != "/query":
+                self._send(404)
+                return
+            try:
+                if (self.headers.get_content_type() != "application/json" or self.headers.get("Transfer-Encoding")
+                        or len(self.headers.get_all("Content-Length") or []) != 1):
+                    raise MemoryFailure("invalid_request")
+                length = int(self.headers["Content-Length"])
+                if not 0 < length <= 16 * 1024:
+                    raise MemoryFailure("invalid_request")
+                args = json.loads(self.rfile.read(length))
+                if not isinstance(args, dict):
+                    raise MemoryFailure("invalid_request")
+                with ledger.transaction() as db:
+                    db.execute("PRAGMA query_only=ON")
+                    result = browse(db, 0, jobs, args)
+                self._send(200, encode(result).encode(), "application/json")
+            except MemoryFailure as error:
+                status = 403 if str(error) == "permission_denied" else 400
+                self._send(status, encode({"error": str(error)}).encode(), "application/json")
+            except (ValueError, OverflowError, RecursionError):
+                self._send(400)
+            except (OSError, sqlite3.Error):
+                self._send(503)
 
     return ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 

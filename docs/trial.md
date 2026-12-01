@@ -1,15 +1,15 @@
-# EverNook 0.2.0rc4 试用
+# EverNook 0.2.0rc5 试用
 
-rc4 包含本机实时观察页、可信终端提案收件箱和 dsh Web 紧凑召回。基础安装即可查看账本与原话；dsh Web 需要 MCP 可选依赖。
+rc5 包含本机实时观察页、可信终端提案收件箱和 dsh Web 紧凑召回。基础安装即可查看账本与原话；dsh Web 需要 MCP 可选依赖。
 
 ## 安装并启动本机服务
 
-在 PowerShell 7 中确认 `python --version` 输出 3.14.x。把 rc4 wheel、`SHA256SUMS` 和 `dsh-recall.yml` 放在同一目录。从该目录运行以下命令。首次安装会获取 Python 依赖，随后观察页可离线使用。
+在 PowerShell 7 中确认 `python --version` 输出 3.14.x。把 rc5 wheel、`SHA256SUMS` 和 `dsh-recall.yml` 放在同一目录。从该目录运行以下命令。首次安装会获取 Python 依赖，随后观察页可离线使用。
 
 ~~~powershell
 $trial = Join-Path $env:LOCALAPPDATA 'EverNookTrial'
 $memoryRoot = Join-Path $trial 'memory'
-$wheel = 'evernook-0.2.0rc4-py3-none-any.whl'
+$wheel = 'evernook-0.2.0rc5-py3-none-any.whl'
 $actual = (Get-FileHash -LiteralPath $wheel -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
 if ((Get-Content -LiteralPath SHA256SUMS -ErrorAction Stop) -cnotcontains "$actual  $wheel") { throw 'wheel 校验失败' }
 $python = Join-Path $trial 'venv/Scripts/python.exe'
@@ -21,11 +21,11 @@ if (!(Test-Path $memoryRoot)) { & $evernook init $memoryRoot }
 & $evernook serve $memoryRoot --port 18764
 ~~~
 
-已有 rc2 或 rc3 试用环境先停止运行中的服务、观察和 MCP 进程，再用原虚拟环境和原账本路径执行以上安装。已有目录会跳过初始化，已有配对可继续使用。只使用本机功能时，安装命令可简化为 `& $python -m pip install $wheel`。若服务端口已占用，可换一个端口，并同步修改宿主配置。
+已有 rc2、rc3 或 rc4 试用环境先停止运行中的服务、观察和 MCP 进程，再用原虚拟环境和原账本路径执行以上安装。已有目录会跳过初始化，已有配对可继续使用。只使用本机功能时，安装命令可简化为 `& $python -m pip install $wheel`。若服务端口已占用，可换一个端口，并同步修改宿主配置。
 
 ## 打开实时观察页
 
-rc4 的“系统概览”提供七日采集趋势、类型分布和沉淀复盘，可切换到“记忆与原话”核对明细。在下面的命令末尾加 `--jobs`，还可查看全库任务的最近处理结果和重试状态。
+rc5 的“系统概览”提供七日采集趋势、类型分布和沉淀复盘，可切换到“记忆与原话”核对明细。在下面的命令末尾加 `--jobs`，还可查看全库任务的逐次运行、重试和当前可见的输入及产出。
 
 在另一终端运行以下命令，浏览器会打开同一账本。观察页在每次刷新时一起读取生效记忆和最近原话。可保持页面打开，继续下一节写入合成记录并观察变化。Ctrl+C 关闭观察页进程。
 
@@ -76,6 +76,10 @@ $question | & $evernook dsh-turn --dsh-entry $entry --port 18764 pilot turn-1
 退出试用时，用 Ctrl+C 停止服务，在试用终端执行 `Remove-Item Env:EVERNOOK_TOKEN`。运行目录中有原始记录，保留备份后可自行处置。
 
 ## 候选验证记录
+
+- rc5 在 Windows 的独立 Python 3.14 环境从 rc4 wheel 升级，71 项测试通过，严格类型检查覆盖 26 个源文件，`pip check` 通过。核对了安装包的 31 个项目文件与构建源码。用 rc4 创建的合成账本在升级后可读。
+- Chrome 在安装后的 rc5 上从图表翻查 50 条可见原话和 49 条当前记忆，核对原话全文、反向关联以及从运行到产出的链接。保持详情打开并撤回来源后，页面清除了原文；390 像素宽度下未发现横向溢出。独立的 Web 与加密 RPC 读取端以各自的游标补读同一批新增、撤回与物理删除，核对最终集合一致。
+- 在有 5,000 条当前情景、每条有一条原文引用的本机合成库，`limit=1` 的首、次页各执行 3 条 SQL。30 次同事务热读的首、次页 p95 分别为 21.44 ms 和 9.17 ms。该数据是目录查询的局部测量。
 
 - rc4 在独立 Windows 环境安装 wheel 后通过 48 项测试，严格类型检查覆盖 22 个源文件。用隔离的合成账本在 Chrome 核对了七日采集数量、按类型进入明细、展开沉淀引文和全库任务诊断。页面打开期间撤回来源后，对应计数和复盘随刷新更新。另核对了 390 像素宽度的布局和离线示例的交互。本轮沉淀使用可重复的模型输出样本。
 

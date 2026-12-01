@@ -122,8 +122,7 @@ class Memory:
                 if not Memory._literal_action(db, row["id"], row["action"], row["body"]):
                     return False
             now = timestamp()
-            for dep in db.execute("""SELECT d.fact,m.slot FROM action_facts d LEFT JOIN memories m ON m.id=d.fact
-                                    WHERE d.item=?""", (row["id"],)):
+            for dep in Memory._fact_dependencies(db, row):
                 current = Memory._fact(db, dep["slot"], now, now, ceiling) if dep["slot"] else None
                 if current is None or current["id"] != dep["fact"] or current["action"] in {"retract", "dispute"}:
                     return False
@@ -136,6 +135,18 @@ class Memory:
             UNION ALL SELECT 1 FROM evidence WHERE id=? AND (hidden=1 OR privacy>? OR id=?) LIMIT 1""",
             (row["id"], ceiling, exclude_evidence, row["id"], ceiling, exclude_evidence,
              row["approval"], ceiling, exclude_evidence)).fetchone() is None
+
+    @staticmethod
+    def _fact_dependencies(db: sqlite3.Connection, row: sqlite3.Row) -> sqlite3.Cursor:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='action_facts'").fetchone():
+            return db.execute("""SELECT d.fact,m.slot FROM action_facts d LEFT JOIN memories m ON m.id=d.fact
+                                 WHERE d.item=? ORDER BY d.fact""", (row["id"],))
+        # Read-only consumers can open a ledger before Memory has backfilled action_facts.
+        # Reproduce the same citation overlap join used by _link_citations during upgrade.
+        return db.execute("""SELECT DISTINCT f.id AS fact,f.slot FROM refs ar
+            JOIN refs fr ON fr.evidence=ar.evidence AND ar.start<fr.end AND fr.start<ar.end
+            JOIN memories f ON f.id=fr.memory WHERE ar.memory=? AND f.kind='fact'
+            AND f.state='active' AND f.privacy<=? ORDER BY f.id""", (row["id"], row["privacy"]))
 
     @staticmethod
     def _literal_action(db: sqlite3.Connection, item: str, action: str, text: str) -> bool:
@@ -376,12 +387,16 @@ class Memory:
         blocked = {row["slot"]: row["cutoff"] for row in db.execute(
             "SELECT slot,cutoff FROM memory_blocks WHERE kind=?", (kind,))}
         return [r for r in rows if r["body"] and r["action"] != "close" and r["seq"] > blocked.get(r["slot"], 0)
-                and Memory._visible(db, r, ceiling, exclude_evidence) and (kind != "user" or not db.execute(
+                and Memory._visible(db, r, ceiling, exclude_evidence) and Memory._uncontested(db, r, ceiling)]
+
+    @staticmethod
+    def _uncontested(db: sqlite3.Connection, r: sqlite3.Row, ceiling: int) -> bool:
+        return r["kind"] != "user" or not db.execute(
             """SELECT 1 FROM memories WHERE kind='user' AND slot=? AND state='pending' AND base=?
             AND body<>? AND privacy<=? AND NOT EXISTS (
                 SELECT 1 FROM refs x JOIN evidence e ON e.id=x.evidence WHERE x.memory=memories.id AND e.hidden=1
                 UNION ALL SELECT 1 FROM memory_basis x JOIN evidence e ON e.id=x.evidence WHERE x.memory=memories.id AND e.hidden=1
-            ) LIMIT 1""", (r["slot"], r["id"], r["body"], ceiling)).fetchone())]
+            ) LIMIT 1""", (r["slot"], r["id"], r["body"], ceiling)).fetchone()
 
     def context(self, token: str, query: str, *, budget: int = DEFAULT_BUDGET, deep: bool = False,
                 vector_ids: Sequence[str] = (), egress: bool = False,

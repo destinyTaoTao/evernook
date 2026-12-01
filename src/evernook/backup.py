@@ -91,6 +91,9 @@ def restore(snapshot: Path, root: Path, passphrase: str) -> Ledger:
                 raise MemoryFailure("invalid_snapshot")
             db.execute("PRAGMA journal_mode=DELETE")
             db.execute("DELETE FROM clients")
+            # A restored snapshot forks the journal, even when its sequence numbers still match.
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='catalog_generation'").fetchone():
+                db.execute("UPDATE catalog_generation SET key=randomblob(32)")
             db.commit()
             db.execute("PRAGMA journal_mode=WAL")
         scratch.replace(root / DATABASE)

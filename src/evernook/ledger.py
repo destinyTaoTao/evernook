@@ -14,6 +14,7 @@ import sqlite3
 from typing import Any
 from uuid import uuid4
 
+from . import changes
 from .lexical import index_terms
 from .models import Event, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
 from .platform.paths import external, provision_private_directory, verify_private_directory
@@ -21,7 +22,7 @@ from .safety import credential_signal, stream_safe_prefix
 from .wire import shared_key
 
 LIMIT = 64 * 1024
-SCOPES = frozenset({"capture", "recall", "private", "confirm", "private_confirm"})
+SCOPES = frozenset({"capture", "recall", "private", "confirm", "private_confirm", "browse", "browse_jobs"})
 DATABASE = "evernook.sqlite3"
 
 
@@ -39,8 +40,13 @@ class Ledger:
                         or db.execute("PRAGMA application_id").fetchone()[0] != 0x45564e4b or row is None):
                     raise MemoryFailure("unsupported_layout")
                 self.identity = str(row[0])
+                catalog_ready = db.execute("""SELECT count(*) FROM sqlite_master WHERE name IN
+                    ('catalog_generation','catalog_memory_order')""").fetchone()[0] == 2
             except sqlite3.DatabaseError:
                 raise MemoryFailure("unsupported_layout") from None
+        if not catalog_ready:
+            with self.transaction(write=True) as db:
+                changes.install(db)
 
     def ensure_tables(self, tables: dict[str, str]) -> None:
         with self.transaction() as db:
@@ -85,7 +91,11 @@ class Ledger:
         identifier(entry)
         if not scopes or not scopes <= SCOPES:
             raise MemoryFailure("invalid_scopes")
-        if "private" in scopes and "recall" not in scopes:
+        if "private" in scopes and not scopes & {"recall", "browse"}:
+            raise MemoryFailure("invalid_scopes")
+        if "browse_jobs" in scopes and "browse" not in scopes:
+            raise MemoryFailure("invalid_scopes")
+        if "browse" in scopes and not scopes <= {"browse", "private", "browse_jobs"}:
             raise MemoryFailure("invalid_scopes")
         if scopes & {"confirm", "private_confirm"} and scopes not in ({"confirm"}, {"private_confirm"}):
             raise MemoryFailure("confirmation_identity_required")

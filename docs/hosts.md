@@ -20,8 +20,47 @@ EverNook 服务在固定环回地址上运行。每个宿主使用独立令牌�
 | fact | slot，可选 valid_at、known_at | recall |
 | proposal.list | 无 | 独立 confirm。私密提案使用独立 private_confirm |
 | proposal.decide | memory_id、approval_id，可选 accept | 独立 confirm。私密提案使用独立 private_confirm |
+| browse | resource 与该资源的筛选、游标或 ID | 独立 browse，可附加 private、browse_jobs |
 
 session 和 source 使用宿主稳定 ID。跨运行重试时保留 branch 和原始参数。occurred_at 是带时区 ISO 8601。未填写时保存时间用作发生时间。privacy 为 0（Normal）、1（Private）或 2（Secret）。Secret 默认拒收，须先在可信本机初始化保险库。宿主已保存本轮问题时，可将其回执 ID 作为 exclude_evidence。上下文跳过这条原文和依赖它的派生记忆，版本、确认与撤回仍按当前账本状态判断。
+
+### 账本浏览与同步
+
+在可信终端以 `evernook pair $memoryRoot dashboard browse` 为本机服务分配专用身份。附加 `private` 可读取授权的 Private 原话与记忆；附加 `browse_jobs` 可查看覆盖全库的运行统计。批量浏览凭据独立于采集、召回和审批身份，不交给模型。Secret 正文仍须在本机终端按次解封。浏览授权包括读取该层的待确认和已拒绝条目；决定提案需要另一身份。
+
+| resource | 可查询的内容 |
+| --- | --- |
+| sessions、evidence | 完整的可见会话目录和原话；按 entry、session、branch、since、until 筛选。时间是接收时间，闭区间；evidence 还接受本机日期 day，与 since/until 互斥。确认回执单独处理。 |
+| memories、distribution | 按 kind、入口、会话、分支或生成时间筛选。memories 的 state 可选 current（默认）、historical、adopted、pending、rejected、all。distribution 给出同范围内所有生效记忆的总数和各类数量。 |
+| evidence_detail、memory_detail | 以 id 取原话全文或记忆详情。直接引文有证据 ID 与字符起止位置；basis 是模型生成时用到的可见输入，可能多于直接引文。 |
+| related、fact_versions、fact_dependencies | 用原话 id 反查关联记忆；用 slot 查看同一事实历次版本；用记忆 id 翻查所依赖的事实版本。 |
+| changes | 携带上次 next_cursor 读取新增、移除和派生视图失效。limit 为 1–100。 |
+| runs | 需要 browse_jobs。支持 kind、state、run_id、cursor，limit 为 1–25。返回开始、结果、重试时间，转换和校验阶段丢弃数量，以及当前可见的输入、上下文和产出 ID。输入关联记录本次调用所选材料。提供方超时等情况下无法据此判断远端是否已收到材料。尚未提交结果时计数为空。 |
+
+普通目录列表支持 `limit`（默认 25，最大 50）和 `cursor`，返回 `items`、`total`、`next_cursor`。下一页使用相同的资源与筛选，仅替换游标。每页读取时重新核验权限和可见性，列表显示预览，完整正文通过详情取回。普通 Web 的 `POST /query` 使用本次观察链接的授权，只展示 Normal 内容；长期接入使用配对后的 RPC。
+
+~~~python
+import os
+from evernook.service import Client
+
+db = Client(8764, os.environ["EVERNOOK_TOKEN"])
+page = db.call("browse", resource="evidence", limit=25)
+start = page["checkpoint"]
+while True:
+    for item in page["items"]:
+        print(item["id"], item["session"])
+    if page["next_cursor"] is None:
+        break
+    page = db.call("browse", resource="evidence", limit=25, cursor=page["next_cursor"])
+delta = db.call("browse", resource="changes", cursor=start)
+~~~
+
+**维护本地副本时：**
+
+1. 先用第一张目录页的 `checkpoint` 作为同步起点，再翻完整个授权范围。把初扫结果暂存，按 ID 去重。分页之间允许有写入，始终用最早的起点补读变化。旧账本在首次打开时事务性添加日志表和索引，升级前已有内容须从目录初扫取得。
+2. 顺序拉取 `changes` 直到 `has_more=false`。evidence/upsert 表示重新取详情，若返回 `item_unavailable` 就移除；evidence/remove 直接移除。事件内容不带正文。收到 `refresh_memories=true` 时，重新读取所缓存的记忆、关系、会话和统计，用新集合替换旧集合，才能清理未被直接引用的依赖撤回。越过生效或到期时刻也可能使此标记为真，此时 items 可为空。
+3. 将本地修改、待重建标记与 `next_cursor` 一起持久化，重启后从该游标继续。重建期间仍从已处理游标补读，避免跳过并发写入。恢复到新账本或更换隐私范围后，旧游标会返回 `invalid_cursor`；丢弃旧副本并重新初扫。失去浏览权限应停止展示缓存。
+4. 运行历史用独立的 `runs` 查询同步。重新上线先倒序翻到已处理的最大运行 ID，合并新尝试，再按 `run_id` 复查 `finalized=false` 的尝试。即使状态已显示 `interrupted`，结果时间为空仍表示尚无提交结果，租约失效的工作进程可能稍后提交完成或被替代。即使没有新增记忆，失败结果仍可从这里查到；若缓存了运行的输入或产出链接，应在记忆失效时重新核对。历史开始时间见 `recorded_since`，旧版只保存的最后结果不会被推算成逐次记录。
 
 ### dsh Headless 文本试用
 
@@ -37,7 +76,7 @@ $env:EVERNOOK_TOKEN = (evernook pair $memoryRoot dsh-pilot capture recall | Conv
 
 ### 在 dsh Web 对话中按需召回
 
-按[试用说明](trial.md)安装 rc4 wheel 和 MCP 可选依赖，启动 EverNook 服务。dsh 0.2.2-rc.5 的 Web profile 可以通过 stdio MCP 加载 `mcp__evernook__recall`。在可信 PowerShell 中为它创建仅召回身份，把令牌写入已初始化的 owner-only 账本目录：
+按[试用说明](trial.md)安装 rc5 wheel 和 MCP 可选依赖，启动 EverNook 服务。dsh 0.2.2-rc.5 的 Web profile 可以通过 stdio MCP 加载 `mcp__evernook__recall`。在可信 PowerShell 中为它创建仅召回身份，把令牌写入已初始化的 owner-only 账本目录：
 
 ~~~powershell
 $pair = evernook pair $memoryRoot dsh-web-read recall | ConvertFrom-Json
@@ -110,6 +149,6 @@ print(bundle["evidence"])
 
 ## 用户确认
 
-安装 rc4 后，在可信本机终端运行 `evernook inbox <账本目录>`，可按顺序查看本次打开时已有的待审提案。终端同时显示摘要、隐私级别、时间和被引用的整条原话。输入 `y` 同意、`n` 拒绝、回车跳过或 `q` 退出。每个决定单独保存；审查期间来源被撤回或版本已变化时，该项不会获批。对夹杂闲聊或带条件的事项，模型可给出简短提案，可信人员核对原话后决定。
+安装 rc5 后，在可信本机终端运行 `evernook inbox <账本目录>`，可按顺序查看本次打开时已有的待审提案。终端同时显示摘要、隐私级别、时间和被引用的整条原话。输入 `y` 同意、`n` 拒绝、回车跳过或 `q` 退出。每个决定单独保存；审查期间来源被撤回或版本已变化时，该项不会获批。对夹杂闲聊或带条件的事项，模型可给出简短提案，可信人员核对原话后决定。
 
 可信交互层应向用户展示具体提案和此刻的依据。保存当前用户的明确确认消息，将 proposal 绑定到展示的提案 ID，并按意图设置 approve。随后使用独立 confirm 凭据提交同一个提案 ID、确认事件 ID 与同一批准值。一个确认只能绑定一条提案。confirm 凭据只进可信交互或维护终端。自动模型、MCP 和普通会话身份不得读取或持有。缺少独立可信交互凭据时，可在本机终端运行 evernook review <账本目录> <提案 ID>。核心人设和画像也可从可信本机编辑 Markdown 的用户设定区。

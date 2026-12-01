@@ -1,0 +1,355 @@
+"""Read-only catalog projections. All queries share their caller's authorized transaction."""
+
+import base64
+import binascii
+from collections.abc import Callable, Iterator
+from functools import lru_cache
+import json
+import sqlite3
+from typing import Any
+
+from .memory import ACTION_KINDS, KINDS, Memory, _explicit_action
+from .models import MemoryFailure, encode, timestamp
+
+PAGE = {"limit", "cursor"}
+SCOPE = {"entry", "session", "branch", "since", "until"}
+ARGS = {
+    "sessions": PAGE | SCOPE, "evidence": PAGE | SCOPE, "evidence_detail": {"id"},
+    "memories": PAGE | SCOPE | {"state", "kind"}, "memory_detail": {"id"},
+    "fact_dependencies": PAGE | {"id"}, "distribution": SCOPE | {"kind"}, "fact_versions": PAGE | {"slot"}, "related": PAGE | {"id"},
+}
+STATES = {"all", "current", "historical", "adopted", "pending", "rejected"}
+DIALOGUE = """e.hidden=0 AND e.privacy<=? AND NOT EXISTS
+    (SELECT 1 FROM approval_intents a WHERE a.evidence=e.id)"""
+EV_FIELDS = "e.id,e.entry,e.session,e.branch,e.source,e.role,e.occurred AS occurred_at,e.recorded AS recorded_at,e.privacy"
+# A draft can quote the confirmation message, including IDs or text about an otherwise hidden proposal.
+NO_RECEIPTS = """NOT EXISTS (SELECT 1 FROM refs r JOIN approval_intents a ON a.evidence=r.evidence WHERE r.memory=m.id)"""
+
+
+def _pack(key: tuple[str, ...]) -> str:
+    return base64.urlsafe_b64encode(encode(key).encode()).decode().rstrip("=")
+
+
+def _page_args(args: dict[str, Any], size: int) -> tuple[int, tuple[str, ...] | None]:
+    limit = args.get("limit", 25)
+    if type(limit) is not int or not 1 <= limit <= 50:
+        raise MemoryFailure("invalid_limit")
+    raw = args.get("cursor")
+    if raw is None:
+        return limit, None
+    if not isinstance(raw, str) or not 1 <= len(raw) <= 1024:
+        raise MemoryFailure("invalid_cursor")
+    try:
+        key = json.loads(base64.b64decode(raw + "=" * (-len(raw) % 4), altchars=b"-_", validate=True))
+    except (ValueError, UnicodeError, binascii.Error, RecursionError):
+        raise MemoryFailure("invalid_cursor") from None
+    if type(key) is not list or len(key) != size or any(type(x) is not str or not x.isascii() or not 1 <= len(x) <= 160 for x in key):
+        raise MemoryFailure("invalid_cursor")
+    return limit, tuple(key)
+
+
+def _scope(args: dict[str, Any], *, time: str) -> tuple[list[str], list[str]]:
+    conditions, values = [], []
+    for name, comparison in (("since", ">="), ("until", "<=")):
+        if name in args:
+            conditions.append(f"{time}{comparison}?")
+            values.append(args[name])
+    return conditions, values
+
+
+def _origin(args: dict[str, Any]) -> tuple[list[str], list[str]]:
+    keys = [key for key in ("entry", "session", "branch") if key in args]
+    return [f"e.{key}=?" for key in keys], [args[key] for key in keys]
+
+
+def _evidence(db: sqlite3.Connection, ceiling: int, resource: str, args: dict[str, Any]) -> dict[str, Any]:
+    origin, ids = _origin(args)
+    times, dates = _scope(args, time="e.recorded")
+    where = " AND ".join([DIALOGUE, *origin, *times])
+    params: list[Any] = [ceiling, *ids, *dates]
+    if resource == "evidence_detail":
+        row = db.execute(f"SELECT {EV_FIELDS},e.body AS text,0 AS clipped FROM evidence e WHERE {where} AND e.id=?",
+                         [*params, args["id"]]).fetchone()
+        if row is None:
+            raise MemoryFailure("item_unavailable")
+        return dict(row)
+
+    sessions = resource == "sessions"
+    limit, cursor = _page_args(args, 3 if sessions else 2)
+    keys: tuple[str, ...]
+    if sessions:
+        projection = f"""SELECT e.entry,e.session,e.branch,count(*) AS count,min(e.recorded) AS first_at,
+            max(e.recorded) AS last_at FROM evidence e WHERE {where} GROUP BY e.entry,e.session,e.branch"""
+        order = "entry,session,branch"
+        boundary = "(entry,session,branch)>(?,?,?)"
+        keys = ("entry", "session", "branch")
+    else:
+        projection = f"""SELECT {EV_FIELDS},substr(e.body,1,600) AS text,length(e.body)>600 AS clipped
+                         FROM evidence e WHERE {where}"""
+        order = "recorded_at DESC,id DESC"
+        boundary = "(recorded_at,id)<(?,?)"
+        keys = ("recorded_at", "id")
+    total = db.execute(f"SELECT count(*) FROM ({projection})", params).fetchone()[0]
+    statement = f"SELECT * FROM ({projection})"
+    if cursor:
+        statement += " WHERE " + boundary
+        params.extend(cursor)
+    rows = db.execute(statement + " ORDER BY " + order + " LIMIT ?", [*params, limit + 1]).fetchall()
+    return {"total": total, "items": [dict(r) for r in rows[:limit]],
+            "next_cursor": _pack(tuple(rows[limit-1][key] for key in keys)) if len(rows) > limit else None}
+
+
+def _memory_item(row: sqlite3.Row, state: str, *, full: bool = False) -> dict[str, Any]:
+    body = row["body"]
+    return {"id": row["id"], "kind": row["kind"], "slot": row["slot"], "text": body if full else body[:600],
+            "clipped": not full and len(body) > 600, "action": row["action"], "state": state,
+            "current": state == "current", "valid_at": row["valid"], "created_at": row["known"],
+            "decided_at": row["decided"], "expires_at": row["expires"], "privacy": row["privacy"],
+            "confirmed": bool(row["approval"])}
+
+
+def _classifier(db: sqlite3.Connection, ceiling: int) -> Callable[[sqlite3.Row], str]:
+    now = timestamp()
+
+    @lru_cache(maxsize=2048)
+    def current_id(kind: str, slot: str) -> str | None:
+        if kind == "fact":
+            head = Memory._fact(db, slot, now, now, ceiling)
+        else:
+            head = Memory._head(db, kind, slot)
+        return str(head["id"]) if head is not None else None
+
+    def classify(row: sqlite3.Row) -> str:
+        if row["state"] != "active":
+            return str(row["state"])
+        if (row["action"] in {"dispute", "retract", "close"} or not row["body"]
+                or row["expires"] is not None and row["expires"] <= now
+                or current_id(row["kind"], row["slot"]) != row["id"]
+                or not Memory._uncontested(db, row, ceiling)):
+            return "historical"
+        return "current"
+
+    return classify
+
+
+def _visible(db: sqlite3.Connection, row: sqlite3.Row, ceiling: int) -> bool:
+    if not Memory._visible(db, row, ceiling):
+        return False
+    if row["kind"] in ACTION_KINDS:
+        for dep in Memory._fact_dependencies(db, row):
+            if db.execute("""SELECT 1 FROM refs r JOIN approval_intents a ON a.evidence=r.evidence
+                             WHERE r.memory=? LIMIT 1""", (dep["fact"],)).fetchone():
+                return False
+    return True
+
+
+def readable_memory(db: sqlite3.Connection, ceiling: int, key: str) -> sqlite3.Row | None:
+    row = db.execute(f"SELECT m.* FROM memories m WHERE m.id=? AND m.privacy<=? AND {NO_RECEIPTS}",
+                     (key, ceiling)).fetchone()
+    return row if row is not None and _visible(db, row, ceiling) else None
+
+
+def _dependencies(db: sqlite3.Connection, ceiling: int, row: sqlite3.Row) -> Iterator[sqlite3.Row]:
+    if row["kind"] in ACTION_KINDS:
+        for dep in Memory._fact_dependencies(db, row):
+            fact = readable_memory(db, ceiling, dep["fact"])
+            if fact is not None:
+                yield fact
+
+
+def _dependency_page(db: sqlite3.Connection, ceiling: int, args: dict[str, Any]) -> dict[str, Any]:
+    row = readable_memory(db, ceiling, args["id"])
+    if row is None:
+        raise MemoryFailure("item_unavailable")
+    limit, cursor = _page_args(args, 1)
+    classify = _classifier(db, ceiling)
+    items: list[dict[str, Any]] = []
+    total, more = 0, False
+    for fact in _dependencies(db, ceiling, row):
+        total += 1
+        if cursor and fact["id"] <= cursor[0]:
+            continue
+        if len(items) == limit:
+            more = True
+            continue
+        items.append(_memory_item(fact, classify(fact)))
+    return {"total": total, "items": items, "next_cursor": _pack((items[-1]["id"],)) if more else None}
+
+
+def _memory_detail(db: sqlite3.Connection, ceiling: int, key: str) -> dict[str, Any]:
+    row = readable_memory(db, ceiling, key)
+    if row is None:
+        raise MemoryFailure("item_unavailable")
+    item = _memory_item(row, _classifier(db, ceiling)(row), full=True)
+    meta = "e.id,e.entry,e.session,e.branch,e.role,e.occurred AS occurred_at"
+    item["sources"] = [dict(r) for r in db.execute(f"""SELECT {meta},r.start,r.end,
+        substr(e.body,r.start+1,min(360,r.end-r.start)) AS quote,(r.end-r.start)>360 AS clipped
+        FROM refs r JOIN evidence e ON e.id=r.evidence WHERE r.memory=? ORDER BY e.occurred,e.id,r.start,r.end""",
+        (key,))]
+    item["basis"] = [dict(r) for r in db.execute(f"""SELECT {meta} FROM memory_basis b JOIN evidence e ON e.id=b.evidence
+        WHERE b.memory=? AND NOT EXISTS (SELECT 1 FROM approval_intents a WHERE a.evidence=e.id)
+        ORDER BY e.occurred,e.id""", (key,))]
+    item["fact_versions"] = []
+    item["fact_versions_clipped"] = False
+    for fact in _dependencies(db, ceiling, row):
+        if len(item["fact_versions"]) == 96:
+            item["fact_versions_clipped"] = True
+            break
+        item["fact_versions"].append(fact["id"])
+    item["approval_id"] = row["approval"]
+    item["target"] = row["target"] if row["target"] and readable_memory(db, ceiling, row["target"]) else None
+    return item
+
+
+# The head and fact candidates are chosen before applying the reader's visibility.
+# A hidden or Private replacement still prevents the older value becoming current.
+_SOURCE_VISIBLE = """m.privacy<=?1 AND NOT EXISTS (
+    SELECT 1 FROM refs r JOIN evidence e ON e.id=r.evidence
+    LEFT JOIN approval_intents a ON a.evidence=r.evidence
+    WHERE r.memory=m.id AND (e.hidden=1 OR e.privacy>?1 OR a.evidence IS NOT NULL))
+    AND NOT EXISTS (SELECT 1 FROM memory_basis b JOIN evidence e ON e.id=b.evidence
+        WHERE b.memory=m.id AND (e.hidden=1 OR e.privacy>?1))
+    AND NOT EXISTS (SELECT 1 FROM evidence e WHERE e.id=m.approval AND (e.hidden=1 OR e.privacy>?1))"""
+
+_STATUS = """CASE WHEN m.state!='active' THEN m.state
+    WHEN m.body='' OR m.action IN ('close','retract','dispute') OR m.expires<=?2 THEN 'historical'
+    WHEN m.kind='fact' THEN CASE WHEN m.id IN (SELECT id FROM effective) THEN 'current' ELSE 'historical' END
+    WHEN m.seq<=coalesce((SELECT cutoff FROM memory_blocks WHERE kind=m.kind AND slot=m.slot),0)
+      OR m.seq<>(SELECT max(h.seq) FROM memories h WHERE h.kind=m.kind AND h.slot=m.slot AND h.state='active')
+      OR (m.kind='user' AND EXISTS (SELECT 1 FROM memories p WHERE p.kind='user' AND p.slot=m.slot
+          AND p.state='pending' AND p.base=m.id AND p.body<>m.body AND p.privacy<=?1
+          AND NOT EXISTS (SELECT 1 FROM refs r JOIN evidence e ON e.id=r.evidence WHERE r.memory=p.id AND e.hidden=1)
+          AND NOT EXISTS (SELECT 1 FROM memory_basis b JOIN evidence e ON e.id=b.evidence
+                          WHERE b.memory=p.id AND e.hidden=1)))
+    THEN 'historical' ELSE 'current' END"""
+
+# Legacy reads infer the same fact dependencies as Memory's citation-overlap migration.
+_LEGACY_DEPENDENCIES = """SELECT DISTINCT ar.memory AS item,f.id AS fact
+    FROM refs ar JOIN memories a ON a.id=ar.memory
+    JOIN refs fr ON fr.evidence=ar.evidence AND ar.start<fr.end AND fr.start<ar.end
+    JOIN memories f ON f.id=fr.memory WHERE a.kind IN ('active','care')
+    AND f.kind='fact' AND f.state='active' AND f.privacy<=a.privacy"""
+
+
+def _catalog_ctes(db: sqlite3.Connection) -> str:
+    deps = ("SELECT item,fact FROM action_facts" if
+            db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='action_facts'").fetchone()
+            else _LEGACY_DEPENDENCIES)
+    # Keep only version metadata in the temporal fact set. Source checks apply to its winner.
+    return f"""WITH candidates AS (
+        SELECT f.id,f.slot,f.action,f.valid,f.decided,f.seq,f.target FROM memories f
+        WHERE f.kind='fact' AND f.state='active' AND f.decided<=?2 AND f.seq>coalesce((
+          SELECT max(cutoff) FROM fact_blocks WHERE slot=f.slot AND valid<=?2 AND known<=?2),0)),
+      ranked AS (SELECT id,row_number() OVER (PARTITION BY slot ORDER BY valid DESC,decided DESC,seq DESC) AS rank
+        FROM candidates WHERE valid<=?2 AND id NOT IN (
+          SELECT target FROM candidates WHERE action='correct' AND target IS NOT NULL)),
+      effective AS (SELECT id FROM ranked WHERE rank=1),
+      usable AS (SELECT m.id FROM memories m JOIN effective f ON f.id=m.id
+        WHERE m.action NOT IN ('retract','dispute') AND {_SOURCE_VISIBLE}),
+      deps AS ({deps})"""
+
+
+_ACTION_VISIBLE = """(m.kind NOT IN ('active','care') OR (
+    (m.state<>'active' OR m.approval IS NOT NULL OR
+      (m.action='assert' AND catalog_explicit_action(m.body)
+       AND 1=(SELECT count(*) FROM refs r WHERE r.memory=m.id)
+       AND EXISTS (SELECT 1 FROM refs r JOIN evidence e ON e.id=r.evidence WHERE r.memory=m.id
+                   AND e.role='user' AND e.body=m.body AND r.start=0 AND r.end=length(e.body))))
+    AND NOT EXISTS (SELECT 1 FROM deps d WHERE d.item=m.id AND d.fact NOT IN (SELECT id FROM usable))))"""
+
+
+def _memories(db: sqlite3.Connection, ceiling: int, resource: str, args: dict[str, Any]) -> dict[str, Any]:
+    limit, cursor = _page_args(args, 2)
+    state = args.get("state", "all" if resource in {"related", "fact_versions"} else "current")
+    conditions = [_SOURCE_VISIBLE, _ACTION_VISIBLE]
+    params: list[Any] = []
+    if state in {"adopted", "current", "historical"}:
+        conditions.append("m.state='active'")
+    elif state in {"pending", "rejected"}:
+        conditions.append("m.state=?")
+        params.append(state)
+    if "kind" in args:
+        conditions.append("m.kind=?")
+        params.append(args["kind"])
+    origin, ids = _origin(args)
+    if origin:
+        conditions.append("""EXISTS (SELECT 1 FROM evidence e WHERE """ + " AND ".join(origin) + """
+            AND NOT EXISTS (SELECT 1 FROM approval_intents a WHERE a.evidence=e.id)
+            AND e.id IN (SELECT evidence FROM refs WHERE memory=m.id
+                         UNION ALL SELECT evidence FROM memory_basis WHERE memory=m.id))""")
+        params.extend(ids)
+    times, dates = _scope(args, time="m.known")
+    conditions.extend(times)
+    params.extend(dates)
+    relation = "NULL"
+    if resource == "related":
+        if not db.execute(f"SELECT 1 FROM evidence e WHERE {DIALOGUE} AND e.id=?", (ceiling, args["id"])).fetchone():
+            raise MemoryFailure("item_unavailable")
+        conditions.append("""m.id IN (SELECT memory FROM refs WHERE evidence=?
+                                      UNION ALL SELECT memory FROM memory_basis WHERE evidence=?)""")
+        params.extend([args["id"], args["id"]])
+        relation = "CASE WHEN EXISTS (SELECT 1 FROM refs r WHERE r.memory=m.id AND r.evidence=?) THEN 'citation' ELSE 'basis' END"
+
+    if resource == "fact_versions":
+        conditions.extend(["m.kind='fact'", "m.slot=?"])
+        params.append(args["slot"])
+    db.create_function("catalog_explicit_action", 1, _explicit_action, deterministic=True)
+    ctes = _catalog_ctes(db)
+    scope = " FROM memories m WHERE " + " AND ".join(conditions)
+    if state in {"current", "historical"}:
+        scope += f" AND ({_STATUS})=?"
+        params.append(state)
+    values = [ceiling, timestamp(), *params]
+    if resource == "distribution":
+        counts = dict.fromkeys(sorted(KINDS), 0)
+        counts.update(db.execute(ctes + " SELECT m.kind,count(*)" + scope + " GROUP BY m.kind", values))
+        return {"counts": counts, "total": sum(counts.values())}
+
+    # Both statements use the same transaction and clock. Only page rows cross the SQL/Python boundary.
+    total = db.execute(ctes + " SELECT count(*)" + scope, values).fetchone()[0]
+    if cursor:
+        scope += " AND (m.known,m.id)<(?,?)"
+        values.extend(cursor)
+    if resource == "related":
+        # ?1 and ?2 always carry the ceiling and time. The CASE appears before scope's anonymous parameters.
+        values.insert(2, args["id"])
+    projection = f" SELECT m.*,({_STATUS}) AS status,{relation} AS relation"
+    rows = db.execute(ctes + projection + scope + " ORDER BY m.known DESC,m.id DESC LIMIT ?",
+                      [*values, limit + 1]).fetchall()
+    items = []
+    for row in rows[:limit]:
+        item = _memory_item(row, row["status"])
+        if resource == "related":
+            item["relation"] = row["relation"]
+        items.append(item)
+    last = rows[limit - 1] if len(rows) > limit else None
+    return {"total": total, "items": items, "next_cursor": _pack((last["known"], last["id"])) if last else None}
+
+
+def query(db: sqlite3.Connection, ceiling: int, resource: str, **args: Any) -> dict[str, Any]:
+    if type(ceiling) is not int or ceiling not in (0, 1):
+        raise MemoryFailure("invalid_privacy")
+    if not isinstance(resource, str) or resource not in ARGS or args.keys() - ARGS[resource]:
+        raise MemoryFailure("invalid_arguments")
+    for field in {"entry", "session", "branch", "id", "slot"} & args.keys():
+        if not isinstance(args[field], str) or not args[field].isascii() or not 1 <= len(args[field]) <= 160:
+            raise MemoryFailure("invalid_identifier")
+    if ({"id", "slot"} & ARGS[resource]) - args.keys():
+        raise MemoryFailure("invalid_arguments")
+    for field in ("since", "until"):
+        if field in args:
+            if not isinstance(args[field], str):
+                raise MemoryFailure("invalid_timestamp")
+            args[field] = timestamp(args[field])
+    if "since" in args and "until" in args and args["since"] > args["until"]:
+        raise MemoryFailure("invalid_time_range")
+    for field, allowed in (("state", STATES), ("kind", KINDS)):
+        if field in args and (not isinstance(args[field], str) or args[field] not in allowed):
+            raise MemoryFailure("invalid_arguments")
+    if resource in {"sessions", "evidence", "evidence_detail"}:
+        return _evidence(db, ceiling, resource, args)
+    if resource == "fact_dependencies":
+        return _dependency_page(db, ceiling, args)
+    if resource == "memory_detail":
+        return _memory_detail(db, ceiling, args["id"])
+    return _memories(db, ceiling, resource, args)

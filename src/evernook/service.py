@@ -12,6 +12,7 @@ from typing import Any, cast
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
+from .browse import browse
 from .ledger import Ledger
 from .meditation import Meditation
 from .memory import DEFAULT_BUDGET, Memory
@@ -61,6 +62,11 @@ class Application:
         return {"id": self.ledger.capture(token, Event(**payload)), "saved": True}
 
     def dispatch(self, token: str, operation: str, arguments: dict[str, Any]) -> Any:
+        if operation == "browse":
+            with self.ledger.transaction() as db:
+                db.execute("PRAGMA query_only=ON")
+                _, scopes = self.ledger.authorize(db, token, "browse")
+                return browse(db, int("private" in scopes), "browse_jobs" in scopes, arguments)
         methods: dict[str, Callable[..., Any]] = {
             "capture": self.capture,
             "capture.receipt": self.ledger.capture_receipt,

@@ -1,0 +1,107 @@
+from contextlib import ExitStack
+from datetime import datetime
+from http.client import HTTPConnection
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Thread
+from unittest import TestCase
+
+from evernook import Event, Ledger, Privacy
+from evernook.models import MemoryFailure
+from evernook.service import Application, Client, server_for
+from evernook.watch import viewer_server
+
+
+class BrowseHostTests(TestCase):
+    def setUp(self):
+        stack = self.enterContext(ExitStack())
+        self.ledger = Ledger.create(Path(stack.enter_context(TemporaryDirectory())) / "fixture")
+        self.writer = self.ledger.pair("source", {"capture"})
+        service = stack.enter_context(server_for(Application(self.ledger), 0))
+        viewer = stack.enter_context(viewer_server(self.ledger, "watch-test"))
+        for server in (service, viewer):
+            worker = Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            stack.callback(worker.join)
+            stack.callback(server.shutdown)
+        self.port = service.server_port
+        self.viewer = viewer.server_port
+        self.reader = Client(self.port, self.ledger.pair("viewer", {"browse"}))
+
+    def post(self, args, **headers):
+        conn = HTTPConnection("127.0.0.1", self.viewer, timeout=4)
+        try:
+            conn.request("POST", "/query", json.dumps(args),
+                         {"Content-Type": "application/json", "Authorization": "Bearer watch-test", **headers})
+            response = conn.getresponse()
+            raw = response.read()
+            return response.status, json.loads(raw) if raw else None
+        finally:
+            conn.close()
+
+    def test_two_consumers_first_page_then_replay_interleaved_insert_and_withdrawal(self):
+        ids = [self.ledger.capture(self.writer, Event("one", str(i), "user", f"fixture {i}")) for i in range(45)]
+        self.ledger.capture(self.writer, Event("two", "private", "user", "private text", privacy=Privacy.PRIVATE))
+        args = {"resource": "evidence", "limit": 10}
+        first = self.reader.call("browse", **args)
+        status, via_web = self.post(args)
+        self.assertEqual(status, 200)
+        self.assertEqual(first, via_web)
+        self.assertEqual(first["total"], 45)
+        offline_pages = via_web
+        offline_ids = {row["id"] for row in offline_pages["items"]}
+        while offline_pages["next_cursor"] is not None:
+            status, offline_pages = self.post({**args, "cursor":offline_pages["next_cursor"]})
+            self.assertEqual(status, 200)
+            offline_ids.update(row["id"] for row in offline_pages["items"])
+        self.assertEqual(len(offline_ids), 45)
+        withdrawn = first["items"][0]["id"]
+        deleted = first["items"][1]["id"]
+        self.ledger.hide(withdrawn)
+        self.ledger.hide(deleted, purge=True)
+        added = self.ledger.capture(self.writer, Event("two", "new", "user", "new fixture"))
+
+        found = {row["id"] for row in first["items"]}
+        page = first
+        while page["next_cursor"] is not None:
+            page = self.reader.call("browse", **args, cursor=page["next_cursor"])
+            for row in page["items"]:
+                self.assertNotIn(row["id"], found)
+                found.add(row["id"])
+        def replay(cache, cursor, call, limit):
+            while True:
+                delta = call({"resource":"changes", "cursor":cursor, "limit":limit})
+                for event in delta["items"]:
+                    if event["resource"] == "evidence":
+                        if event["operation"] == "remove":
+                            cache.discard(event["id"])
+                        else:
+                            cache.add(event["id"])
+                cursor = delta["next_cursor"]
+                if not delta["has_more"]:
+                    return cache
+
+        # The second reader went offline with its own complete pre-change copy.
+        expected = (set(ids) - {withdrawn, deleted}) | {added}
+        self.assertEqual(replay(found, first["checkpoint"], lambda args: self.reader.call("browse", **args), 1), expected)
+        self.assertEqual(replay(offline_ids, via_web["checkpoint"], lambda args: self.post(args)[1], 2), expected)
+        self.assertEqual(self.post({"resource":"evidence", "day":datetime.now().astimezone().date().isoformat()})[1]["total"], 44)
+        self.assertEqual(self.post({"resource":"evidence_detail", "id":withdrawn})[0], 400)
+
+    def test_dedicated_browse_scope_and_terminal_jobs_gate(self):
+        with self.assertRaisesRegex(MemoryFailure, "permission_denied"):
+            Client(self.port, self.ledger.pair("recall", {"recall"})).call("browse", resource="sessions")
+        with self.assertRaisesRegex(MemoryFailure, "permission_denied"):
+            self.reader.call("capture", session="bad", source="bad", role="user", text="bad")
+        with self.assertRaisesRegex(MemoryFailure, "permission_denied"):
+            self.reader.call("browse", resource="runs")
+        self.assertEqual(self.post({"resource":"runs"})[0], 403)
+        self.assertEqual(self.post({"resource":"evidence","ceiling":1})[0], 400)
+        self.assertEqual(self.post({"resource":"sessions"}, Authorization="Bearer other")[0], 403)
+        self.assertEqual(self.post({"resource":"sessions"}, Origin="https://example.org")[0], 403)
+        private_id = self.ledger.capture(self.writer, Event("two", "private", "user", "private", privacy=Privacy.PRIVATE))
+        reader = Client(self.port,self.ledger.pair("owner-diagnostics", {"browse","private","browse_jobs"}))
+        self.assertEqual(reader.call("browse",resource="evidence_detail",id=private_id)["text"], "private")
+        self.assertEqual(reader.call("browse",resource="runs")["total"], 0)
+        self.assertEqual(self.post({"resource":"evidence_detail","id":private_id})[0], 400)

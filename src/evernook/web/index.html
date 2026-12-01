@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <title>记忆观察台 · EverNook 忆栖</title>
-  <link rel="stylesheet" href="/watch.css"><script defer src="/watch.js"></script>
+  <link rel="stylesheet" href="/watch.css"><script defer src="/watch.js"></script><script defer src="/explorer.js"></script>
 </head>
 <body>
   <header class="mast"><div class="mast-inner">
@@ -31,9 +31,9 @@
       </section>
       <div class="charts">
         <section class="panel"><div class="section-head"><h2>原话采集趋势</h2><span class="limit">近 7 天</span></div>
-          <p class="section-note">按本机接收日期统计可见原话</p><div id="activity"></div></section>
+          <p class="section-note">选择日期，查看当天收到的可见原话</p><div id="activity"></div></section>
         <section class="panel"><div class="section-head"><h2>当前记忆构成</h2><span class="limit" id="distribution-total"></span></div>
-          <p class="section-note">选择类别，查看本页生效的记忆</p><div id="distribution"></div></section>
+          <p class="section-note">选择类别，查看全部生效记忆</p><div id="distribution"></div></section>
       </div>
       <div class="columns lower">
         <section class="panel"><div class="section-head"><h2>沉淀复盘</h2></div>
@@ -41,12 +41,23 @@
         <section class="panel"><div class="section-head"><h2>任务诊断</h2></div><div id="jobs"></div></section>
       </div>
     </div>
-    <div class="columns" id="records" hidden>
-      <section class="panel"><div class="section-head"><h2>当前记忆</h2>
-        <label><span class="sr">记忆类别</span><select id="filter"><option value="">全部类别</option></select></label></div>
-        <p class="section-note">每类最多显示 40 项候选中的生效内容</p><div id="memories"></div></section>
-      <section class="panel"><div class="section-head"><h2>最近原话</h2><span class="limit">最近 30 条</span></div>
-        <p class="section-note">按接收顺序排列，标注原话发生时间</p><div id="evidence"></div></section>
-    </div>
+    <section class="panel" id="records" hidden aria-labelledby="catalog-heading">
+      <form id="catalog-form">
+        <label>浏览<select id="resource"><option value="memories">记忆</option><option value="evidence">原话</option><option value="sessions">会话</option><option value="runs" hidden>沉淀运行</option></select></label>
+        <label id="kind-label">类别<select id="filter"><option value="">全部类别</option></select></label>
+        <label id="state-label">状态<select id="state"><option value="current">当前生效</option><option value="adopted">历次采纳</option><option value="historical">历史版本</option><option value="pending">待确认</option><option value="rejected">已拒绝</option><option value="all">全部状态</option></select></label>
+        <label class="where">入口<input id="entry" placeholder="全部入口" maxlength="160"></label>
+        <label class="where">会话<input id="session" placeholder="全部会话" maxlength="160"></label>
+        <label class="where">分支<input id="branch" placeholder="全部分支" maxlength="160"></label>
+        <label class="where">起始时间<input id="since" type="datetime-local" step="1"></label>
+        <label class="where">截止时间<input id="until" type="datetime-local" step="1"></label>
+        <button type="submit">查询</button>
+      </form>
+      <div class="section-head"><h2 id="catalog-heading" tabindex="-1">记忆</h2>
+        <button type="button" id="catalog-back" hidden>返回上一页</button></div>
+      <p id="catalog-info" class="section-note" role="status"></p>
+      <div id="catalog-results"></div>
+      <button type="button" id="catalog-next" hidden>下一页</button>
+    </section>
   </main>
 </body></html>
