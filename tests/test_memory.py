@@ -4,6 +4,8 @@ from unittest import TestCase
 
 from evernook import Event, EvidenceRef, Ledger, MemoryFailure
 from evernook.memory import Draft, Memory
+from evernook.models import encode
+from evernook.prompt import compact_context, recall_markdown
 
 
 class MemoryTests(TestCase):
@@ -53,6 +55,47 @@ class MemoryTests(TestCase):
         self.ledger.hide(original.id)
         after = self.memory.context(self.reader, "蓝色纸样盒唯一编号", egress=True)
         self.assertNotIn(original.id, {row["id"] for row in after["evidence"]})
+
+    def test_over_budget_original_returns_traceable_query_excerpt(self):
+        label = "青瓷纸样盒的编号是 EVC-721。"
+        body = "这部分记录灯光调试。" * 300 + label + "已签收。" * 100
+        source = self.evidence(body)
+        bundle = self.memory.context(self.reader, "青瓷纸样盒编号", budget=2048, egress=True)
+        hit, = bundle["evidence"]
+        self.assertEqual(hit["id"], source.id)
+        self.assertIn(label, hit["text"])
+        self.assertEqual(hit["text"], body[hit["start"]:hit["end"]])
+        self.assertTrue(hit["excerpt"])
+        self.assertTrue(bundle["truncated"])
+        self.assertLessEqual(len(encode(bundle).encode()), 2048)
+        compact, = compact_context(bundle)["evidence"]
+        self.assertEqual((compact["start"], compact["end"]), (hit["start"], hit["end"]))
+        self.assertIn("节选", recall_markdown(bundle, 2048))
+        self.ledger.hide(source.id)
+        self.assertFalse(self.memory.context(self.reader, "青瓷纸样盒编号", budget=2048)["evidence"])
+
+    def test_topic_excerpt_redacts_a_url_crossing_the_window_boundary(self):
+        marker = "归档清单"
+        body = "说明。" * 900 + marker + " https://example.invalid/" + "sensitivepath" * 120
+        source = self.evidence(body)
+        start = body.index(marker)
+        ref = EvidenceRef(source.id, start, start + len(marker), marker)
+        self.accept(Draft("episode", "archive", marker, (ref,), topic="工作项目"))
+        bundle = self.memory.context(self.reader, marker, topic="工作项目", budget=2048, egress=True, deep=True)
+        # A short redacted original may fit; this fixture's long non-URL prefix still forces an excerpt.
+        hit, = bundle["evidence"]
+        self.assertTrue(hit["excerpt"])
+        self.assertIn(marker, hit["text"])
+        self.assertIn("[redacted]", hit["text"])
+        self.assertNotIn("sensitivepath", hit["text"])
+        self.assertLess(hit["end"], len(body))
+
+    def test_original_that_fits_second_pass_is_returned_in_full(self):
+        body = "普通内容。" * 85 + "青瓷批号的编号是 EVC-721。"
+        source = self.evidence(body)
+        hit, = self.memory.context(self.reader, "青瓷批号编号", budget=2048, egress=True)["evidence"]
+        self.assertEqual((hit["id"], hit["text"]), (source.id, body))
+        self.assertNotIn("excerpt", hit)
 
     def setUp(self):
         temporary = TemporaryDirectory()

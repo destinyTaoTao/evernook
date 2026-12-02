@@ -27,6 +27,8 @@ EverNook 服务在固定环回地址上运行。每个宿主使用独立令牌�
 
 session 和 source 使用宿主稳定 ID。跨运行重试时保留 branch 和原始参数。occurred_at 接受带时区的 ISO 8601 或 Unix 毫秒整数。前者保留来源日历，后者只表明瞬间。未填写时保存时间用作发生时间。receipt_details=true 时，回执还返回本次是否新建及是否为可见 Normal，供宿主决定是否展示。privacy 为 0（Normal）、1（Private）或 2（Secret）。Secret 默认拒收，须先在可信本机初始化保险库。宿主已保存本轮问题时，可将其回执 ID 作为 exclude_evidence。上下文跳过这条原文和依赖它的派生记忆，版本、确认与撤回仍按当前账本状态判断。
 
+`context.evidence` 中带 `excerpt=true` 的记录为原文节选。`start`、`end` 是原始字符串中以 Unicode 码点计数的左闭右开区间，外发脱敏后文本长度可能变化。仅在原话完整返回超过预算且查询词命中节选时返回，沿用相同来源 ID、角色、时间及访问权限。宿主显示或引用时应标为节选。
+
 ### 账本浏览与同步
 
 在可信终端以 `evernook pair $memoryRoot dashboard browse` 为本机服务分配专用身份。附加 `private` 可读取授权的 Private 原话与记忆；附加 `browse_jobs` 可查看覆盖全库的运行统计。批量浏览凭据独立于采集、召回和审批身份，不交给模型。Secret 正文仍须在本机终端按次解封。浏览授权包括读取该层的待确认和已拒绝条目；决定提案需要另一身份。

@@ -18,6 +18,8 @@ def compact_context(bundle: dict[str, Any]) -> dict[str, Any]:
             item = {"text": row["text"]}
             if layer == "evidence":
                 item.update(source=source(row["id"]), role=row["role"])
+                if row.get("excerpt"):
+                    item.update(excerpt=True, start=row["start"], end=row["end"])
                 if row.get("pinned"):
                     item["pinned"] = True
             else:
@@ -118,6 +120,8 @@ def recall_markdown(bundle: dict[str, Any], budget: int) -> str:
                 matched = True
                 if layer == "evidence":
                     label = f"原话 {row['source']} · {row['role']}"
+                    if row.get("excerpt"):
+                        label += f" · 节选 [{row['start']}, {row['end']})"
                 else:
                     kind = row.get("kind", layer)
                     label = f"{_KINDS.get(kind, kind)} {'、'.join(row['sources'])}"

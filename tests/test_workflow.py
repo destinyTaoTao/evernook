@@ -469,6 +469,10 @@ class WorkflowTests(TestCase):
         self.ledger.capture(self.capture, Event("s", "2", "user", "黄色咖啡杯仅本地", privacy=Privacy.PRIVATE))
         self.ledger.capture(self.capture, Event("s", "3", "user", "longfixture " * 128))
         app = Application(self.ledger)
+        original = "黄色咖啡杯"
+        oversized = app.memory.propose(Draft("episode", "length-case", "zvqwy " * 200,
+                                             (EvidenceRef(ev, 0, len(original), original),), topic="软件开发"))
+        app.memory.owner_decide(oversized, accept=True)
         for slot, text, tier, topic in (
             ("opaque.fixture", "测试发布日是周三", Privacy.NORMAL, "软件开发"),
             ("local.fixture", "仅本地的发布计划", Privacy.PRIVATE, "日常生活"),
@@ -508,7 +512,12 @@ class WorkflowTests(TestCase):
                                 empty = await session.call_tool("recall", {"query": "unrelatedquartz"})
                                 self.assertIs(empty.structured_content["exhausted"], True)
                                 self.assertEqual(empty.structured_content["empty_reason"], "no_visible_results")
-                                limited = await session.call_tool("recall", {"query": "longfixture", "budget": 512})
+                                partial = await session.call_tool("recall", {"query": "longfixture", "budget": 512})
+                                excerpt, = partial.structured_content["evidence"]
+                                self.assertTrue(excerpt["excerpt"])
+                                self.assertIn("longfixture", excerpt["text"])
+                                self.assertTrue(partial.structured_content["truncated"])
+                                limited = await session.call_tool("recall", {"query": "zvqwy", "budget": 512})
                                 self.assertIs(limited.structured_content["exhausted"], False)
                                 self.assertEqual(limited.structured_content["empty_reason"], "result_limited")
                                 topics = await session.call_tool("memory_map", {})

@@ -14,9 +14,9 @@ from uuid import uuid4
 
 from . import topics
 from .ledger import Ledger
-from .lexical import index_terms, normalize, query_expression
+from .lexical import excerpt_bounds, index_terms, normalize, query_expression, query_grams
 from .models import EvidenceRef, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
-from .providers import redact_for_egress
+from .providers import redact_for_egress, source_span
 from .safety import credential_signal
 
 KINDS = frozenset({"soul", "user", "active", "episode", "fact", "experience", "insight", "care"})
@@ -492,7 +492,7 @@ class Memory:
                             original = db.execute("SELECT * FROM evidence WHERE id=? AND hidden=0 AND privacy<=?",
                                                   (ref["id"], ceiling)).fetchone()
                             if original is not None:
-                                self._add(bundle, "evidence", self._original_item(original), budget, budget, egress=egress)
+                                self._add_original_match(bundle, original, query, budget, budget, egress)
                 return bundle
             preface_budget = budget - budget // 3 if exact else budget
             for layer in ("soul", "user", "active"):
@@ -511,7 +511,7 @@ class Memory:
                 self._add(bundle, "evidence", self._original_item(row, pinned=True), budget, min(budget // 4, 2048),
                           egress=egress)
             if exact and expression:
-                self._add_originals(db, bundle, expression, ceiling, exclude_evidence, budget, budget // 2, egress)
+                self._add_originals(db, bundle, query, expression, ceiling, exclude_evidence, budget, budget // 2, egress)
             candidates = self._memory_candidates(db, expression, vector_ids, ceiling)
             for row in self._rank(db, candidates):
                 if not self._visible(db, row, ceiling, exclude_evidence) or (row["expires"] and row["expires"] <= now):
@@ -522,7 +522,7 @@ class Memory:
                         continue
                 self._add(bundle, "memories", self._item(db, row), budget, budget, egress=egress)
             if expression and (deep or len(bundle["memories"]) < 2 or exact and not bundle["evidence"]):
-                self._add_originals(db, bundle, expression, ceiling, exclude_evidence, budget, budget, egress)
+                self._add_originals(db, bundle, query, expression, ceiling, exclude_evidence, budget, budget, egress)
             # Give original evidence priority. Add navigation only in the remaining budget.
             bundle["topic_index"] = []
             if len(encode(bundle).encode()) >= budget:
@@ -578,7 +578,7 @@ class Memory:
         return [row for _, _, row in sorted(ranked, key=lambda value: (-value[0], value[1]))]
 
     @staticmethod
-    def _add_originals(db: sqlite3.Connection, bundle: dict[str, Any], expression: str, ceiling: int,
+    def _add_originals(db: sqlite3.Connection, bundle: dict[str, Any], query: str, expression: str, ceiling: int,
                        exclude: str | None, budget: int, limit: int, egress: bool) -> None:
         rows = db.execute("""SELECT e.id,e.role,e.body,e.entry,e.session,e.branch,e.occurred,e.privacy
             FROM original_search s JOIN evidence e ON e.id=s.id WHERE original_search MATCH ?
@@ -587,7 +587,34 @@ class Memory:
         skip = {item["id"] for item in bundle["evidence"]}
         for row in rows:
             if row["id"] not in skip:
-                Memory._add(bundle, "evidence", Memory._original_item(row), budget, limit, egress=egress)
+                Memory._add_original_match(bundle, row, query, budget, limit, egress)
+
+    @staticmethod
+    def _add_original_match(bundle: dict[str, Any], row: sqlite3.Row, query: str,
+                            budget: int, limit: int, egress: bool) -> None:
+        before = len(bundle["evidence"])
+        Memory._add(bundle, "evidence", Memory._original_item(row), budget, limit, egress=egress)
+        if len(bundle["evidence"]) > before:
+            return
+        if limit < budget and len(encode(row["body"]).encode()) < budget:
+            # A later pass with the full budget can still return this original intact.
+            return
+        item = Memory._original_item(row)
+        # Reserve the actual envelope and metadata; _add checks serialized bytes again after redaction.
+        item.update(text="", excerpt=True, start=0, end=len(row["body"]))
+        remaining = min(budget - len(encode(bundle).encode()), limit - len(encode(bundle["evidence"]).encode()))
+        width = min(240, (remaining - len(encode(item).encode()) - 8) // 4)
+        if width < 24:
+            return
+        span = excerpt_bounds(row["body"], query_grams(query), width)
+        if span is None:
+            return
+        start, end = span
+        try:
+            item.update(text=source_span(row["body"], start, end, egress), start=start, end=end)
+        except MemoryFailure:
+            return
+        Memory._add(bundle, "evidence", item, budget, limit, egress=egress)
 
     @staticmethod
     def _original_item(row: sqlite3.Row, *, pinned: bool = False) -> dict[str, Any]:
