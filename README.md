@@ -83,6 +83,8 @@ evernook run-dream $memoryRoot --models .\models.json
 
 dsh 专用试用入口会提示模型按当前会话里提过的事项查证。例如同问“我下车了，该往哪儿走？”，前文约了集合就查集合点，前文提到领单就查领取处。目的地不明时应先澄清；实测仍有模型主动翻查并列举其他安排的情况。[合成对照与复测方法](docs/trial.md#原生-dsh-会话的情景追问)
 
+七种前文的合成对照也测了「查记忆之前，先用一个看不到记忆的模型决定是否需要查」。它在有两个候选事项时能先澄清，却也会让已经说清事项的用户重复提供地点。该策略只用于对照实验。复测可在同一脚本上分别使用 `--controls` 和 `--controls --plan-first`。
+
 - [宿主协议与接线样例](docs/hosts.md)
 - [用 Maneki 展示 dsh 的新答复](docs/maneki-display.md)
 - [dsh Web 交互会话按需召回](docs/hosts.md#在-dsh-web-对话中按需召回)
