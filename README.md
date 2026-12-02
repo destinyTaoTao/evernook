@@ -77,6 +77,8 @@ evernook run-dream $memoryRoot --models .\models.json
 
 安装 dsh 后，可以通过 evernook dsh-turn 使用同一账本完成单轮文本问答。它读取共享记忆、保存原问题和答复，再返回结果。使用专用配对身份，并从标准输入传入可交给云模型的文本。回滚对照可以加 --no-recall。具体命令见宿主接入文档。
 
+dsh 专用试用入口会提示模型按当前会话里提过的事项查证。例如同问“我下车了，该往哪儿走？”，前文约了集合就查集合点，前文提到领单就查领取处。目的地不明时应先澄清；实测仍有模型主动翻查并列举其他安排的情况。[合成对照与复测方法](docs/trial.md#原生-dsh-会话的情景追问)
+
 - [宿主协议与接线样例](docs/hosts.md)
 - [用 Maneki 展示 dsh 的新答复](docs/maneki-display.md)
 - [dsh Web 交互会话按需召回](docs/hosts.md#在-dsh-web-对话中按需召回)

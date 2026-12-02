@@ -42,8 +42,10 @@ class TrialLauncherTests(TestCase):
         guard = Path(__file__).resolve().parents[1] / "examples/dsh_trial_guard.mjs"
         probe = """
             const {apply} = await import(process.argv[1]);
-            let check;
-            apply({tools: {guard: fn => { check = fn; }}});
+            let check, section;
+            apply({tools: {guard: fn => { check = fn; }},
+                   inject: (_, fn) => fn({systemPrompt: {getSectionOrder: () => 1, section: s => { section = s; }}})});
+            if (section.name !== "evernook:use-shared-memory" || !section.text.includes("澄清")) throw Error("no guidance");
             const names = JSON.parse(process.argv[2]);
             console.log(JSON.stringify(names.map(name => check({name})?.code ?? null)));
         """
