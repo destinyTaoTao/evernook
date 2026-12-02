@@ -102,6 +102,25 @@ class TopicTests(TestCase):
         with self.assertRaisesRegex(MemoryFailure, "invalid_topic"):
             self.app.context(self.reader, "", topic="invalid")
 
+    def test_previous_fact_uses_effective_history_and_keeps_knowledge_cutoff(self):
+        def version(source, body, **kwargs):
+            raw = self.ledger.capture(self.writer, Event("venue", source, "user", body))
+            mid = self.app.memory.propose(Draft("fact", "venue", body, (EvidenceRef(raw, 0, len(body), body),), **kwargs))
+            self.app.memory.owner_decide(mid, accept=True)
+            return mid, raw
+        first, raw = version("first", "东门", valid_at="2020-01-01T00:00:00Z")
+        second, _ = version("second", "南门", action="change", target=first, valid_at="2020-03-01T00:00:00Z")
+        cutoff = self.app.read_fact(self.reader, "venue")["fact"]["known_at"]
+        third, _ = version("third", "西门", action="correct", target=second)
+        self.assertEqual(self.app.read_fact(self.reader, "fact:" + third, previous=True)["fact"]["id"], first)
+        self.assertEqual(self.app.read_fact(self.reader, "venue", known_at=cutoff, previous=True)["fact"]["id"], first)
+        self.assertIsNone(self.app.read_fact(self.reader, "venue", valid_at="2020-02-01T00:00:00Z",
+                                            previous=True)["fact"])
+        self.ledger.hide(raw)
+        self.assertIsNone(self.app.read_fact(self.reader, "venue", previous=True)["fact"])
+        with self.assertRaisesRegex(MemoryFailure, "invalid_arguments"):
+            self.app.dispatch(self.reader, "read_fact", {"slot": "venue", "previous": "true"})
+
     def test_upgrade_backfills_legacy_records_and_is_repeatable(self):
         key, _ = self.add("sample", "旧账本的合成项目", None)
         with self.ledger.transaction(write=True) as db:

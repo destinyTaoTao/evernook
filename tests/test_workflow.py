@@ -529,6 +529,8 @@ class WorkflowTests(TestCase):
                                 detail = await session.call_tool("read_fact", {"slot": key})
                                 self.assertIn("测试发布日是周三", detail.content[0].text)
                                 self.assertNotIn("opaque.fixture", detail.content[0].text)
+                                prior = await session.call_tool("read_fact", {"slot": key, "previous": True})
+                                self.assertIn("exhausted=true", prior.content[0].text)
                                 old = await session.call_tool("read_fact", {"slot": key, "known_at": "2000-01-01T00:00:00Z"})
                                 self.assertIn("暂无可见结果", old.content[0].text)
                                 self.assertIn("exhausted=true", old.content[0].text)

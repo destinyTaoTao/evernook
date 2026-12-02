@@ -1,6 +1,7 @@
 """Authenticated loopback host service. Owner-only operations use the local CLI."""
 
 from collections.abc import Callable
+from datetime import datetime, timedelta
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -98,8 +99,10 @@ class Application:
         return result
 
     def read_fact(self, token: str, slot: str, *, valid_at: str | None = None, known_at: str | None = None,
-                  budget: int = 8192, egress: bool = True) -> dict[str, Any]:
+                  previous: bool = False, budget: int = 8192, egress: bool = True) -> dict[str, Any]:
         identifier(slot)
+        if type(previous) is not bool:
+            raise MemoryFailure("invalid_arguments")
         effective, known = timestamp(valid_at), timestamp(known_at)
         with self.ledger.transaction() as db:
             ceiling = self._read_ceiling(db, token, budget, egress)
@@ -112,6 +115,19 @@ class Application:
             if (row is None or (row["expires"] and row["expires"] <= effective)
                     or readable_memory(db, ceiling, row["id"]) is None):
                 return {"fact": None, "truncated": False}
+            if previous:
+                # Query effective time just before this version. Following target directly
+                # could resurrect a corrected statement that was never true.
+                try:
+                    before = datetime.fromisoformat(row["valid"]) - timedelta(microseconds=1)
+                except OverflowError:
+                    return {"fact": None, "truncated": False}
+                effective = timestamp(before.isoformat())
+                row = self.memory._fact(db, slot, effective, known, ceiling)
+                if (row is None or row["action"] in {"dispute", "retract"}
+                        or row["expires"] and row["expires"] <= effective
+                        or readable_memory(db, ceiling, row["id"]) is None):
+                    return {"fact": None, "truncated": False}
             frame: dict[str, Any] = {"items": [], "truncated": False}
             self.memory._add(frame, "items", self.memory._item(db, row), budget, budget, egress=egress)
             return {"fact": next(iter(frame["items"]), None), "truncated": frame["truncated"]}

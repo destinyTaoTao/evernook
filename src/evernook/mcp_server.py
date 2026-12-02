@@ -50,9 +50,12 @@ def serve_stdio(port: int, token: str, *, compact: bool = False) -> None:
         return topic_markdown(client.call("read_topic", topic=topic, budget=budget, egress=True, **selected), budget)
 
     @server.tool(annotations=read_only, structured_output=False)
-    def read_fact(slot: str, valid_at: str | None = None, known_at: str | None = None, budget: int = 8192) -> str:
-        """用事实键或已知槽名读取事实。valid_at 指事实生效时间，known_at 指截至何时已知，均为含时区的 ISO 8601 时间。"""
-        data = client.call("read_fact", slot=slot, valid_at=valid_at, known_at=known_at, budget=budget, egress=True)
+    def read_fact(slot: str, valid_at: str | None = None, known_at: str | None = None, budget: int = 8192,
+                  previous: bool = False) -> str:
+        """读事实键或已知槽。追问改安排以前的值用 previous=true。valid_at 是生效时间，known_at 是获知截止时间。"""
+        options = {"previous": True} if previous else {}
+        data = client.call("read_fact", slot=slot, valid_at=valid_at, known_at=known_at, budget=budget, egress=True,
+                           **options)
         return fact_markdown(data, budget)
 
     server.run(transport="stdio")
