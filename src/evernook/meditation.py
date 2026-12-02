@@ -368,12 +368,10 @@ class Meditation:
                                     for row in ordered][:24]
                     if job["kind"] == "micro":
                         offsets = {row["id"]: row["next_offset"] for row in batch}
-                        for item in batch_inputs:
-                            item["offset"] = str(offsets[item["id"]])
                     else:
-                        for item in batch_inputs:
-                            if item["id"] in historical_sources and anchor_offsets[item["id"]]:
-                                item["offset"] = str(anchor_offsets[item["id"]])
+                        offsets = {key: anchor_offsets[key] for key in historical_sources}
+                    for item in batch_inputs:
+                        item["offset"] = str(offsets.get(item["id"], 0))
                     db.executemany("INSERT INTO run_inputs VALUES (?,?)", [(run, row["id"]) for row in batch_inputs])
                     db.executemany("INSERT INTO run_memories VALUES (?,'context',?)", [(run, key) for key in context_ids])
                 try:

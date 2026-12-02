@@ -71,6 +71,20 @@ class ConsolidationTests(TestCase):
             self.assertIsNotNone(db.execute("SELECT 1 FROM refs WHERE memory=? AND evidence=? AND start=? AND end=?",
                                             (current["id"], raw, ref.start, ref.end)).fetchone())
 
+    def test_zero_offset_dream_resolves_quote_repeated_outside_the_visible_window(self):
+        quote = "样例索引采用分段构建。"
+        raw = self.ledger.capture(self.token, Event("fixture", "repeat", "user", quote + "甲" * 800 + quote))
+        with self.ledger.transaction(write=True) as db:
+            parent = self.worker.memory._propose(db, Draft("episode", "repeat", quote,
+                (EvidenceRef(raw, 0, len(quote), quote),), topic="工作项目"), materialize=True)
+        other = self.parent("other", "样例索引的分段构建已经完成。")
+        merged = self.merge([(parent, {"id": raw, "quote": quote}), other])
+        self.assertEqual(self.run_daily([merged])["status"], "completed")
+        with self.ledger.transaction() as db:
+            result = db.execute("""SELECT r.start,r.end FROM refs r JOIN memories m ON m.id=r.memory
+                                   WHERE m.kind='insight' AND r.evidence=?""", (raw,)).fetchall()
+        self.assertEqual([tuple(row) for row in result], [(0, len(quote))])
+
     def test_shared_long_source_only_advertises_the_parent_visible_in_its_one_window(self):
         first, last = "紫色卡片", "青色卡片"
         text = first + "甲" * 800 + last
