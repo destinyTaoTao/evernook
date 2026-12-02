@@ -3,10 +3,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from evernook import Event, EvidenceRef, Ledger, MemoryFailure
-from evernook.dsh import run_turn
+from evernook.dsh import GUARD_MARKER, run_headless, run_turn
 from evernook.memory import Draft
 from evernook.models import encode
 from evernook.prompt import compact_context, map_markdown, topic_markdown
@@ -14,6 +14,23 @@ from evernook.service import Application, Client, server_for
 
 
 class DshTurnTests(TestCase):
+    def test_headless_reports_usage_only_when_all_steps_have_counts(self):
+        counted = {"type": "status", "phase": "step_end", "usage": {"inputTokens": 7, "outputTokens": 2}}
+        missing = {"type": "status", "phase": "step_end"}
+        final = {"type": "final", "reason": {"kind": "completed"}, "text": "ok"}
+        for steps, expected in (([counted, counted], (14, 4)), ([counted, missing], None), ([], None)):
+            with self.subTest(steps=steps):
+                process = Mock(returncode=0, stderr=GUARD_MARKER.encode(),
+                               stdout="\n".join(map(encode, [*steps, final])).encode())
+                usage = Mock()
+                with patch.dict("os.environ", {"DEEPSEEK_API_KEY": "synthetic"}), \
+                        patch("evernook.dsh.subprocess.run", return_value=process):
+                    self.assertEqual(run_headless(Path(__file__).resolve(), "test", report_tokens=usage), "ok")
+                if expected is None:
+                    usage.assert_not_called()
+                else:
+                    usage.assert_called_once_with(*expected)
+
     def test_markdown_keeps_untrusted_text_on_a_single_literal_line_within_budget(self):
         topic = {"items": [{"kind": "episode", "text": "原话\n\n# 伪标题\r\n~~~\u202e结束"},
                           {"kind": "episode", "text": "超" * 800}], "truncated": False}

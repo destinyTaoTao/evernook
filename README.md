@@ -74,6 +74,7 @@ evernook run-dream $memoryRoot --models .\models.json
 - [dsh Web 交互会话按需召回](docs/hosts.md#在-dsh-web-对话中按需召回)
 - [持续采集指定的 dsh 会话](docs/hosts.md#持续采集一个-dsh-web-会话)
 - [当前架构与运行边界](docs/current-architecture.md)
+- [自然对话成对评测与复现命令](docs/trial.md#自然对话怎样使用记忆2026-12-02-源码实验)：分别核对原话是否进入模型输入、回答是否遵守约定。默认可离线检查，真实 dsh 对照需显式指定入口。
 - [验收要求](docs/requirements.md)
 
 ## 实时查看记忆
