@@ -312,6 +312,8 @@ class Meditation:
                     context_ids = []
                     facts, active = [], []
                     history = []
+                    anchor_offsets: dict[str, int] = {}
+                    citation_spans: dict[tuple[str, str], tuple[int, int]] = {}
                     historical = consolidation.history_candidates(db, privacy, job["cutoff"], now) if daily else []
                     for row in [*eligible_heads, *active_rows, *historical]:
                         linked = {item[0] for item in db.execute(
@@ -329,11 +331,18 @@ class Meditation:
                             active.append({"slot": row["slot"].removeprefix(f"{privacy.name.lower()}:"),
                                            "text": row["body"]})
                         else:
-                            anchors = db.execute("""SELECT e.id,c.local_at FROM refs r JOIN evidence e ON e.id=r.evidence
+                            anchors = db.execute("""SELECT * FROM (
+                                SELECT e.id,c.local_at,r.start,r.end,length(e.body) AS size,e.occurred,
+                                    row_number() OVER (PARTITION BY e.id ORDER BY r.start,r.end) AS position
+                                FROM refs r JOIN evidence e ON e.id=r.evidence
                                 LEFT JOIN evidence_clock c ON c.evidence=e.id
-                                WHERE r.memory=? AND e.privacy=? AND e.recorded<=?
-                                GROUP BY e.id ORDER BY e.occurred DESC,e.id LIMIT 2""",
+                                WHERE r.memory=? AND e.privacy=? AND e.recorded<=?)
+                                WHERE position=1 ORDER BY occurred DESC,id LIMIT 2""",
                                 (row["id"], int(privacy), job["cutoff"])).fetchall()
+                            for ref in anchors:
+                                citation_spans[row["id"], ref["id"]] = (ref["start"], ref["end"])
+                                # One model window per original. Give the first selected parent's citation priority.
+                                anchor_offsets.setdefault(ref["id"], min(ref["start"], max(0, ref["size"] - SOURCE_WINDOW)))
                             history.append({"id": row["id"], "kind": row["kind"], "topic": row["topic"],
                                             "day": (anchors[0]["local_at"] or "")[:10] if anchors else "",
                                             "source_ids": [ref["id"] for ref in anchors], "text": row["body"]})
@@ -342,7 +351,9 @@ class Meditation:
                         for row in history if len(row["source_ids"]) > i))[:10]
                     if historical_sources:
                         for item in history:
-                            item["source_ids"] = [key for key in item["source_ids"] if key in historical_sources]
+                            item["source_ids"] = [key for key in item["source_ids"] if key in historical_sources
+                                                  and citation_spans[item["id"], key][0] >= anchor_offsets[key]
+                                                  and citation_spans[item["id"], key][1] <= anchor_offsets[key] + SOURCE_WINDOW]
                         marks = ",".join("?" for _ in historical_sources)
                         older = db.execute(f"""SELECT id,role,body,privacy,recorded,
                             (SELECT local_at FROM evidence_clock WHERE evidence=evidence.id) AS local_at FROM evidence
@@ -359,6 +370,10 @@ class Meditation:
                         offsets = {row["id"]: row["next_offset"] for row in batch}
                         for item in batch_inputs:
                             item["offset"] = str(offsets[item["id"]])
+                    else:
+                        for item in batch_inputs:
+                            if item["id"] in historical_sources and anchor_offsets[item["id"]]:
+                                item["offset"] = str(anchor_offsets[item["id"]])
                     db.executemany("INSERT INTO run_inputs VALUES (?,?)", [(run, row["id"]) for row in batch_inputs])
                     db.executemany("INSERT INTO run_memories VALUES (?,'context',?)", [(run, key) for key in context_ids])
                 try:

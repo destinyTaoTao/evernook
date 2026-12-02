@@ -48,6 +48,48 @@ class ConsolidationTests(TestCase):
         with patch.object(self.router, "summarize", return_value=drafts):
             return self.worker.run_dream()
 
+    def test_dream_can_verify_a_shared_method_cited_past_the_first_window(self):
+        quote = "样例索引要先分段构建。"
+        prefix = "前半段。" * 200
+        raw = self.ledger.capture(self.token, Event("fixture", "long", "user", prefix + quote))
+        ref = EvidenceRef(raw, len(prefix), len(prefix + quote), quote)
+        with self.ledger.transaction(write=True) as db:
+            key = self.worker.memory._propose(db, Draft("episode", "long", quote, (ref,), topic="工作项目"),
+                                              materialize=True)
+        other = self.parent("second", "样例索引通过分段构建验证。")
+        draft = self.merge([(key, {"id": raw, "quote": quote}), other])
+        reply = {"choices": [{"message": {"content": json.dumps({"drafts": [draft]})}}]}
+        with patch.object(self.router, "_request", return_value=reply) as request:
+            self.assertEqual(self.worker.run_dream()["status"], "completed")
+        payload = json.loads(request.call_args.args[2]["messages"][-1]["content"])
+        window = next(row["text"] for row in payload["sources"] if row["id"] == raw)
+        self.assertIn(quote, window)
+        self.assertLessEqual(len(window), 560)
+        current, = self.read("memories")["items"]
+        self.assertEqual(current["kind"], "insight")
+        with self.ledger.transaction() as db:
+            self.assertIsNotNone(db.execute("SELECT 1 FROM refs WHERE memory=? AND evidence=? AND start=? AND end=?",
+                                            (current["id"], raw, ref.start, ref.end)).fetchone())
+
+    def test_shared_long_source_only_advertises_the_parent_visible_in_its_one_window(self):
+        first, last = "紫色卡片", "青色卡片"
+        text = first + "甲" * 800 + last
+        source = self.ledger.capture(self.token, Event("fixture", "long", "user", text))
+        for slot, quote in (("first", first), ("last", last)):
+            pos = text.index(quote)
+            ref = EvidenceRef(source, pos, pos + len(quote), quote)
+            with self.ledger.transaction(write=True) as db:
+                self.worker.memory._propose(db, Draft("episode", slot, quote, (ref,), topic="工作项目"), materialize=True)
+        reply = {"choices": [{"message": {"content": '{"drafts":[]}'}}]}
+        with patch.object(self.router, "_request", return_value=reply) as request:
+            self.assertEqual(self.worker.run_dream()["status"], "completed")
+        payload = json.loads(request.call_args.args[2]["messages"][-1]["content"])
+        window, = payload["sources"]
+        self.assertEqual(len(payload["background"]), 2)
+        self.assertNotEqual(first in window["text"], last in window["text"])
+        for parent in payload["background"]:
+            self.assertEqual(source in parent["source_ids"], parent["text"] in window["text"])
+
     def test_merge_archives_all_parents_preserves_lineage_and_inherited_withdrawal(self):
         extra = self.ledger.capture(self.token, Event("background", "0", "user", "样例索引的独立依据"))
         parents = [self.parent("one", "昨天启动样例索引的分段构建", at="2026-01-01T00:30:00+08:00",
