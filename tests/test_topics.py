@@ -24,6 +24,38 @@ class TopicTests(TestCase):
         self.app.memory.owner_decide(key, accept=True)
         return key, raw
 
+    def test_selected_topic_quotes_are_current_scoped_and_redacted_across_boundaries(self):
+        text = "仅供核对；联系人 contact@example.org，另有无关笔记。"
+        raw = self.ledger.capture(self.writer, Event("sample", "address", "user", text))
+        start = text.index("contact")
+        key = self.app.memory.propose(Draft("episode", "address", "合成联系人",
+            (EvidenceRef(raw, start, start + 7, "contact"),), topic="工作项目"))
+        self.app.memory.owner_decide(key, accept=True)
+        def quotes(topic, **kwargs):
+            return self.app.dispatch(self.reader, "read_topic", {"topic": topic, "memory_id": key, **kwargs})["quotes"]
+        self.assertEqual([q["text"] for q in quotes("工作项目")], ["[redacted]"])
+        self.assertEqual([q["text"] for q in quotes("工作项目", egress=False)], ["contact"])
+        self.assertEqual(quotes("日常生活"), [])
+        self.ledger.hide(raw)
+        self.assertEqual(quotes("工作项目"), [])
+        private, _ = self.add("local", "合成私人引文", "工作项目", Privacy.PRIVATE)
+        self.assertEqual(self.app.read_topic(self.reader, "工作项目", memory_id=private)["quotes"], [])
+        with self.assertRaises(MemoryFailure):
+            self.app.read_topic(self.writer, "工作项目", memory_id=private)
+
+    def test_selected_quote_fits_as_a_whole_and_old_fact_leaves_current_topic(self):
+        old, _ = self.add("venue", "合成约定" * 100, "工作项目", kind="fact")
+        limited = self.app.read_topic(self.reader, "工作项目", memory_id=old, budget=512)
+        self.assertEqual(limited["quotes"], [])
+        self.assertTrue(limited["truncated"])
+        self.assertLessEqual(len(encode(limited).encode()), 512)
+        source = self.ledger.capture(self.writer, Event("sample", "changed", "user", "改到西门"))
+        new = self.app.memory.propose(Draft("fact", "venue", "改到西门", (EvidenceRef(source, 0, 4, "改到西门"),),
+                                           action="change", target=old, topic="工作项目"))
+        self.app.memory.owner_decide(new, accept=True)
+        self.assertEqual(self.app.read_topic(self.reader, "工作项目", memory_id=old)["quotes"], [])
+        self.assertEqual(self.app.read_topic(self.reader, "工作项目", memory_id=new)["quotes"][0]["text"], "改到西门")
+
     def test_hidden_private_and_excluded_sources_leave_all_topic_surfaces(self):
         key, raw = self.add("one", "蓝盒验收记录", "工作项目")
         self.add("two", "蓝盒日程", "日常生活", Privacy.PRIVATE)

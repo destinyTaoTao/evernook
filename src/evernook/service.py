@@ -19,7 +19,7 @@ from .ledger import Ledger
 from .meditation import Meditation
 from .memory import DEFAULT_BUDGET, Memory
 from .models import Event, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
-from .providers import ModelRouter, NoRedirect
+from .providers import ModelRouter, NoRedirect, source_span
 from .safety import credential_signal
 from .vector import VectorSearch
 from .wire import NONCE_SIZE, REQUEST, RESPONSE, open_envelope, seal, shared_key
@@ -69,10 +69,27 @@ class Application:
             ceiling = self._read_ceiling(db, token, budget, egress)
             return topics.bounded_index(topics.index(db, ceiling, timestamp(), preview=True, egress=egress), budget)
 
-    def read_topic(self, token: str, topic: str, *, budget: int = 8192, egress: bool = True) -> dict[str, Any]:
+    def read_topic(self, token: str, topic: str, *, budget: int = 8192, egress: bool = True,
+                   memory_id: str | None = None) -> dict[str, Any]:
         result: dict[str, Any] = {"topic": topics.validate(topic), "items": [], "truncated": False}
         with self.ledger.transaction() as db:
             ceiling = self._read_ceiling(db, token, budget, egress)
+            if memory_id is not None:
+                result["quotes"] = []
+                if not topics.contains_current(db, ceiling, timestamp(), topic, identifier(memory_id)):
+                    return result
+                for ref in db.execute("""SELECT e.id,e.role,e.occurred,e.body,r.start,r.end FROM refs r
+                        JOIN evidence e ON e.id=r.evidence WHERE r.memory=? AND e.hidden=0 AND e.privacy<=?
+                        ORDER BY e.occurred,e.id,r.start,r.end""", (memory_id, ceiling)):
+                    try:
+                        quote = source_span(ref["body"], ref["start"], ref["end"], egress)
+                    except MemoryFailure:
+                        result["truncated"] = True
+                        continue
+                    item = {"id": ref["id"], "role": ref["role"], "occurred_at": ref["occurred"],
+                            "start": ref["start"], "end": ref["end"], "text": quote}
+                    self.memory._add(result, "quotes", item, budget, budget, egress=egress)
+                return result
             for position, row in enumerate(topics.items(db, ceiling, timestamp(), topic)):
                 if position == 50:
                     result["truncated"] = True

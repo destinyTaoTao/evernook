@@ -108,6 +108,11 @@ def items(db: sqlite3.Connection, ceiling: int, now: str, topic: str, *, query: 
     return db.execute(sql, [*values, query])
 
 
+def contains_current(db: sqlite3.Connection, ceiling: int, now: str, topic: str, key: str) -> bool:
+    sql = _current(db) + "SELECT 1 FROM current_topics WHERE topic=? AND id=?"
+    return db.execute(sql, (ceiling, now, topic, key)).fetchone() is not None
+
+
 def bounded_index(rows: list[dict[str, Any]], budget: int) -> dict[str, Any]:
     result: dict[str, Any] = {"topic_index": [], "truncated": False}
     for row in rows:

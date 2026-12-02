@@ -94,7 +94,11 @@ def _memory_line(row: dict[str, Any], label: str) -> str:
 
 
 def topic_markdown(bundle: dict[str, Any], budget: int) -> str:
-    rows = (_memory_line(row, _KINDS.get(row["kind"], row["kind"])) for row in bundle["items"])
+    if "quotes" in bundle:
+        quotes = (_memory_line(row, f"引文 · {row['role']}") for row in bundle["quotes"])
+        return _markdown("条目引文", quotes, budget, bundle["truncated"])
+    rows = (_memory_line(row, _KINDS.get(row["kind"], row["kind"]))
+            + (f" · 条目 ID {row['id']}" if "id" in row else "") for row in bundle["items"])
     return _markdown("主题记忆", rows, budget, bundle["truncated"])
 
 

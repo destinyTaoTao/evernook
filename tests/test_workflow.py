@@ -521,6 +521,11 @@ class WorkflowTests(TestCase):
                                 search = await session.call_tool("recall", {"query": "发布日", "topic": "软件开发"})
                                 key = search.structured_content["memories"][0]["fact_key"]
                                 self.assertIn(key, page.content[0].text)
+                                memory_id = page.content[0].text.split("条目 ID ", 1)[1].split()[0]
+                                self.assertEqual("fact:" + memory_id, key)
+                                quotes = await session.call_tool("read_topic", {"topic": "软件开发", "memory_id": memory_id})
+                                self.assertIn("引文 · user", quotes.content[0].text)
+                                self.assertIn("测试发布日是周三", quotes.content[0].text)
                                 detail = await session.call_tool("read_fact", {"slot": key})
                                 self.assertIn("测试发布日是周三", detail.content[0].text)
                                 self.assertNotIn("opaque.fixture", detail.content[0].text)

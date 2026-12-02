@@ -97,6 +97,11 @@ def source_preview(row: dict[str, str], remote: bool) -> str:
         return model_preview(text, remote, SOURCE_WINDOW)
     start = int(row["offset"])
     end = min(start + SOURCE_WINDOW, len(text))
+    return source_span(text, start, end, remote)
+
+
+def source_span(text: str, start: int, end: int, remote: bool) -> str:
+    """Render a cited range while detecting sensitive data across its boundaries."""
     if not remote:
         return text[start:end]
     if credential_signal(text):

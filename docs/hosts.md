@@ -16,7 +16,7 @@ EverNook 服务在固定环回地址上运行。每个宿主使用独立令牌�
 | pin | evidence，来自当前入口的用户原话 ID | capture |
 | context | query，可选 topic、budget、deep、egress、remote_embedding、exclude_evidence | recall |
 | memory_map | 可选 budget、egress。返回当前可见主题、数量、更新时间和摘录 | recall |
-| read_topic | topic，可选 budget、egress。最多返回 50 条当前记忆 | recall |
+| read_topic | topic，可选 budget、egress。列表最多返回 50 条当前记忆；带 memory_id 时按该主题的当前可见版本返回 quotes（来源 id、角色、时间、起止字符、引文）。条目失效或不可读返回空列表 | recall |
 | read_fact | slot，可用 fact_key 或已知槽；可选 valid_at、known_at、budget、egress | recall |
 | status | 无，返回近期任务状态与计数 | 独立 confirm 或 private_confirm |
 | evidence | evidence | recall。本地读取 Private 需要 private |

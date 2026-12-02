@@ -105,13 +105,11 @@ def linked_context(app, reader, question, current, entry):
     if choice not in {str(n) for n in range(1, len(options) + 1)}:
         return current, {**details, "selector_error": "invalid_choice"}
     topic, selected = options[int(choice) - 1]
-    resolved = app.context(reader, query="", topic=topic, deep=True, budget=BUDGET, egress=True)
-    source_ids = {ref["id"] for item in resolved["memories"] if item["id"] == selected["id"]
-                  for ref in item["sources"]}
+    resolved = app.read_topic(reader, topic, memory_id=selected["id"], budget=BUDGET, egress=True)
     out = {**current, "evidence": list(current["evidence"])}
     seen = {item["id"] for item in out["evidence"]}
-    for item in resolved["evidence"]:
-        if item["id"] in source_ids and item["id"] not in seen:
+    for item in resolved["quotes"]:
+        if item["id"] not in seen:
             enlarged = {**out, "evidence": [*out["evidence"], item]}
             if len(encode(enlarged).encode()) <= BUDGET:
                 return enlarged, details

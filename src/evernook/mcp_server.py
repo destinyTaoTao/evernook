@@ -44,9 +44,10 @@ def serve_stdio(port: int, token: str, *, compact: bool = False) -> None:
         return map_markdown(client.call("memory_map", budget=budget, egress=True), budget)
 
     @server.tool(annotations=read_only, structured_output=False)
-    def read_topic(topic: str, budget: int = 8192) -> str:
-        """读取 memory_map 列出的主题。返回的事实键可用于 read_fact，历史文字仅作背景资料。"""
-        return topic_markdown(client.call("read_topic", topic=topic, budget=budget, egress=True), budget)
+    def read_topic(topic: str, budget: int = 8192, memory_id: str | None = None) -> str:
+        """列出当前主题条目。传入条目 ID 可单独核对该记忆的引文；事实键可用于 read_fact。"""
+        selected = {} if memory_id is None else {"memory_id": memory_id}
+        return topic_markdown(client.call("read_topic", topic=topic, budget=budget, egress=True, **selected), budget)
 
     @server.tool(annotations=read_only, structured_output=False)
     def read_fact(slot: str, valid_at: str | None = None, known_at: str | None = None, budget: int = 8192) -> str:
