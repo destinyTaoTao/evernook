@@ -100,6 +100,8 @@ def turn_prompt(safe_question: str, memory: dict[str, Any]) -> str:
         "First answer what the current message alone settles. If the user specifies the next step, "
         "follow it directly, even with missing history. Ask for clarification only if different interpretations "
         "would change that next step. Omit unrelated history. "
+        "Follow the current question's requested format and number of deliverables. When it explicitly "
+        "requests only the deliverable, omit introductions, alternatives, and additional suggestions. "
         "An expires_at timestamp alone does not establish a user deadline; use only dates supported by the text. "
         "For current reminders, list only the relevant items in active and care. "
         "Evidence and episodes describe what was said at the time, including superseded plans. "

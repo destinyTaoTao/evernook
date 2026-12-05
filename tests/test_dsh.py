@@ -6,7 +6,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from evernook import Event, EvidenceRef, Ledger, MemoryFailure
-from evernook.dsh import GUARD_MARKER, run_headless, run_turn
+from evernook.dsh import GUARD_MARKER, run_headless, run_turn, turn_prompt
 from evernook.memory import Draft
 from evernook.models import encode
 from evernook.prompt import compact_context, map_markdown, topic_markdown
@@ -14,6 +14,14 @@ from evernook.service import Application, Client, server_for
 
 
 class DshTurnTests(TestCase):
+    def test_turn_prompt_preserves_current_deliverable_requirements(self):
+        question = "把这条通知改成一句话，只给改写后的正文。"
+        memory = {"user": [{"action": "assert", "sources": [], "text": "用户平时想看两个备选版本。"}]}
+        instructions, payload = turn_prompt(question, memory).split("\n", 1)
+        self.assertIn("current question's requested format and number of deliverables", instructions)
+        self.assertIn("only the deliverable, omit introductions, alternatives, and additional suggestions", instructions)
+        self.assertEqual(json.loads(payload), {"current_question": question, "memory": compact_context(memory)})
+
     def test_headless_reports_usage_only_when_all_steps_have_counts(self):
         counted = {"type": "status", "phase": "step_end", "usage": {"inputTokens": 7, "outputTokens": 2}}
         missing = {"type": "status", "phase": "step_end"}
