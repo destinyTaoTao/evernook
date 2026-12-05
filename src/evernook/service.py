@@ -70,6 +70,46 @@ class Application:
             ceiling = self._read_ceiling(db, token, budget, egress)
             return topics.bounded_index(topics.index(db, ceiling, timestamp(), preview=True, egress=egress), budget)
 
+    def _add_quotes(self, db: sqlite3.Connection, result: dict[str, Any], memory_id: str,
+                    ceiling: int, budget: int, egress: bool, *, reserve: int = 1) -> bool:
+        all_fit = True
+        for ref in db.execute("""SELECT e.id,e.role,e.occurred,e.body,r.start,r.end FROM refs r
+                JOIN evidence e ON e.id=r.evidence WHERE r.memory=? AND e.hidden=0 AND e.privacy<=?
+                ORDER BY e.occurred,e.id,r.start,r.end""", (memory_id, ceiling)):
+            try:
+                quote = source_span(ref["body"], ref["start"], ref["end"], egress)
+            except MemoryFailure:
+                result["truncated"] = True
+                all_fit = False
+                continue
+            item = {"id": ref["id"], "role": ref["role"], "occurred_at": ref["occurred"],
+                    "start": ref["start"], "end": ref["end"], "text": quote}
+            if not self.memory._add(result, "quotes", item, budget, budget, egress=egress, reserve=reserve):
+                all_fit = False
+        return all_fit
+
+    def _add_fact_with_quotes(self, db: sqlite3.Connection, result: dict[str, Any], item: dict[str, Any],
+                              ceiling: int, budget: int, egress: bool) -> None:
+        # Measure using the actual response and the shorter status of a partial result.
+        result["truncated"] = True
+        if egress:
+            try:
+                self.memory._egress_item("items", item)
+            except MemoryFailure:
+                return
+        result["fact"] = item
+        if len(encode(result).encode()) > budget:
+            result["fact"] = None
+            return
+        if self._add_quotes(db, result, item["id"], ceiling, budget, egress, reserve=0):
+            result["truncated"] = False
+            if len(encode(result).encode()) > budget:
+                result["truncated"] = True
+                if result["quotes"]:
+                    result["quotes"].pop()
+                else:
+                    result["fact"] = None
+
     def read_topic(self, token: str, topic: str, *, budget: int = 8192, egress: bool = True,
                    memory_id: str | None = None) -> dict[str, Any]:
         result: dict[str, Any] = {"topic": topics.validate(topic), "items": [], "truncated": False}
@@ -79,17 +119,7 @@ class Application:
                 result["quotes"] = []
                 if not topics.contains_current(db, ceiling, timestamp(), topic, identifier(memory_id)):
                     return result
-                for ref in db.execute("""SELECT e.id,e.role,e.occurred,e.body,r.start,r.end FROM refs r
-                        JOIN evidence e ON e.id=r.evidence WHERE r.memory=? AND e.hidden=0 AND e.privacy<=?
-                        ORDER BY e.occurred,e.id,r.start,r.end""", (memory_id, ceiling)):
-                    try:
-                        quote = source_span(ref["body"], ref["start"], ref["end"], egress)
-                    except MemoryFailure:
-                        result["truncated"] = True
-                        continue
-                    item = {"id": ref["id"], "role": ref["role"], "occurred_at": ref["occurred"],
-                            "start": ref["start"], "end": ref["end"], "text": quote}
-                    self.memory._add(result, "quotes", item, budget, budget, egress=egress)
+                self._add_quotes(db, result, memory_id, ceiling, budget, egress)
                 return result
             for position, row in enumerate(topics.items(db, ceiling, timestamp(), topic)):
                 if position == 50:
@@ -99,38 +129,47 @@ class Application:
         return result
 
     def read_fact(self, token: str, slot: str, *, valid_at: str | None = None, known_at: str | None = None,
-                  previous: bool = False, budget: int = 8192, egress: bool = True) -> dict[str, Any]:
+                  previous: bool = False, include_quotes: bool = False, budget: int = 8192,
+                  egress: bool = True) -> dict[str, Any]:
         identifier(slot)
-        if type(previous) is not bool:
+        if type(previous) is not bool or type(include_quotes) is not bool:
             raise MemoryFailure("invalid_arguments")
+        result: dict[str, Any] = {"fact": None, "truncated": False}
+        if include_quotes:
+            result["quotes"] = []
         effective, known = timestamp(valid_at), timestamp(known_at)
         with self.ledger.transaction() as db:
             ceiling = self._read_ceiling(db, token, budget, egress)
             if re.fullmatch(r"fact:[a-f0-9]{32}", slot):
                 anchor = readable_memory(db, ceiling, slot[5:])
                 if anchor is None or anchor["kind"] != "fact" or anchor["state"] != "active":
-                    return {"fact": None, "truncated": False}
+                    return result
                 slot = anchor["slot"]
             row = self.memory._fact(db, slot, effective, known, ceiling)
             if (row is None or (row["expires"] and row["expires"] <= effective)
                     or readable_memory(db, ceiling, row["id"]) is None):
-                return {"fact": None, "truncated": False}
+                return result
             if previous:
                 # Query effective time just before this version. Following target directly
                 # could resurrect a corrected statement that was never true.
                 try:
                     before = datetime.fromisoformat(row["valid"]) - timedelta(microseconds=1)
                 except OverflowError:
-                    return {"fact": None, "truncated": False}
+                    return result
                 effective = timestamp(before.isoformat())
                 row = self.memory._fact(db, slot, effective, known, ceiling)
                 if (row is None or row["action"] in {"dispute", "retract"}
                         or row["expires"] and row["expires"] <= effective
                         or readable_memory(db, ceiling, row["id"]) is None):
-                    return {"fact": None, "truncated": False}
+                    return result
+            item = self.memory._item(db, row)
+            if include_quotes:
+                self._add_fact_with_quotes(db, result, item, ceiling, budget, egress)
+                return result
             frame: dict[str, Any] = {"items": [], "truncated": False}
-            self.memory._add(frame, "items", self.memory._item(db, row), budget, budget, egress=egress)
-            return {"fact": next(iter(frame["items"]), None), "truncated": frame["truncated"]}
+            self.memory._add(frame, "items", item, budget, budget, egress=egress)
+            result.update(fact=next(iter(frame["items"]), None), truncated=frame["truncated"])
+        return result
 
     def capture(self, token: str, *, receipt_details: bool = False, **payload: Any) -> dict[str, Any]:
         if type(receipt_details) is not bool:

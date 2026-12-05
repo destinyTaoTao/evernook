@@ -622,24 +622,30 @@ class Memory:
                 "session": row["session"], "occurred_at": row["occurred"], "pinned": pinned, "privacy": row["privacy"]}
 
     @staticmethod
+    def _egress_item(layer: str, item: dict[str, Any]) -> None:
+        item["text"] = redact_for_egress(item["text"])
+        for field in ("entry", "session", "branch"):
+            item.pop(field, None)
+        if item.get("slot") not in SAFE_SLOTS.get(layer, frozenset()):
+            item.pop("slot", None)
+        if item.get("kind") == "fact":
+            item["fact_key"] = "fact:" + item["id"]
+
+    @staticmethod
     def _add(bundle: dict[str, Any], layer: str, item: dict[str, Any], total: int, limit: int,
-             *, egress: bool) -> None:
+             *, egress: bool, reserve: int = 1) -> bool:
         if egress:
             try:
-                item["text"] = redact_for_egress(item["text"])
+                Memory._egress_item(layer, item)
             except MemoryFailure:
                 bundle["truncated"] = True
-                return
-            for field in ("entry", "session", "branch"):
-                item.pop(field, None)
-            if item.get("slot") not in SAFE_SLOTS.get(layer, frozenset()):
-                item.pop("slot", None)
-            if item.get("kind") == "fact":
-                item["fact_key"] = "fact:" + item["id"]
+                return False
         bundle[layer].append(item)
-        if len(encode(bundle[layer]).encode()) > limit or len(encode(bundle).encode()) > total - 1:
+        if len(encode(bundle[layer]).encode()) > limit or len(encode(bundle).encode()) > total - reserve:
             bundle[layer].pop()
             bundle["truncated"] = True
+            return False
+        return True
 
     @staticmethod
     def _memory_candidates(db: sqlite3.Connection, expression: str, vector_ids: Sequence[str],

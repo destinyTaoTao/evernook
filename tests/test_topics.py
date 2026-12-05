@@ -104,22 +104,120 @@ class TopicTests(TestCase):
 
     def test_previous_fact_uses_effective_history_and_keeps_knowledge_cutoff(self):
         def version(source, body, **kwargs):
-            raw = self.ledger.capture(self.writer, Event("venue", source, "user", body))
-            mid = self.app.memory.propose(Draft("fact", "venue", body, (EvidenceRef(raw, 0, len(body), body),), **kwargs))
+            original = "📌：" + body + "。"
+            raw = self.ledger.capture(self.writer, Event("venue", source, "user", original,
+                                                        occurred_at="2019-12-31T23:00:00+08:00"))
+            mid = self.app.memory.propose(Draft("fact", "venue", body, (EvidenceRef(raw, 2, 2 + len(body), body),),
+                                               **kwargs))
             self.app.memory.owner_decide(mid, accept=True)
             return mid, raw
         first, raw = version("first", "东门", valid_at="2020-01-01T00:00:00Z")
-        second, _ = version("second", "南门", action="change", target=first, valid_at="2020-03-01T00:00:00Z")
+        second, wrong_raw = version("second", "南门", action="change", target=first, valid_at="2020-03-01T00:00:00Z")
         cutoff = self.app.read_fact(self.reader, "venue")["fact"]["known_at"]
-        third, _ = version("third", "西门", action="correct", target=second)
-        self.assertEqual(self.app.read_fact(self.reader, "fact:" + third, previous=True)["fact"]["id"], first)
-        self.assertEqual(self.app.read_fact(self.reader, "venue", known_at=cutoff, previous=True)["fact"]["id"], first)
-        self.assertIsNone(self.app.read_fact(self.reader, "venue", valid_at="2020-02-01T00:00:00Z",
-                                            previous=True)["fact"])
+        third, corrected_raw = version("third", "西门", action="correct", target=second)
+        legacy = self.app.read_fact(self.reader, "venue", previous=True)
+        self.assertEqual(set(legacy), {"fact", "truncated"})
+        self.assertEqual(self.app.read_fact(self.reader, "venue", previous=True, include_quotes=False), legacy)
+        prior = self.app.read_fact(self.reader, "fact:" + third, previous=True, include_quotes=True)
+        self.assertEqual(prior, {**legacy, "quotes": [{"id": raw, "role": "user",
+            "occurred_at": "2019-12-31T15:00:00.000000+00:00", "start": 2, "end": 4, "text": "东门"}]})
+        for filters, expected_version, expected_source in (
+            ({"known_at": cutoff, "previous": True}, first, raw),
+            ({"known_at": cutoff}, second, wrong_raw),
+            ({}, third, corrected_raw),
+            ({"valid_at": "2020-02-01T00:00:00Z"}, first, raw),
+        ):
+            result = self.app.read_fact(self.reader, "venue", include_quotes=True, **filters)
+            self.assertEqual(result["fact"]["id"], expected_version)
+            self.assertEqual([quote["id"] for quote in result["quotes"]], [expected_source])
+        empty = {"fact": None, "quotes": [], "truncated": False}
+        self.assertEqual(self.app.read_fact(self.reader, "venue", valid_at="2020-02-01T00:00:00Z",
+                                            previous=True, include_quotes=True), empty)
+        self.assertEqual(self.app.read_fact(self.reader, "unknown", include_quotes=True), empty)
         self.ledger.hide(raw)
-        self.assertIsNone(self.app.read_fact(self.reader, "venue", previous=True)["fact"])
-        with self.assertRaisesRegex(MemoryFailure, "invalid_arguments"):
-            self.app.dispatch(self.reader, "read_fact", {"slot": "venue", "previous": "true"})
+        self.assertEqual(self.app.read_fact(self.reader, "venue", previous=True, include_quotes=True), empty)
+        for flag in ("previous", "include_quotes"):
+            with self.assertRaisesRegex(MemoryFailure, "invalid_arguments"):
+                self.app.dispatch(self.reader, "read_fact", {"slot": "venue", flag: "true"})
+
+    def test_fact_quotes_fit_the_full_response_and_share_egress_filtering(self):
+        original = "仅供核对 contact@example.org"
+        raw = self.ledger.capture(self.writer, Event("sample", "contact", "user", original,
+                                                    occurred_at="2020-01-01T00:00:00Z"))
+        start = original.index("contact")
+        long = "合成原话" * 80
+        large = self.ledger.capture(self.writer, Event("sample", "long", "user", long))
+        key = self.app.memory.propose(Draft("fact", "contact", "合成联系人", (
+            EvidenceRef(raw, start, start + 7, "contact"), EvidenceRef(large, 0, len(long), long))))
+        self.app.memory.owner_decide(key, accept=True)
+        shown = self.app.read_fact(self.reader, "contact", include_quotes=True)
+        self.assertEqual(shown["quotes"][0]["text"], "[redacted]")
+        self.assertEqual(shown["quotes"][0]["end"] - shown["quotes"][0]["start"], 7)
+        local = self.app.read_fact(self.reader, "contact", include_quotes=True, egress=False)
+        self.assertEqual([quote["text"] for quote in local["quotes"]], ["contact", long])
+        limited = self.app.read_fact(self.reader, "contact", include_quotes=True, budget=700)
+        self.assertEqual(limited, {"fact": shown["fact"], "quotes": [shown["quotes"][0]], "truncated": True})
+        self.assertLessEqual(len(encode(limited).encode()), 700)
+        self.add("long-summary", long, "工作项目", kind="fact")
+        self.assertEqual(self.app.read_fact(self.reader, "long-summary", include_quotes=True, budget=512),
+                         {"fact": None, "quotes": [], "truncated": True})
+        private, _ = self.add("private", "合成私人事实", "工作项目", Privacy.PRIVATE, kind="fact")
+        no_private = self.ledger.pair("public-reader", {"recall"})
+        empty = {"fact": None, "quotes": [], "truncated": False}
+        self.assertEqual(self.app.read_fact(self.reader, "private", include_quotes=True), empty)
+        self.assertEqual(self.app.read_fact(no_private, "private", include_quotes=True, egress=False), empty)
+        result = self.app.read_fact(self.reader, "private", include_quotes=True, egress=False)
+        self.assertEqual(result["fact"]["id"], private)
+        self.assertEqual([quote["text"] for quote in result["quotes"]], ["合成私人事实"])
+        with self.assertRaisesRegex(MemoryFailure, "permission_denied"):
+            self.app.read_fact(self.writer, "contact", include_quotes=True)
+
+    def test_fact_quotes_do_not_expose_hidden_model_basis(self):
+        text = "合成事实依据"
+        raw = self.ledger.capture(self.writer, Event("sample", "reference", "user", text))
+        basis = self.ledger.capture(self.writer, Event("sample", "basis", "user", "其他上下文依据"))
+        draft = Draft("fact", "basis", "合成事实", (EvidenceRef(raw, 0, len(text), text),))
+        with self.ledger.transaction(write=True) as db:
+            key = self.app.memory._propose(db, draft, basis=frozenset({basis}))
+        self.app.memory.owner_decide(key, accept=True)
+        shown = self.app.read_fact(self.reader, "basis", include_quotes=True)
+        self.assertEqual([quote["id"] for quote in shown["quotes"]], [raw])
+        self.ledger.hide(basis)
+        self.assertEqual(self.app.read_fact(self.reader, "basis", include_quotes=True),
+                         {"fact": None, "quotes": [], "truncated": False})
+
+    def test_fact_quotes_pack_to_the_last_response_byte(self):
+        text = "合成事实摘要和背景" * 24
+        refs = []
+        for i, quote in enumerate(("第一条简短引文", "第二条较长引文" * 6), start=1):
+            raw = self.ledger.capture(self.writer, Event("sample", f"edge-{i}", "user", quote,
+                                                        occurred_at=f"2020-01-0{i}T00:00:00Z"))
+            refs.append(EvidenceRef(raw, 0, len(quote), quote))
+        key = self.app.memory.propose(Draft("fact", "exact-budget", text, tuple(refs)))
+        self.app.memory.owner_decide(key, accept=True)
+
+        full = self.app.read_fact(self.reader, "exact-budget", include_quotes=True)
+        self.assertEqual(len(full["quotes"]), 2)
+        self.assertFalse(full["truncated"])
+        fact_only = {**full, "quotes": [], "truncated": True}
+        first_quote = {**full, "quotes": full["quotes"][:1], "truncated": True}
+        empty = {**fact_only, "fact": None}
+        fact_bytes = len(encode(fact_only).encode())
+        first_bytes = len(encode(first_quote).encode())
+        full_bytes = len(encode(full).encode())
+        for budget, expected in (
+            (fact_bytes - 1, empty),
+            (fact_bytes, fact_only),
+            (fact_bytes + 1, fact_only),
+            (first_bytes - 1, fact_only),
+            (first_bytes, first_quote),
+            (full_bytes - 1, first_quote),
+            (full_bytes, full),
+        ):
+            with self.subTest(budget=budget):
+                result = self.app.read_fact(self.reader, "exact-budget", include_quotes=True, budget=budget)
+                self.assertEqual(result, expected)
+                self.assertLessEqual(len(encode(result).encode()), budget)
 
     def test_upgrade_backfills_legacy_records_and_is_repeatable(self):
         key, _ = self.add("sample", "旧账本的合成项目", None)
@@ -140,13 +238,16 @@ class TopicTests(TestCase):
                                             expires_at="2020-01-03T00:00:00Z"))
         self.app.memory.owner_decide(key, accept=True)
         self.assertEqual(self.app.read_fact(self.reader, "dated", valid_at="2020-01-02T00:00:00Z")["fact"]["id"], key)
-        self.assertIsNone(self.app.read_fact(self.reader, "dated")["fact"])
+        empty = {"fact": None, "quotes": [], "truncated": False}
+        self.assertEqual(self.app.read_fact(self.reader, "dated", include_quotes=True), empty)
+        dated = self.app.read_fact(self.reader, "dated", valid_at="2020-01-02T00:00:00Z", include_quotes=True)
+        self.assertEqual([quote["id"] for quote in dated["quotes"]], [raw])
         approval = self.ledger.capture(self.writer, Event("sample", "confirm", "user", "收到", proposal=key, approve=True))
         draft = Draft("fact", "receipt", "收到", (EvidenceRef(approval, 0, 2, "收到"),))
         receipt_fact = self.app.memory.propose(draft)
         self.app.memory.owner_decide(receipt_fact, accept=True)
         for slot in ("receipt", "fact:" + receipt_fact):
-            self.assertIsNone(self.app.read_fact(self.reader, slot)["fact"])
+            self.assertEqual(self.app.read_fact(self.reader, slot, include_quotes=True), empty)
 
     def test_topic_query_ranks_unique_match_before_truncating_recent_hits(self):
         target, _ = self.add("original", "蓝盒子 ALPINE-5720", "工作项目")

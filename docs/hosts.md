@@ -17,7 +17,7 @@ EverNook 服务在固定环回地址上运行。每个宿主使用独立令牌�
 | context | query，可选 topic、budget、deep、egress、remote_embedding、exclude_evidence | recall |
 | memory_map | 可选 budget、egress。返回当前可见主题、数量、更新时间和摘录 | recall |
 | read_topic | topic，可选 budget、egress。列表最多返回 50 条当前记忆；带 memory_id 时按该主题的当前可见版本返回 quotes（来源 id、角色、时间、起止字符、引文）。条目失效或不可读返回空列表 | recall |
-| read_fact | slot，可用 fact_key 或已知槽；可选 valid_at、known_at、budget、egress。previous=true 读取所选版本生效前一刻的有效事实，沿用同一获知截止时间和权限；无可见前值时 fact 为空 | recall |
+| read_fact | slot，可用 fact_key 或已知槽；可选 valid_at、known_at、previous、include_quotes、budget、egress | recall |
 | status | 无，返回近期任务状态与计数 | 独立 confirm 或 private_confirm |
 | evidence | evidence | recall。本地读取 Private 需要 private |
 | fact | slot，可选 valid_at、known_at | recall |
@@ -28,6 +28,12 @@ EverNook 服务在固定环回地址上运行。每个宿主使用独立令牌�
 session 和 source 使用宿主稳定 ID。跨运行重试时保留 branch 和原始参数。occurred_at 接受带时区的 ISO 8601 或 Unix 毫秒整数。前者保留来源日历，后者只表明瞬间。未填写时保存时间用作发生时间。receipt_details=true 时，回执还返回本次是否新建及是否为可见 Normal，供宿主决定是否展示。privacy 为 0（Normal）、1（Private）或 2（Secret）。Secret 默认拒收，须先在可信本机初始化保险库。宿主已保存本轮问题时，可将其回执 ID 作为 exclude_evidence。上下文跳过这条原文和依赖它的派生记忆，版本、确认与撤回仍按当前账本状态判断。
 
 `context.evidence` 中带 `excerpt=true` 的记录为原文节选。`start`、`end` 是原始字符串中以 Unicode 码点计数的左闭右开区间，外发脱敏后文本长度可能变化。仅在原话完整返回超过预算且查询词命中节选时返回，沿用相同来源 ID、角色、时间及访问权限。宿主显示或引用时应标为节选。
+
+`read_fact` 的 `valid_at` 指定生效时间，`known_at` 指定获知截止时间。`previous=true` 读取所选版本生效前一刻的有效事实，沿用同一获知截止时间和权限。更正按该截止时间已知的更正记录生效。当时有效但现已到期的事实可用 `valid_at` 核对。找不到可见版本或有效前值时返回 `fact: null` 和 `truncated: false`。缺少 `recall` 权限时返回 `permission_denied`。
+
+`include_quotes=true` 额外返回 `quotes`，每项包含直接引用的来源 `id`、`role`、`occurred_at`、引文 `text` 和原文区间 `[start, end)`。区间以 Unicode 码点计数。来源、确认及摘要使用的其他依据均按读取时的可见性核验。已撤回的依据不会因指定了历史时间而恢复。Private 仅供附有 `private` 权限且设置 `egress=false` 的本机读取。出机时，在完整原文上匹配隐私标识，再处理引用区间。
+
+`fact` 和 `quotes` 共用完整 JSON 响应的 UTF-8 字节预算。预算或出机过滤导致省略时，`truncated` 为 `true`。引文按完整引用区间装包，未返回事实时 `quotes` 为空。省略 `include_quotes` 或传入 `false` 时，响应只含 `fact` 和 `truncated`。
 
 ### 账本浏览与同步
 
@@ -97,7 +103,7 @@ dsh web --patch ./dsh-recall.yml
 
 可先在另一个采集身份下保存带唯一编号的合成记录，再在 Web 对话中要求“调用 EverNook 查蓝色纸样盒的编号，并引用原话”。工具每次向服务取可出机的上下文，返回原话角色、UTC 时间和本次结果内的来源编号。历史文字一律作为背景资料。关闭此次 Web 会话即退出该接入。该入口只提供按需读取；自动采集和会话结束回执仍由具备采集权限的宿主提供。
 
-MCP 提供 `memory_map`、`read_topic`、`recall` 和 `read_fact`，四者强制使用出机视图。先查地图可获得允许的主题，按主题读取时可用事实键继续查版本。带 topic 的 recall 只返回该主题的当前匹配项；deep 可查关联原话。recall 可选 format="markdown" 返回中文文本，默认沿用 JSON。
+MCP 提供 `memory_map`、`read_topic`、`recall` 和 `read_fact`，四者强制使用出机视图。先查地图可获得允许的主题，按主题读取时可用事实键继续查版本。要核对改动前的原句，调用 `read_fact(previous=true, include_quotes=true)`。Markdown 引文行标注角色、发生时间、来源 ID 和起止字符，换行等不可见字符按 JSON 字符串转义。带 topic 的 recall 只返回该主题的当前匹配项；deep 可查关联原话。recall 可选 format="markdown" 返回中文文本，默认沿用 JSON。
 
 普通 `rpc context` 和默认 `mcp` 保留完整回执 ID 和原文跨度。单轮 `dsh-turn` 和 `mcp --compact` 给模型的投影省略空层并采用轮内来源编号，保留继续查询所需的事实键。预算按服务端完整记忆包的 UTF-8 字节计算。
 
