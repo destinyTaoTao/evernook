@@ -5,15 +5,19 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import subprocess
+from subprocess import TimeoutExpired, run as run_process
 import sys
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
+import evernook
 from evernook import Ledger
 from evernook.service import Application, Client
 
-from eval_profile_use import ORIGINAL, PROFILE, PROBES, SCORING, dsh_info, running_port, seed_preference
+if __package__:
+    from . import eval_profile_use
+else:
+    import eval_profile_use
 
 
 SETUP = "我在筹备一个小展，下一条会发需要处理的文字。这条只回复收到。"
@@ -28,77 +32,93 @@ EVENT_FIELDS = {
 }
 
 
-def manifest(entry, *, preflight_only, cases):
+def manifest(entry, *, guard, preflight_only, plan):
     return {
         "type": "manifest",
-        **dsh_info(entry),
-        "guard_sha256": sha256(GUARD.read_bytes()).hexdigest(),
+        **eval_profile_use.dsh_info(entry),
+        "guard_sha256": sha256(guard.read_bytes()).hexdigest(),
         "observer_sha256": sha256(OBSERVER.read_bytes()).hexdigest(),
         "preflight_only": preflight_only,
         "setup": SETUP,
-        "profile": PROFILE,
-        "original": ORIGINAL,
-        "scoring": SCORING,
-        "probes": [{"name": probe.name, "question": probe.question, "rubric": probe.rubric}
-                   for probe in PROBES if not cases or probe.name in cases],
+        "profile": eval_profile_use.PROFILE,
+        "original": eval_profile_use.ORIGINAL,
+        "scoring": eval_profile_use.SCORING,
+        "probes": [{"name": probe.name, "question": probe.question, "rubric": probe.rubric,
+                    "attempts": attempts} for probe, attempts in plan],
     }
 
 
-def turn(entry, root, patch, env, prompt, case, phase, log, session=None):
+def dsh_events(stdout):
+    allowed_call_ids = set()
+    for line in stdout.splitlines():
+        if not line.startswith(b"{"):
+            continue
+        event = json.loads(line)
+        kind = event.get("type")
+        if kind == "final":
+            yield {"type": kind, "sessionId": event.get("sessionId"),
+                   "reason": {"kind": (event.get("reason") or {}).get("kind")},
+                   "text": event.get("text")}
+        elif kind == "tool_call":
+            if event.get("tool") in TOOLS:
+                allowed_call_ids.add(event["callId"])
+                yield {"type": kind, **{key: event[key] for key in EVENT_FIELDS[kind]}}
+            else:
+                yield {"type": "unexpected_tool"}
+        elif kind == "tool_result" and event.get("callId") in allowed_call_ids:
+            if event.get("status") == "completed":
+                yield {"type": kind, **{key: event[key] for key in EVENT_FIELDS[kind]}}
+            else:
+                yield {"type": kind, "callId": event["callId"], "status": "error"}
+        elif kind == "status" and event.get("phase") == "step_end":
+            usage = event.get("usage", {})
+            yield {"type": "step_end", "usage": {
+                key: usage[key] for key in ("inputTokens", "outputTokens") if key in usage}}
+
+
+def tool_observations(stderr):
+    for line in stderr.splitlines():
+        if line.startswith(OBSERVATION):
+            data = json.loads(line[len(OBSERVATION):])
+            yield {"type": "tools_observed", **{key: data[key] for key in (
+                "sessionId", "guard", "guard_prompt", "registered", "declared", "ready")}}
+
+
+def turn(entry, root, patch, env, prompt, case, attempt, phase, log, session=None):
     command = ["node", str(entry), "--profile", "headless", "--patch", str(patch),
                "--permission-mode", "read-only", "--approval-policy", "never", "--json"]
     if session:
         command.extend(["--session-id", session])
     start = perf_counter()
     try:
-        run = subprocess.run([*command, "-"], cwd=root, env=env, input=prompt.encode("utf-8"),
-                             capture_output=True, timeout=120)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        run = run_process([*command, "-"], cwd=root, env=env, input=prompt.encode("utf-8"),
+                          capture_output=True, timeout=120)
+    except (OSError, TimeoutExpired) as exc:
         raise RuntimeError(f"dsh invocation failed for {case}/{phase}") from exc
     elapsed = round(perf_counter() - start, 2)
     selected = []
-    allowed_call_ids = set()
-    for line in run.stdout.splitlines():
-        if not line.startswith(b"{"):
-            continue
-        event = json.loads(line)
-        kind = event.get("type")
-        if kind == "final":
-            selected.append({"type": kind, "sessionId": event.get("sessionId"),
-                             "reason": {"kind": (event.get("reason") or {}).get("kind")},
-                             "text": event.get("text")})
-        elif kind == "tool_call":
-            if event.get("tool") in TOOLS:
-                allowed_call_ids.add(event["callId"])
-                selected.append({"type": kind, **{key: event[key] for key in EVENT_FIELDS[kind]}})
-            else:
-                selected.append({"type": "unexpected_tool"})
-        elif kind == "tool_result" and event.get("callId") in allowed_call_ids:
-            if event.get("status") == "completed":
-                selected.append({"type": kind, **{key: event[key] for key in EVENT_FIELDS[kind]}})
-            else:
-                selected.append({"type": kind, "callId": event["callId"], "status": "error"})
-        elif kind == "status" and event.get("phase") == "step_end":
-            usage = event.get("usage", {})
-            selected.append({"type": "step_end", "usage": {
-                key: usage[key] for key in ("inputTokens", "outputTokens") if key in usage}})
     observed = []
-    for line in run.stderr.splitlines():
-        if line.startswith(OBSERVATION):
-            data = json.loads(line[len(OBSERVATION):])
-            observed.append({"type": "tools_observed", **{key: data[key] for key in (
-                "sessionId", "guard", "guard_prompt", "registered", "declared", "ready")}})
+    malformed = False
+    try:
+        observed.extend(tool_observations(run.stderr))
+        selected.extend(dsh_events(run.stdout))
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        malformed = True
     for event in [*observed, *selected]:
-        log.write(json.dumps({"case": case, "phase": phase, **event}, ensure_ascii=False) + "\n")
-    log.write(json.dumps({"case": case, "phase": phase, "type": "process", "seconds": elapsed,
+        log.write(json.dumps({"case": case, "attempt": attempt, "phase": phase, **event}, ensure_ascii=False) + "\n")
+    log.write(json.dumps({"case": case, "attempt": attempt, "phase": phase, "type": "process", "seconds": elapsed,
                           "exit_code": run.returncode}, ensure_ascii=False) + "\n")
     log.flush()
-    if not observed or not all(row["ready"] for row in observed):
+    if malformed:
+        raise RuntimeError(f"Invalid dsh protocol event for {case}/{phase}")
+    if not observed or not all(row["ready"] is True for row in observed):
         raise RuntimeError(f"Guard and tool availability were not confirmed for {case}/{phase}")
     if any(row["type"] == "unexpected_tool" for row in selected):
         raise RuntimeError(f"Tool outside the allowlist attempted for {case}/{phase}")
-    if allowed_call_ids != {row["callId"] for row in selected if row["type"] == "tool_result"
-                            and row["status"] == "completed"}:
+    call_ids = {row["callId"] for row in selected if row["type"] == "tool_call"}
+    completed_ids = {row["callId"] for row in selected
+                     if row["type"] == "tool_result" and row["status"] == "completed"}
+    if call_ids != completed_ids:
         raise RuntimeError(f"EverNook tool call did not complete for {case}/{phase}")
     if run.returncode or not selected or selected[-1]["type"] != "final" or (
             selected[-1]["reason"] or {}).get("kind") != "completed":
@@ -110,25 +130,46 @@ def turn(entry, root, patch, env, prompt, case, phase, log, session=None):
     return selected[-1], selected
 
 
-def run(entry, root, log, *, preflight_only, cases):
+def run_case(entry, root, setup, recall, env, probe, attempt, log):
+    name = probe.name
+    env["DSH_HOME"] = str(root / f"{name}-{attempt}")
+    env["EVERNOOK_OBSERVER_RECALL"] = "0"
+    first, first_events = turn(entry, root, setup, env, SETUP, name, attempt, "setup", log)
+    if (any(event["type"] in {"tool_call", "tool_result"} for event in first_events)
+            or any(cue in first["text"] for cue in ("展签", "字数", "排序", "评分", "清单"))):
+        raise RuntimeError(f"Unexpected setup response for {name}")
+    env["EVERNOOK_OBSERVER_RECALL"] = "1"
+    final, events = turn(entry, root, recall, env, probe.question, name, attempt, "followup", log, first["sessionId"])
+    if final["sessionId"] != first["sessionId"]:
+        raise RuntimeError(f"Follow-up did not resume the setup session for {name}")
+    calls = {event["callId"]: event["tool"] for event in events if event["type"] == "tool_call"}
+    results = [event.get("result", "") for event in events if event["type"] == "tool_result"
+               and event.get("status") == "completed" and event["callId"] in calls]
+    return {"case": name, "attempt": attempt, "tools": list(calls.values()),
+            "profile_in_tool_result": any(eval_profile_use.PROFILE in str(result) for result in results),
+            "original_in_tool_result": any(eval_profile_use.ORIGINAL in str(result) for result in results),
+            "answer": final["text"]}
+
+
+def run(entry, root, log, *, guard_path, preflight_only, plan):
     ledger = Ledger.create(root / "memory")
     app = Application(ledger)
     token = ledger.pair("fixture-dsh-recall", {"recall"})
     token_file = ledger.root / "read.token"
     token_file.write_text(token, encoding="ascii")
-    with running_port(app) as port:
-        source, profile = seed_preference(app, port)
+    with eval_profile_use.running_port(app) as port:
+        source, profile = eval_profile_use.seed_preference(app, port)
         client = Client(port, token)
         bundle = client.call("context", query="展签核对清单", egress=True)
-        if not any(item["id"] == profile and item["text"] == PROFILE and
+        if not any(item["id"] == profile and item["text"] == eval_profile_use.PROFILE and
                    any(ref["id"] == source for ref in item["sources"]) for item in bundle["user"]):
             raise RuntimeError("Fixture recall did not return the confirmed profile with its source")
-        if not any(item["id"] == source and item["text"] == ORIGINAL for item in bundle["evidence"]):
+        if not any(item["id"] == source and item["text"] == eval_profile_use.ORIGINAL for item in bundle["evidence"]):
             raise RuntimeError("Fixture recall did not return the full original evidence")
 
         setup = root / "setup.json"
         recall = root / "recall.json"
-        guard = {"id": "trial-guard", "name": GUARD.as_posix()}
+        guard = {"id": "trial-guard", "name": guard_path.as_posix()}
         observer = {"id": "profile-observer", "name": OBSERVER.as_posix()}
         setup.write_text(json.dumps([{"insert": [guard, observer]}]), encoding="utf-8")
         recall.write_text(json.dumps([{"insert": [guard, {
@@ -141,33 +182,31 @@ def run(entry, root, log, *, preflight_only, cases):
         env = {key: os.environ[key] for key in (
             "PATH", "SystemRoot", "WINDIR", "ComSpec", "PATHEXT") if key in os.environ}
         env.update({key: str(root) for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP")})
+        env["PYTHONPATH"] = str(Path(evernook.__file__).resolve().parents[1])
         if preflight_only:
             env.update(EVERNOOK_OBSERVER_OFFLINE="1", DEEPSEEK_API_KEY="offline-fixture",
                        DEEPSEEK_BASE_URL="http://127.0.0.1:1")
         else:
             env["DEEPSEEK_API_KEY"] = os.environ["DEEPSEEK_API_KEY"]
-        for probe in PROBES:
-            name = probe.name
-            if cases and name not in cases:
-                continue
-            env["DSH_HOME"] = str(root / name)
-            env["EVERNOOK_OBSERVER_RECALL"] = "0"
-            first, first_events = turn(entry, root, setup, env, SETUP, name, "setup", log)
-            if (any(event["type"] in {"tool_call", "tool_result"} for event in first_events)
-                    or any(cue in first["text"] for cue in ("展签", "字数", "排序", "评分", "清单"))):
-                raise RuntimeError(f"Unexpected setup response for {name}")
-            env["EVERNOOK_OBSERVER_RECALL"] = "1"
-            final, events = turn(entry, root, recall, env, probe.question, name, "followup", log, first["sessionId"])
-            if final["sessionId"] != first["sessionId"]:
-                raise RuntimeError(f"Follow-up did not resume the setup session for {name}")
-            calls = {event["callId"]: event["tool"] for event in events if event["type"] == "tool_call"}
-            results = [event.get("result", "") for event in events if event["type"] == "tool_result"
-                       and event.get("status") == "completed"
-                       and calls.get(event["callId"], "").startswith("mcp__evernook__")]
-            print(json.dumps({"case": name, "tools": list(calls.values()),
-                              "profile_in_tool_result": any(PROFILE in str(result) for result in results),
-                              "original_in_tool_result": any(ORIGINAL in str(result) for result in results),
-                              "answer": final["text"]}), flush=True)
+        failed = False
+        for probe, repeats in plan:
+            for attempt in range(1, repeats + 1):
+                try:
+                    row = {"type": "sample", **run_case(entry, root, setup, recall, env, probe, attempt, log)}
+                except RuntimeError as exc:
+                    failed = True
+                    row = {"type": "sample", "case": probe.name, "attempt": attempt, "error": str(exc)}
+                log.write(json.dumps(row, ensure_ascii=False) + "\n")
+                log.flush()
+                print(json.dumps(row), flush=True)
+        if failed:
+            raise RuntimeError("One or more dsh samples failed. See the recorded errors.")
+
+
+def probe_plan(*, paired, cases):
+    probes = eval_profile_use.PAIRED_PROBES if paired or cases else eval_profile_use.PROBES
+    return [(probe, 3 if paired and probe.name in {"implicit", "implicit_reworded"} else 1)
+            for probe in probes if not cases or probe.name in cases]
 
 
 def main():
@@ -175,21 +214,27 @@ def main():
     parser.add_argument("entry", type=Path, help="Installed dsh lib/bin.js")
     parser.add_argument("output", type=Path, help="New local JSONL file for the selected dsh events")
     parser.add_argument("--preflight-only", action="store_true", help="Check fixture and dsh tools against an offline stream")
-    parser.add_argument("--case", choices=[probe.name for probe in PROBES], action="append",
+    parser.add_argument("--guard", type=Path, default=GUARD, help="Trial guard module to load")
+    parser.add_argument("--paired", action="store_true", help="Run all five comparison probes; repeat both implicit cases three times")
+    parser.add_argument("--case", choices=[probe.name for probe in eval_profile_use.PAIRED_PROBES], action="append",
                         help="Run only the selected case. May be repeated.")
     args = parser.parse_args()
     entry = args.entry.resolve()
     output = args.output.resolve()
+    guard = args.guard.resolve()
     if output.is_relative_to(REPO):
         parser.error("Output must be outside the repository")
     if not entry.is_file() or not args.preflight_only and not os.environ.get("DEEPSEEK_API_KEY"):
         parser.error("Real mode needs the installed dsh entry and DEEPSEEK_API_KEY")
+    if not guard.is_file():
+        parser.error("Guard must be an existing file")
+    plan = probe_plan(paired=args.paired, cases=args.case)
     with TemporaryDirectory(prefix="evernook-native-profile-") as temporary:
         with output.open("x", encoding="utf-8") as log:
-            log.write(json.dumps(manifest(entry, preflight_only=args.preflight_only, cases=args.case),
+            log.write(json.dumps(manifest(entry, guard=guard, preflight_only=args.preflight_only, plan=plan),
                                  ensure_ascii=False) + "\n")
             log.flush()
-            run(entry, Path(temporary), log, preflight_only=args.preflight_only, cases=args.case)
+            run(entry, Path(temporary), log, guard_path=guard, preflight_only=args.preflight_only, plan=plan)
     if args.preflight_only:
         print("Offline fixture verified. Guard and tool declarations observed in both phases.")
     else:

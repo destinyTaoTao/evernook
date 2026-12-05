@@ -9,9 +9,38 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from scripts import eval_profile_use as runner
+from scripts import smoke_profile_recall as native
 
 
 class ProfileUseTest(TestCase):
+    def test_invalid_native_events_keep_the_next_case_and_drop_untrusted_payload(self):
+        final = {"type": "final", "sessionId": "fixture", "reason": {"kind": "completed"}, "text": "收到。"}
+        observed = {"sessionId": "fixture", "guard": True, "guard_prompt": True,
+                    "registered": [], "declared": [], "ready": True}
+        setup = CompletedProcess([], 0, json.dumps(final).encode(),
+                                 native.OBSERVATION + json.dumps(observed).encode())
+        tools = sorted(native.TOOLS)
+        followup = CompletedProcess([], 0, setup.stdout, native.OBSERVATION + json.dumps({
+            **observed, "registered": tools, "declared": tools,
+        }).encode())
+        malformed = CompletedProcess([], 0, b'{"raw": "sensitive-fixture"', b"")
+        incomplete = CompletedProcess([], 0, setup.stdout, native.OBSERVATION + b'{"raw":"sensitive-fixture"}')
+        plan = [(probe, 1) for probe in runner.PROBES[:2]]
+        for label, bad in (("malformed stdout", malformed), ("incomplete observation", incomplete)):
+            with self.subTest(label), TemporaryDirectory() as temp, \
+                    patch.object(native, "run_process", side_effect=[bad, setup, followup]) as processes, \
+                    redirect_stdout(StringIO()) as stdout, self.assertRaisesRegex(RuntimeError, "recorded errors"):
+                out = StringIO()
+                native.run(Path(temp) / "bin.js", Path(temp), out, guard_path=native.GUARD,
+                           preflight_only=True, plan=plan)
+            self.assertEqual(processes.call_count, 3)
+            self.assertNotIn("sensitive-fixture", out.getvalue() + stdout.getvalue())
+            rows = [json.loads(line) for line in out.getvalue().splitlines()]
+            samples = [row for row in rows if row["type"] == "sample"]
+            self.assertEqual([row["case"] for row in samples], ["implicit", "topic_switch"])
+            self.assertEqual(samples[0]["error"], "Invalid dsh protocol event for implicit/setup")
+            self.assertEqual(samples[1]["answer"], final["text"])
+
     def test_metadata_uses_only_an_isolated_host(self):
         config = (b"- id: agent-default-model\n  config:\n"
                   b"    provider: fixture-provider\n    model: fixture-model\n")
