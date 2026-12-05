@@ -46,10 +46,10 @@ class Application:
             raise MemoryFailure("invalid_remote_embedding")
         if exclude_evidence is not None:
             identifier(exclude_evidence)
-        if topic is not None:
-            topics.validate(topic)
         with self.ledger.transaction() as db:
             _, scopes = self.ledger.authorize(db, token, "recall")
+        if topic is not None:
+            topics.validate(topic)
         # A query from an explicitly local-only request must never use a remote provider.
         # The ANN itself only uses providers attested as local by trusted configuration.
         # Private queries do not target the normal index.

@@ -520,6 +520,45 @@ class WorkflowTests(TestCase):
                                 empty = await session.call_tool("recall", {"query": "unrelatedquartz"})
                                 self.assertIs(empty.structured_content["exhausted"], True)
                                 self.assertEqual(empty.structured_content["empty_reason"], "no_visible_results")
+                                query = "黄色咖啡杯"
+                                invalid_topic = "fixture-private@example.org"
+                                for format in ("json", "markdown"):
+                                    with self.subTest(compact=compact, format=format):
+                                        invalid = await session.call_tool("recall", {
+                                            "query": query, "topic": invalid_topic, "format": format, "budget": 512})
+                                        self.assertFalse(invalid.is_error)
+                                        receipt = invalid.structured_content
+                                        rendered = invalid.content[0].text
+                                        expected_keys = {"exhausted", "empty_reason", "recovery"}
+                                        if format == "markdown":
+                                            expected_keys.add("markdown")
+                                            self.assertEqual(rendered, receipt["markdown"])
+                                            self.assertIn(receipt["recovery"], rendered)
+                                        else:
+                                            self.assertEqual(json.loads(rendered), receipt)
+                                        self.assertEqual(receipt.keys(), expected_keys)
+                                        self.assertIs(receipt["exhausted"], False)
+                                        self.assertEqual(receipt["empty_reason"], "invalid_topic")
+                                        self.assertIn("仅用已知的同一账本主题名重试", receipt["recovery"])
+                                        self.assertNotIn("memory_map", receipt["recovery"])
+                                        self.assertIn("topic", receipt["recovery"])
+                                        self.assertNotIn(query, rendered)
+                                        self.assertNotIn(invalid_topic, rendered)
+                                        self.assertLessEqual(len(rendered.encode()), 512)
+                                        self.assertLessEqual(len(json.dumps(
+                                            receipt, ensure_ascii=False, separators=(",", ":")).encode()), 512)
+                                bad_budget = await session.call_tool("recall", {
+                                    "query": query, "topic": invalid_topic, "budget": 511})
+                                self.assertTrue(bad_budget.is_error)
+                                self.assertIsNone(bad_budget.structured_content)
+                                mistyped = await session.call_tool("recall", {"query": query, "topic": 42})
+                                self.assertTrue(mistyped.is_error)
+                                self.assertIsNone(mistyped.structured_content)
+                                scoped_empty = await session.call_tool("recall", {
+                                    "query": query, "topic": "日常生活"})
+                                self.assertFalse(scoped_empty.is_error)
+                                self.assertEqual(scoped_empty.structured_content["empty_reason"], "no_visible_results")
+                                self.assertNotIn(query, scoped_empty.content[0].text)
                                 partial = await session.call_tool("recall", {"query": "longfixture", "budget": 512})
                                 excerpt, = partial.structured_content["evidence"]
                                 self.assertTrue(excerpt["excerpt"])
@@ -583,6 +622,21 @@ class WorkflowTests(TestCase):
                 params.args += ["--compact", "--token-file", str(token_file)]
                 params.env.pop("EVERNOOK_TOKEN")
                 anyio.run(check, True)
+
+                async def check_capture_only():
+                    with anyio.fail_after(15):
+                        async with stdio_client(params) as (reader, writer):
+                            async with ClientSession(reader, writer) as session:
+                                await session.initialize()
+                                denied = await session.call_tool("recall", {"query": "", "topic": "unregistered"})
+                                self.assertTrue(denied.is_error)
+                                self.assertIsNone(denied.structured_content)
+
+                capture_only = self.ledger.pair("capture-only", {"capture"})
+                with self.assertRaisesRegex(MemoryFailure, "permission_denied"):
+                    Client(server.server_address[1], capture_only).call("context", query="", topic="unregistered")
+                token_file.write_text(capture_only, encoding="utf-8")
+                anyio.run(check_capture_only)
             finally:
                 server.shutdown()
                 thread.join(5)

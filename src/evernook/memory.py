@@ -21,7 +21,9 @@ from .safety import credential_signal
 
 KINDS = frozenset({"soul", "user", "active", "episode", "fact", "experience", "insight", "care"})
 MAX_BASIS = 96
+MIN_RECALL_BUDGET = 512
 DEFAULT_BUDGET = 16384
+MAX_RECALL_BUDGET = 65536
 RECALL_HEAT = {"recall_heat": """CREATE TABLE IF NOT EXISTS recall_heat(
     id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE, hits INTEGER NOT NULL, seen TEXT NOT NULL)"""}
 SAFE_SLOTS = {
@@ -508,7 +510,7 @@ class Memory:
                 vector_ids: Sequence[str] = (), egress: bool = False,
                 exclude_evidence: str | None = None, topic: str | None = None) -> dict[str, Any]:
         bounded_text(query, 4096, empty=True)
-        if type(budget) is not int or not 512 <= budget <= 65536 or type(deep) is not bool:
+        if type(budget) is not int or not MIN_RECALL_BUDGET <= budget <= MAX_RECALL_BUDGET or type(deep) is not bool:
             raise MemoryFailure("invalid_budget")
         if egress and credential_signal(query):
             raise MemoryFailure("unsafe_query")
