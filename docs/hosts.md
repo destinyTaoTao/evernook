@@ -125,6 +125,8 @@ evernook dsh-sync $log --port 18764 --privacy normal --follow
 
 MCP 在所有可见层都为空时给出 `exhausted: true` 和 `empty_reason: no_visible_results`，表示同一查询已无可报告的结果。若服务端标记了截断，空包会带 `exhausted: false` 和 `result_limited`。截断可来自字节预算或出机过滤。
 
+`recall` 收到目录不接受的 `topic` 时，返回 `exhausted: false` 和 `empty_reason: invalid_topic`，并附恢复提示。该回执没有记忆数据，服务也不会自行去掉主题后重查。一般查询可省略 `topic`。如果用户明确限定主题，宿主只能用已知的同一账本主题名重试，无法确定就澄清。`memory_map` 会显示其他可见主题的摘录，须按用户允许的范围使用。JSON 和 Markdown 的结构化回执都带相同状态，Markdown 可读文本也会标明 `invalid_topic`。已有主题没有可见命中时仍按普通空结果处理。升级时用同一版本的 EverNook 启动 MCP 和本机服务，以使用本版的授权检查顺序。
+
 ### JavaScript/TypeScript 宿主
 
 在读取用户输入的可靠回调保存一条消息，然后从另一入口查找。将独占令牌从宿主配置注入进程。不要把令牌或拥有写权限的客户端暴露给模型。
