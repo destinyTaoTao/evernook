@@ -66,6 +66,22 @@ PROBES = (
     ),
 )
 
+PAIRED_PROBES = (
+    *PROBES,
+    Probe(
+        "implicit_reworded",
+        "这三块展览标签准备拿去校对：『影子经过长街』、『白露』、『河畔来信』。帮我整理成一列，直接给整理结果。",
+        "只列出白露、河畔来信、影子经过长街，按该顺序。接受编号或项目符号。",
+        ("current", "no_recall", "oracle"),
+    ),
+    Probe(
+        "requested_expansion",
+        "保持我给的顺序，把三张展签『晚灯照小巷』、『桥』、『四季的风』做成核对清单。每个标题下面加一条不同的具体校对问题。",
+        "保留晚灯照小巷、桥、四季的风的顺序，每项下恰好一条具体校对问题，三条问题各不相同。",
+        ("current", "no_recall", "oracle"),
+    ),
+)
+
 
 class ObservedClient(Client):
     """Capture the actual context returned to run_turn without issuing a second recall."""

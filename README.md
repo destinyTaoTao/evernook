@@ -91,7 +91,7 @@ dsh 专用试用入口会提示模型按当前会话里提过的事项查证。�
 - [持续采集指定的 dsh 会话](docs/hosts.md#持续采集一个-dsh-web-会话)
 - [当前架构与运行边界](docs/current-architecture.md)
 - [个人助理共享记忆研究与取舍（2026-12）](docs/agent-memory-research-2026-12.md)
-- [真实 dsh 怎样使用已确认的偏好](docs/trial.md#真实-dsh-怎样使用已确认的偏好)：比较自然追问、换题和本轮改口，分别记录查库行为与最终答复。
+- [真实 dsh 的隐式偏好与清单扩写对照](docs/trial.md#隐式偏好召回与清单扩写的对照)覆盖自然追问、换说法、转题、当轮改口和明确要求扩展，分别记录查库行为与最终答复。
 - [验证写入中断恢复与本机读写耗时](scripts/check_capture_recovery.py)：在源码环境运行 `python scripts/check_capture_recovery.py`。脚本使用独立临时账本，在一次写入提交后、RPC 回执发出前终止测试服务，重启核对回执、原话和待处理任务。
 - [自然对话成对评测与复现命令](docs/trial.md#自然对话怎样使用记忆2026-12-02-源码实验)：分别核对原话是否进入模型输入、回答是否遵守约定。默认可离线检查，真实 dsh 对照需显式指定入口。
 - [验收要求](docs/requirements.md)
