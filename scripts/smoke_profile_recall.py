@@ -30,6 +30,7 @@ EVENT_FIELDS = {
     "tool_call": ("callId", "tool", "input"),
     "tool_result": ("callId", "status", "result"),
 }
+PROTOCOL_ERRORS = (ValueError, KeyError, TypeError, AttributeError, RecursionError)
 PERMISSION_MODE = "read-only"
 APPROVAL_POLICY = "never"
 
@@ -113,40 +114,54 @@ def manifest(entry, *, guard, preflight_only, plan):
     }
 
 
-def dsh_events(stdout):
-    allowed_call_ids = set()
-    for line in stdout.splitlines():
-        if not line.startswith(b"{"):
+def project_records(records, project, *, tolerate_malformed):
+    for record in records:
+        try:
+            event = project(json.loads(record))
+        except PROTOCOL_ERRORS:
+            if not tolerate_malformed:
+                raise
             continue
-        event = json.loads(line)
+        if event is not None:
+            yield event
+
+
+def dsh_events(stdout, *, tolerate_malformed=False):
+    allowed_call_ids = set()
+
+    def project(event):
         kind = event.get("type")
         if kind == "final":
-            yield {"type": kind, "sessionId": event.get("sessionId"),
-                   "reason": {"kind": (event.get("reason") or {}).get("kind")},
-                   "text": event.get("text")}
+            return {"type": kind, "sessionId": event.get("sessionId"),
+                    "reason": {"kind": (event.get("reason") or {}).get("kind")},
+                    "text": event.get("text")}
         elif kind == "tool_call":
             if event.get("tool") in TOOLS:
-                allowed_call_ids.add(event["callId"])
-                yield {"type": kind, **{key: event[key] for key in EVENT_FIELDS[kind]}}
-            else:
-                yield {"type": "unexpected_tool"}
+                call = {key: event[key] for key in EVENT_FIELDS[kind]}
+                allowed_call_ids.add(call["callId"])
+                return {"type": kind, **call}
+            return {"type": "unexpected_tool"}
         elif kind == "tool_result" and event.get("callId") in allowed_call_ids:
             if event.get("status") == "completed":
-                yield {"type": kind, **{key: event[key] for key in EVENT_FIELDS[kind]}}
-            else:
-                yield {"type": kind, "callId": event["callId"], "status": "error"}
+                return {"type": kind, **{key: event[key] for key in EVENT_FIELDS[kind]}}
+            return {"type": kind, "callId": event["callId"], "status": "error"}
         elif kind == "status" and event.get("phase") == "step_end":
             usage = event.get("usage", {})
-            yield {"type": "step_end", "usage": {
+            return {"type": "step_end", "usage": {
                 key: usage[key] for key in ("inputTokens", "outputTokens") if key in usage}}
+        return None
+
+    yield from project_records((line for line in stdout.splitlines() if line.startswith(b"{")),
+                               project, tolerate_malformed=tolerate_malformed)
 
 
-def tool_observations(stderr):
-    for line in stderr.splitlines():
-        if line.startswith(OBSERVATION):
-            data = json.loads(line[len(OBSERVATION):])
-            yield {"type": "tools_observed", **{key: data[key] for key in (
-                "sessionId", "guard", "guard_prompt", "registered", "declared", "ready")}}
+def tool_observations(stderr, *, tolerate_malformed=False):
+    def project(data):
+        return {"type": "tools_observed", **{key: data[key] for key in (
+            "sessionId", "guard", "guard_prompt", "registered", "declared", "ready")}}
+
+    records = (line[len(OBSERVATION):] for line in stderr.splitlines() if line.startswith(OBSERVATION))
+    yield from project_records(records, project, tolerate_malformed=tolerate_malformed)
 
 
 def turn(entry, root, patch, env, prompt, case, attempt, phase, log, session=None):
@@ -158,22 +173,34 @@ def turn(entry, root, patch, env, prompt, case, attempt, phase, log, session=Non
     try:
         run = run_process([*command, "-"], cwd=root, env=env, input=prompt.encode("utf-8"),
                           capture_output=True, timeout=120)
-    except (OSError, TimeoutExpired) as exc:
+    except OSError as exc:
         raise RuntimeError(f"dsh invocation failed for {case}/{phase}") from exc
+    except TimeoutExpired as exc:
+        stdout, stderr, returncode = exc.stdout or b"", exc.stderr or b"", None
+    else:
+        stdout, stderr, returncode = run.stdout, run.stderr, run.returncode
     elapsed = round(perf_counter() - start, 2)
+    process = {"type": "process", "seconds": elapsed, "exit_code": returncode}
+    timed_out = returncode is None
+    if timed_out:
+        process["timed_out"] = True
+        # A killed process can leave a partially written JSONL record on either stream.
+        stdout = stdout[:stdout.rfind(b"\n") + 1]
+        stderr = stderr[:stderr.rfind(b"\n") + 1]
     selected = []
     observed = []
     malformed = False
     try:
-        observed.extend(tool_observations(run.stderr))
-        selected.extend(dsh_events(run.stdout))
-    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        observed.extend(tool_observations(stderr, tolerate_malformed=timed_out))
+        selected.extend(dsh_events(stdout, tolerate_malformed=timed_out))
+    except PROTOCOL_ERRORS:
         malformed = True
     for event in [*observed, *selected]:
         log.write(json.dumps({"case": case, "attempt": attempt, "phase": phase, **event}, ensure_ascii=False) + "\n")
-    log.write(json.dumps({"case": case, "attempt": attempt, "phase": phase, "type": "process", "seconds": elapsed,
-                          "exit_code": run.returncode}, ensure_ascii=False) + "\n")
+    log.write(json.dumps({"case": case, "attempt": attempt, "phase": phase, **process}, ensure_ascii=False) + "\n")
     log.flush()
+    if timed_out:
+        raise RuntimeError(f"dsh timed out for {case}/{phase}")
     if malformed:
         raise RuntimeError(f"Invalid dsh protocol event for {case}/{phase}")
     if not observed or not all(row["ready"] is True for row in observed):
@@ -185,9 +212,9 @@ def turn(entry, root, patch, env, prompt, case, attempt, phase, log, session=Non
                      if row["type"] == "tool_result" and row["status"] == "completed"}
     if call_ids != completed_ids:
         raise RuntimeError(f"EverNook tool call did not complete for {case}/{phase}")
-    if run.returncode or not selected or selected[-1]["type"] != "final" or (
+    if returncode or not selected or selected[-1]["type"] != "final" or (
             selected[-1]["reason"] or {}).get("kind") != "completed":
-        raise RuntimeError(f"dsh did not complete {case}/{phase} (exit {run.returncode})")
+        raise RuntimeError(f"dsh did not complete {case}/{phase} (exit {returncode})")
     final = selected[-1]
     if (not isinstance(final["sessionId"], str) or not final["sessionId"] or not isinstance(final["text"], str)
             or any(row["sessionId"] != final["sessionId"] for row in observed)):
