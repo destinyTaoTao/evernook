@@ -130,7 +130,7 @@ class ConsolidationTests(TestCase):
             self.assertEqual(self.read("evidence_detail", id=citation["id"])["text"], citation["quote"])
         with self.ledger.transaction() as db:
             # Emulate a still-loaded ANN file returning only old sequence numbers.
-            stale = self.worker.memory._memory_candidates(db, "", [p[0] for p in parents], 0)
+            stale = self.worker.memory._memory_candidates(db, [], [p[0] for p in parents], 0)
             self.assertFalse(stale)
             basis = {row[0] for row in db.execute("SELECT evidence FROM memory_basis WHERE memory=?", (current["id"],))}
             approval = db.execute("SELECT approval FROM memories WHERE id=?", (parents[1][0],)).fetchone()[0]
