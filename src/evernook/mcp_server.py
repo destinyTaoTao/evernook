@@ -53,9 +53,13 @@ def serve_stdio(port: int, token: str, *, compact: bool = False) -> None:
 
     @server.tool(annotations=read_only, structured_output=False)
     def read_fact(slot: str, valid_at: str | None = None, known_at: str | None = None, budget: int = 8192,
-                  previous: bool = False) -> str:
-        """读事实键或已知槽。追问改安排以前的值用 previous=true。valid_at 是生效时间，known_at 是获知截止时间。"""
+                  previous: bool = False, include_quotes: bool = False) -> str:
+        """读事实键或已知槽。追问改安排以前的值用 previous=true。valid_at 是生效时间，known_at 是获知截止时间。
+        需要核对当时原话时用 include_quotes=true，读取所选版本直接引用的原句和来源位置。
+        """
         options = {"previous": True} if previous else {}
+        if include_quotes:
+            options["include_quotes"] = True
         data = client.call("read_fact", slot=slot, valid_at=valid_at, known_at=known_at, budget=budget, egress=True,
                            **options)
         return fact_markdown(data, budget)

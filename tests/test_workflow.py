@@ -473,13 +473,21 @@ class WorkflowTests(TestCase):
         oversized = app.memory.propose(Draft("episode", "length-case", "zvqwy " * 200,
                                              (EvidenceRef(ev, 0, len(original), original),), topic="软件开发"))
         app.memory.owner_decide(oversized, accept=True)
+        prior_quote = "原订周二  彩排\n等通知。"
+        prior_source = self.ledger.capture(self.capture, Event("s", "prior-release", "user", "📌" + prior_quote,
+                                                               occurred_at="2020-01-01T08:00:00+08:00"))
+        prior_fact = app.memory.propose(Draft("fact", "opaque.fixture", "发布日原定周二",
+            (EvidenceRef(prior_source, 1, 1 + len(prior_quote), prior_quote),), topic="软件开发",
+            valid_at="2020-01-01T00:00:00Z"))
+        app.memory.owner_decide(prior_fact, accept=True)
         for slot, text, tier, topic in (
             ("opaque.fixture", "测试发布日是周三", Privacy.NORMAL, "软件开发"),
             ("local.fixture", "仅本地的发布计划", Privacy.PRIVATE, "日常生活"),
         ):
             source = self.ledger.capture(self.capture, Event("s", slot, "user", text, privacy=tier))
+            timeline = {"action": "change", "target": prior_fact} if slot == "opaque.fixture" else {}
             head = app.memory.propose(Draft("fact", slot, text, (EvidenceRef(source, 0, len(text), text),),
-                                            topic=topic))
+                                            topic=topic, **timeline))
             app.memory.owner_decide(head, accept=True)
         with server_for(app, 0) as server:
             thread = Thread(target=server.serve_forever, daemon=True)
@@ -538,13 +546,31 @@ class WorkflowTests(TestCase):
                                 detail = await session.call_tool("read_fact", {"slot": key})
                                 self.assertIn("测试发布日是周三", detail.content[0].text)
                                 self.assertNotIn("opaque.fixture", detail.content[0].text)
-                                prior = await session.call_tool("read_fact", {"slot": key, "previous": True})
-                                self.assertIn("exhausted=true", prior.content[0].text)
+                                prior_args = {"slot": key, "previous": True}
+                                prior = await session.call_tool("read_fact", prior_args)
+                                self.assertIn("发布日原定周二", prior.content[0].text)
+                                self.assertNotIn("引文 · user", prior.content[0].text)
+                                cited = await session.call_tool("read_fact", {**prior_args, "include_quotes": True})
+                                rendered = cited.content[0].text
+                                self.assertIn("发布日原定周二", rendered)
+                                self.assertIn("引文 · user", rendered)
+                                self.assertIn(prior_source, rendered)
+                                self.assertIn(f"[1, {1 + len(prior_quote)})", rendered)
+                                self.assertIn("2020-01-01T00:00:00.000000+00:00", rendered)
+                                self.assertIn(json.dumps(prior_quote, ensure_ascii=False), rendered)
+                                limit = await session.call_tool("read_fact", {**prior_args, "include_quotes": True,
+                                                                              "budget": 512})
+                                self.assertLessEqual(len(limit.content[0].text.encode()), 512)
+                                self.assertIn("发布日原定周二", limit.content[0].text)
+                                self.assertIn("exhausted=false", limit.content[0].text)
+                                self.assertNotIn(prior_source, limit.content[0].text)
                                 old = await session.call_tool("read_fact", {"slot": key, "known_at": "2000-01-01T00:00:00Z"})
                                 self.assertIn("暂无可见结果", old.content[0].text)
                                 self.assertIn("exhausted=true", old.content[0].text)
-                                private = await session.call_tool("read_fact", {"slot": "local.fixture"})
+                                private = await session.call_tool("read_fact", {"slot": "local.fixture",
+                                                                                "include_quotes": True})
                                 self.assertIn("exhausted=true", private.content[0].text)
+                                self.assertNotIn("仅本地的发布计划", private.content[0].text)
                                 empty_topic = await session.call_tool("read_topic", {"topic": "日常生活"})
                                 self.assertIn("exhausted=true", empty_topic.content[0].text)
                                 formatted = await session.call_tool("recall", {"query": "黄色咖啡杯", "format": "markdown"})
