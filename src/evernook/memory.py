@@ -48,6 +48,13 @@ _USER_CONTESTED = """SELECT 1 FROM memories p WHERE p.kind='user' AND p.slot=m.s
         SELECT 1 FROM refs x JOIN evidence e ON e.id=x.evidence WHERE x.memory=p.id AND e.hidden=1
         UNION ALL SELECT 1 FROM memory_basis x JOIN evidence e ON e.id=x.evidence WHERE x.memory=p.id AND e.hidden=1
     )"""
+# Resolve the head across all active versions, including those outside the reader's privacy ceiling.
+_ELIGIBLE_USER = f"""m.body<>'' AND m.action<>'close' AND (m.expires IS NULL OR m.expires>:now)
+    AND m.valid<=:now
+    AND m.seq=(SELECT max(b.seq) FROM memories b
+               WHERE b.kind=m.kind AND b.slot=m.slot AND b.state='active')
+    AND m.seq>coalesce((SELECT cutoff FROM memory_blocks WHERE kind=m.kind AND slot=m.slot),0)
+    AND {NO_RECEIPTS} AND NOT EXISTS ({_SOURCES_UNAVAILABLE}) AND NOT EXISTS ({_USER_CONTESTED})"""
 
 
 def _link_citations(db: sqlite3.Connection, *, item: str | None = None, fact: str | None = None) -> None:
@@ -450,15 +457,19 @@ class Memory:
     @staticmethod
     def _current(db: sqlite3.Connection, kind: str, now: str, ceiling: int,
                  exclude_evidence: str | None = None) -> list[sqlite3.Row]:
-        rows = db.execute(f"""SELECT m.* FROM memories m WHERE kind=? AND state='active'
-            AND (m.kind<>'user' OR (m.valid<=? AND {NO_RECEIPTS})) AND (expires IS NULL OR expires>?)
+        if kind == "user":
+            return db.execute(f"""SELECT m.* FROM memories m WHERE m.kind='user' AND m.state='active'
+                AND m.privacy<=:ceiling AND {_ELIGIBLE_USER} ORDER BY m.seq DESC LIMIT 40""",
+                {"now": now, "ceiling": ceiling, "exclude": exclude_evidence}).fetchall()
+        rows = db.execute("""SELECT m.* FROM memories m WHERE kind=? AND state='active'
+            AND (expires IS NULL OR expires>?)
             AND seq=(SELECT max(b.seq) FROM memories b
             WHERE b.kind=m.kind AND b.slot=m.slot AND b.state='active') ORDER BY seq DESC LIMIT 40""",
-            (kind, now, now)).fetchall()
+            (kind, now)).fetchall()
         blocked = {row["slot"]: row["cutoff"] for row in db.execute(
             "SELECT slot,cutoff FROM memory_blocks WHERE kind=?", (kind,))}
         return [r for r in rows if r["body"] and r["action"] != "close" and r["seq"] > blocked.get(r["slot"], 0)
-                and Memory._visible(db, r, ceiling, exclude_evidence) and Memory._uncontested(db, r, ceiling)]
+                and Memory._visible(db, r, ceiling, exclude_evidence)]
 
     @staticmethod
     def _uncontested(db: sqlite3.Connection, r: sqlite3.Row, ceiling: int) -> bool:
@@ -479,20 +490,12 @@ class Memory:
                 AND m.kind IN ('episode','fact','experience','insight')
                 ORDER BY rank,m.seq DESC LIMIT 32""", (expression, ceiling)).fetchall()
 
-        # Find the latest active version before testing effective time or visibility so an unavailable head
-        # cannot revive an older version. Share one MATCH and cap each layer independently.
+        # Share one MATCH and cap each layer independently.
         rows = db.execute(f"""WITH hits AS MATERIALIZED (
             SELECT m.seq,m.kind='user' AS is_profile,s.rank FROM memory_search s
             CROSS JOIN memories m ON m.id=s.id
             WHERE memory_search MATCH :expression AND m.state='active' AND m.privacy<=:ceiling
-            AND (m.kind IN ('episode','fact','experience','insight') OR (
-                m.kind='user' AND m.body<>'' AND m.action<>'close' AND (m.expires IS NULL OR m.expires>:now)
-                AND m.valid<=:now
-                AND m.seq=(SELECT max(b.seq) FROM memories b
-                           WHERE b.kind=m.kind AND b.slot=m.slot AND b.state='active')
-                AND m.seq>coalesce((SELECT cutoff FROM memory_blocks WHERE kind=m.kind AND slot=m.slot),0)
-                AND {NO_RECEIPTS} AND NOT EXISTS ({_SOURCES_UNAVAILABLE}) AND NOT EXISTS ({_USER_CONTESTED})
-            ))
+            AND (m.kind IN ('episode','fact','experience','insight') OR (m.kind='user' AND {_ELIGIBLE_USER}))
         ), candidates AS (
             SELECT * FROM (SELECT * FROM hits WHERE is_profile ORDER BY rank,seq DESC LIMIT 32)
             UNION ALL

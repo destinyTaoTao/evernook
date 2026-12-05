@@ -120,6 +120,27 @@ class ProfileRecallTest(unittest.TestCase):
             self.ledger.hide(source)
         self.assertEqual([row["id"] for row in self.recall(self.profile_query)["user"]], [target])
 
+    def test_private_profiles_do_not_consume_the_recent_limit_for_a_normal_reader(self):
+        older, _ = self.profile("paper", "折纸课程优先用方纸。")
+        target, source = self.profile("kiln", self.profile_text)
+        self.profile("paint", "画具按颜色整理。")
+        self.profile("paint", "画具按大小整理。", privacy=Privacy.PRIVATE)
+        for number in range(40):
+            latest_private, _ = self.profile(f"private-{number}", f"合成拼图练习 {number} 先按颜色分类。",
+                                             privacy=Privacy.PRIVATE)
+
+        self.assertEqual(self.current_catalog(), {older, target})
+        self.assertEqual([row["id"] for row in self.recall(self.profile_query)["user"]], [target])
+        for query in ("", self.unrelated_query):
+            with self.subTest(query=query):
+                self.assertEqual([row["id"] for row in self.recall(query, egress=False)["user"]], [target])
+                self.assertEqual([row["id"] for row in self.recall(query, reader=self.local_reader)["user"]],
+                                 [target])
+                self.assertEqual([row["id"] for row in self.recall(
+                    query, reader=self.local_reader, egress=False)["user"]], [latest_private])
+                self.assertEqual([row["id"] for row in self.recall(query, exclude_evidence=source)["user"]],
+                                 [older])
+
     def test_approval_receipt_cited_as_source_is_absent_from_both_profile_paths(self):
         approved, origin = self.profile("kiln", self.profile_text)
         with self.ledger.transaction() as db:
