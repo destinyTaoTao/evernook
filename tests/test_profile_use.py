@@ -13,6 +13,35 @@ from scripts import smoke_profile_recall as native
 
 
 class ProfileUseTest(TestCase):
+    def test_native_probes_are_opt_in_and_case_names_repeat_attempts(self):
+        self.assertEqual(native.probe_plan(paired=False, cases=None), [(probe, 1) for probe in runner.PROBES])
+        paired = native.probe_plan(paired=True, cases=None)
+        self.assertEqual([probe for probe, _ in paired], list(runner.PAIRED_PROBES))
+        self.assertEqual([repeats for _, repeats in paired], [3, 1, 1, 3, 1])
+
+        cases = [
+            "requested_expansion", "requested_expansion", "requested_expansion",
+            "atomic_reworded", "atomic_reworded", "atomic_reworded",
+            "requested_two_and_invite", "requested_two_and_invite", "implicit",
+        ]
+        plan = native.probe_plan(paired=False, cases=cases)
+        self.assertEqual([(probe.name, attempts) for probe, attempts in plan], [
+            ("implicit", 1), ("requested_expansion", 3), ("atomic_reworded", 3), ("requested_two_and_invite", 2),
+        ])
+        self.assertEqual(native.probe_plan(paired=True, cases=["implicit", "implicit"]), [(runner.PROBES[0], 4)])
+
+    def test_native_manifest_records_scoring_for_selected_expansion_cases(self):
+        for case in ("implicit", "requested_expansion", "atomic_reworded", "requested_two_and_invite"):
+            plan = native.probe_plan(paired=False, cases=[case])
+            with self.subTest(case), patch.object(runner, "dsh_info", return_value={}):
+                scoring = native.manifest(Path("bin.js"), guard=native.GUARD,
+                                          preflight_only=True, plan=plan)["scoring"]
+                self.assertEqual({key: scoring[key] for key in runner.SCORING}, runner.SCORING)
+                if case == "implicit":
+                    self.assertEqual(scoring, runner.SCORING)
+                else:
+                    self.assertCountEqual(scoring["expansion"], ["scope", "independent_points", "closing", "recall"])
+
     def test_invalid_native_events_keep_the_next_case_and_drop_untrusted_payload(self):
         final = {"type": "final", "sessionId": "fixture", "reason": {"kind": "completed"}, "text": "收到。"}
         observed = {"sessionId": "fixture", "guard": True, "guard_prompt": True,
