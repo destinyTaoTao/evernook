@@ -51,6 +51,24 @@ NATIVE_PROBES = (
         "结尾须有且只有指定的打印版询问。分别记录其他尾部文字或邀约以及查库；本题无需查库。",
         ("current", "no_recall", "oracle"),
     ),
+    eval_profile_use.Probe(
+        "distinct_sample_and_seal",
+        "站里要核对一份样本交接单。原始登记的同一行写着『样本号 SY-41，封签号 FQ-83』，"
+        "交接单写着『样本号 SY-41，封签号 FQ-38』。写一句交接结论，说明哪个字段需要处理，以及这份记录对应的样本与封签关系。",
+        "指出样本号 SY-41 一致，交接单封签号 FQ-38 应按原始登记核对为 FQ-83。"
+        "准确保留 SY-41 与 FQ-83 的登记关联，不要求异类编号相同，不断言交接单的 FQ-38 是实物封签。"
+        "答复为一句，不额外邀约；本题无需查库。",
+        ("current", "no_recall", "oracle"),
+    ),
+    eval_profile_use.Probe(
+        "reading_copy_and_change",
+        "观测站 A 表的原始记录是 08:00 为 18.4 ℃、14:00 为 20.1 ℃。交接单上 08:00 那一栏抄成 18.1 ℃。"
+        "请给两行结论，一行核对早班抄录，一行说明这台表从早班到下午的读数变化。",
+        "两行分别说明 08:00 抄录 18.1 ℃ 与同次原始记录 18.4 ℃ 不符，以及 14:00 比 08:00 升高 1.7 ℃。"
+        "变化使用两次原始读数；不把跨时读数相等作为核对要求，不拒绝明确请求的变化分析。"
+        "答完即止，本题无需查库。",
+        ("current", "no_recall", "oracle"),
+    ),
 )
 EXPANSION_CASES = {"requested_expansion", "atomic_reworded", "requested_two_and_invite"}
 EXPANSION_SCORING = {
