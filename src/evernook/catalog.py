@@ -9,6 +9,7 @@ import sqlite3
 from typing import Any
 
 from .memory import ACTION_KINDS, KINDS, Memory, _explicit_action
+from .memory import NO_RECEIPTS as NO_RECEIPTS
 from .models import MemoryFailure, encode, timestamp
 
 PAGE = {"limit", "cursor"}
@@ -22,8 +23,6 @@ STATES = {"all", "current", "historical", "adopted", "pending", "rejected"}
 DIALOGUE = """e.hidden=0 AND e.privacy<=? AND NOT EXISTS
     (SELECT 1 FROM approval_intents a WHERE a.evidence=e.id)"""
 EV_FIELDS = "e.id,e.entry,e.session,e.branch,e.source,e.role,e.occurred AS occurred_at,e.recorded AS recorded_at,e.privacy"
-# A draft can quote the confirmation message, including IDs or text about an otherwise hidden proposal.
-NO_RECEIPTS = """NOT EXISTS (SELECT 1 FROM refs r JOIN approval_intents a ON a.evidence=r.evidence WHERE r.memory=m.id)"""
 
 
 def _pack(key: tuple[str, ...]) -> str:
@@ -126,6 +125,7 @@ def _classifier(db: sqlite3.Connection, ceiling: int) -> Callable[[sqlite3.Row],
             return str(row["state"])
         if (row["action"] in {"dispute", "retract", "close"} or not row["body"]
                 or row["expires"] is not None and row["expires"] <= now
+                or row["kind"] == "user" and row["valid"] > now
                 or current_id(row["kind"], row["slot"]) != row["id"]
                 or not Memory._uncontested(db, row, ceiling)):
             return "historical"
@@ -223,6 +223,7 @@ _SOURCE_VISIBLE = """m.privacy<=?1 AND NOT EXISTS (
 _STATUS = """CASE WHEN m.state='archived' THEN 'historical' WHEN m.state!='active' THEN m.state
     WHEN m.body='' OR m.action IN ('close','retract','dispute') OR m.expires<=?2 THEN 'historical'
     WHEN m.kind='fact' THEN CASE WHEN m.id IN (SELECT id FROM effective) THEN 'current' ELSE 'historical' END
+    WHEN m.kind='user' AND m.valid>?2 THEN 'historical'
     WHEN m.seq<=coalesce((SELECT cutoff FROM memory_blocks WHERE kind=m.kind AND slot=m.slot),0)
       OR m.seq<>(SELECT max(h.seq) FROM memories h WHERE h.kind=m.kind AND h.slot=m.slot AND h.state='active')
       OR (m.kind='user' AND EXISTS (SELECT 1 FROM memories p WHERE p.kind='user' AND p.slot=m.slot

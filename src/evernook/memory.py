@@ -33,6 +33,19 @@ ACTION_KINDS = {"active", "care"}
 ACTION_FACTS = """CREATE TABLE action_facts(
     item TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE, fact TEXT NOT NULL,
     PRIMARY KEY(item,fact))"""
+# The approval column records consent. Direct refs may not cite control receipts.
+NO_RECEIPTS = """NOT EXISTS (SELECT 1 FROM refs r JOIN approval_intents a ON a.evidence=r.evidence WHERE r.memory=m.id)"""
+_SOURCES_UNAVAILABLE = """SELECT 1 FROM refs r JOIN evidence e ON e.id=r.evidence
+    WHERE r.memory=m.id AND (e.hidden=1 OR e.privacy>:ceiling OR e.id=:exclude)
+    UNION ALL SELECT 1 FROM memory_basis b JOIN evidence e ON e.id=b.evidence
+    WHERE b.memory=m.id AND (e.hidden=1 OR e.privacy>:ceiling OR e.id=:exclude)
+    UNION ALL SELECT 1 FROM evidence e WHERE e.id=m.approval
+    AND (e.hidden=1 OR e.privacy>:ceiling OR e.id=:exclude)"""
+_USER_CONTESTED = """SELECT 1 FROM memories p WHERE p.kind='user' AND p.slot=m.slot AND p.state='pending'
+    AND p.base=m.id AND p.body<>m.body AND p.privacy<=:ceiling AND NOT EXISTS (
+        SELECT 1 FROM refs x JOIN evidence e ON e.id=x.evidence WHERE x.memory=p.id AND e.hidden=1
+        UNION ALL SELECT 1 FROM memory_basis x JOIN evidence e ON e.id=x.evidence WHERE x.memory=p.id AND e.hidden=1
+    )"""
 
 
 def _link_citations(db: sqlite3.Connection, *, item: str | None = None, fact: str | None = None) -> None:
@@ -181,13 +194,10 @@ class Memory:
                     return False
                 if exclude_evidence is not None and not Memory._visible(db, current, ceiling, exclude_evidence):
                     return False
-        return db.execute("""SELECT 1 FROM refs r JOIN evidence e ON e.id=r.evidence
-            WHERE r.memory=? AND (e.hidden=1 OR e.privacy>? OR e.id=?)
-            UNION ALL SELECT 1 FROM memory_basis b JOIN evidence e ON e.id=b.evidence
-            WHERE b.memory=? AND (e.hidden=1 OR e.privacy>? OR e.id=?)
-            UNION ALL SELECT 1 FROM evidence WHERE id=? AND (hidden=1 OR privacy>? OR id=?) LIMIT 1""",
-            (row["id"], ceiling, exclude_evidence, row["id"], ceiling, exclude_evidence,
-             row["approval"], ceiling, exclude_evidence)).fetchone() is None
+        return db.execute(f"""WITH m(id,approval) AS (VALUES (:id,:approval))
+            SELECT 1 FROM m WHERE EXISTS ({_SOURCES_UNAVAILABLE})""",
+            {"id": row["id"], "approval": row["approval"], "ceiling": ceiling,
+             "exclude": exclude_evidence}).fetchone() is None
 
     @staticmethod
     def _fact_dependencies(db: sqlite3.Connection, row: sqlite3.Row) -> sqlite3.Cursor:
@@ -438,10 +448,11 @@ class Memory:
     @staticmethod
     def _current(db: sqlite3.Connection, kind: str, now: str, ceiling: int,
                  exclude_evidence: str | None = None) -> list[sqlite3.Row]:
-        rows = db.execute("""SELECT a.* FROM memories a WHERE kind=? AND state='active'
-            AND (expires IS NULL OR expires>?) AND seq=(SELECT max(b.seq) FROM memories b
-            WHERE b.kind=a.kind AND b.slot=a.slot AND b.state='active') ORDER BY seq DESC LIMIT 40""",
-            (kind, now)).fetchall()
+        rows = db.execute(f"""SELECT m.* FROM memories m WHERE kind=? AND state='active'
+            AND (m.kind<>'user' OR (m.valid<=? AND {NO_RECEIPTS})) AND (expires IS NULL OR expires>?)
+            AND seq=(SELECT max(b.seq) FROM memories b
+            WHERE b.kind=m.kind AND b.slot=m.slot AND b.state='active') ORDER BY seq DESC LIMIT 40""",
+            (kind, now, now)).fetchall()
         blocked = {row["slot"]: row["cutoff"] for row in db.execute(
             "SELECT slot,cutoff FROM memory_blocks WHERE kind=?", (kind,))}
         return [r for r in rows if r["body"] and r["action"] != "close" and r["seq"] > blocked.get(r["slot"], 0)
@@ -450,11 +461,48 @@ class Memory:
     @staticmethod
     def _uncontested(db: sqlite3.Connection, r: sqlite3.Row, ceiling: int) -> bool:
         return r["kind"] != "user" or not db.execute(
-            """SELECT 1 FROM memories WHERE kind='user' AND slot=? AND state='pending' AND base=?
-            AND body<>? AND privacy<=? AND NOT EXISTS (
-                SELECT 1 FROM refs x JOIN evidence e ON e.id=x.evidence WHERE x.memory=memories.id AND e.hidden=1
-                UNION ALL SELECT 1 FROM memory_basis x JOIN evidence e ON e.id=x.evidence WHERE x.memory=memories.id AND e.hidden=1
-            ) LIMIT 1""", (r["slot"], r["id"], r["body"], ceiling)).fetchone()
+            f"""WITH m(id,slot,body) AS (VALUES (:id,:slot,:body))
+                SELECT 1 FROM m WHERE EXISTS ({_USER_CONTESTED})""",
+            {"id": r["id"], "slot": r["slot"], "body": r["body"], "ceiling": ceiling}).fetchone()
+
+    @staticmethod
+    def _lexical_candidates(db: sqlite3.Connection, expression: str, now: str, ceiling: int,
+                            exclude_evidence: str | None) -> tuple[list[sqlite3.Row], list[sqlite3.Row]]:
+        if not expression:
+            return [], []
+        if not db.execute("""SELECT 1 FROM memories WHERE kind='user' AND state='active' AND privacy<=?
+                          AND valid<=? LIMIT 1""", (ceiling, now)).fetchone():
+            return [], db.execute("""SELECT m.* FROM memory_search s JOIN memories m ON m.id=s.id
+                WHERE memory_search MATCH ? AND m.state='active' AND m.privacy<=?
+                AND m.kind IN ('episode','fact','experience','insight')
+                ORDER BY rank,m.seq DESC LIMIT 32""", (expression, ceiling)).fetchall()
+
+        # Find the latest active version before testing effective time or visibility so an unavailable head
+        # cannot revive an older version. Share one MATCH and cap each layer independently.
+        rows = db.execute(f"""WITH hits AS MATERIALIZED (
+            SELECT m.seq,m.kind='user' AS is_profile,s.rank FROM memory_search s
+            CROSS JOIN memories m ON m.id=s.id
+            WHERE memory_search MATCH :expression AND m.state='active' AND m.privacy<=:ceiling
+            AND (m.kind IN ('episode','fact','experience','insight') OR (
+                m.kind='user' AND m.body<>'' AND m.action<>'close' AND (m.expires IS NULL OR m.expires>:now)
+                AND m.valid<=:now
+                AND m.seq=(SELECT max(b.seq) FROM memories b
+                           WHERE b.kind=m.kind AND b.slot=m.slot AND b.state='active')
+                AND m.seq>coalesce((SELECT cutoff FROM memory_blocks WHERE kind=m.kind AND slot=m.slot),0)
+                AND {NO_RECEIPTS} AND NOT EXISTS ({_SOURCES_UNAVAILABLE}) AND NOT EXISTS ({_USER_CONTESTED})
+            ))
+        ), candidates AS (
+            SELECT * FROM (SELECT * FROM hits WHERE is_profile ORDER BY rank,seq DESC LIMIT 32)
+            UNION ALL
+            SELECT * FROM (SELECT * FROM hits WHERE NOT is_profile ORDER BY rank,seq DESC LIMIT 32)
+        )
+        SELECT m.* FROM candidates c JOIN memories m ON m.seq=c.seq ORDER BY c.rank,c.seq DESC""",
+            {"expression": expression, "now": now, "ceiling": ceiling, "exclude": exclude_evidence})
+        profiles: list[sqlite3.Row] = []
+        memories: list[sqlite3.Row] = []
+        for row in rows:
+            (profiles if row["kind"] == "user" else memories).append(row)
+        return profiles, memories
 
     def context(self, token: str, query: str, *, budget: int = DEFAULT_BUDGET, deep: bool = False,
                 vector_ids: Sequence[str] = (), egress: bool = False,
@@ -494,10 +542,15 @@ class Memory:
                             if original is not None:
                                 self._add_original_match(bundle, original, query, budget, budget, egress)
                 return bundle
+            matching_profiles, matching_memories = self._lexical_candidates(
+                db, expression, now, ceiling, exclude_evidence)
             preface_budget = budget - budget // 3 if exact else budget
             for layer in ("soul", "user", "active"):
                 limit = budget // (3 if layer == "soul" else 4)
                 rows = self._current(db, layer, now, ceiling, exclude_evidence)
+                if layer == "user" and matching_profiles:
+                    matched_ids = {row["id"] for row in matching_profiles}
+                    rows = matching_profiles + [row for row in rows if row["id"] not in matched_ids]
                 for row in rows:
                     self._add(bundle, layer, self._item(db, row), preface_budget, limit, egress=egress)
             recent = timestamp((datetime.now(UTC) - timedelta(days=2)).isoformat())
@@ -512,7 +565,7 @@ class Memory:
                           egress=egress)
             if exact and expression:
                 self._add_originals(db, bundle, query, expression, ceiling, exclude_evidence, budget, budget // 2, egress)
-            candidates = self._memory_candidates(db, expression, vector_ids, ceiling)
+            candidates = self._memory_candidates(db, matching_memories, vector_ids, ceiling)
             for row in self._rank(db, candidates):
                 if not self._visible(db, row, ceiling, exclude_evidence) or (row["expires"] and row["expires"] <= now):
                     continue
@@ -648,15 +701,9 @@ class Memory:
         return True
 
     @staticmethod
-    def _memory_candidates(db: sqlite3.Connection, expression: str, vector_ids: Sequence[str],
+    def _memory_candidates(db: sqlite3.Connection, lexical_rows: Sequence[sqlite3.Row], vector_ids: Sequence[str],
                            ceiling: int) -> list[sqlite3.Row]:
-        found: dict[str, sqlite3.Row] = {}
-        if expression:
-            for row in db.execute("""SELECT m.* FROM memory_search s JOIN memories m ON m.id=s.id
-                WHERE memory_search MATCH ? AND m.state='active' AND m.privacy<=?
-                AND m.kind IN ('episode','fact','experience','insight')
-                ORDER BY rank,m.seq DESC LIMIT 32""", (expression, ceiling)):
-                found[row["id"]] = row
+        found: dict[str, sqlite3.Row] = {row["id"]: row for row in lexical_rows}
         for candidate in vector_ids[:24]:
             row = db.execute("""SELECT * FROM memories WHERE id=? AND state='active' AND privacy<=?
                 AND kind IN ('episode','fact','experience','insight')""", (candidate, ceiling)).fetchone()
