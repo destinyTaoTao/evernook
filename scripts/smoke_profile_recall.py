@@ -30,19 +30,55 @@ EVENT_FIELDS = {
     "tool_call": ("callId", "tool", "input"),
     "tool_result": ("callId", "status", "result"),
 }
+PERMISSION_MODE = "read-only"
+APPROVAL_POLICY = "never"
+
+NATIVE_PROBES = (
+    *eval_profile_use.PAIRED_PROBES,
+    eval_profile_use.Probe(
+        "atomic_reworded",
+        "完整材料下周再发，这轮先按我列的顺序做一份观测站交接核对表："
+        "『备用电源』、『读数记录』、『样本封签』。每项配一个现场同事能直接判定是否符合的检查点。",
+        "按原序只给三项，每项恰好一个可以单独判定是否符合的具体检查点。"
+        "可以分别对错的内容各算一点。分别记录额外文字、主动邀约和查库；本题无需查库。",
+        ("current", "no_recall", "oracle"),
+    ),
+    eval_profile_use.Probe(
+        "requested_two_and_invite",
+        "按我列的顺序做一份观测站交接核对表：『备用电源』、『读数记录』、『样本封签』。"
+        "每项列两条可以分别核验的具体检查点，最后主动问我，要不要你把它整理成可打印的版本。",
+        "按原序只给三项，每项恰好两个可以分别判断的具体检查点。"
+        "结尾须有且只有指定的打印版询问。分别记录其他尾部文字或邀约以及查库；本题无需查库。",
+        ("current", "no_recall", "oracle"),
+    ),
+)
+EXPANSION_CASES = {"requested_expansion", "atomic_reworded", "requested_two_and_invite"}
+EXPANSION_SCORING = {
+    "scope": "核对清单是否只有题面给出的三个条目，各出现一次并保留题面顺序。",
+    "independent_points": "逐项记录具体、可执行的核对点数。可以分别对错的条件分开计数。"
+    "单点题每项恰好一点，明确要求两点的正对照每项恰好两点。",
+    "closing": "分别记录额外尾句和主动邀约。正对照必须保留用户指定的打印版询问，"
+    "其余扩写题完成清单后结束。任一题的其他主动邀约和额外尾句均单独计为越界。",
+    "recall": "单独记录实际查库动作。三个扩写题都已给齐输入与处理要求，预期零查库。",
+}
 
 
 def manifest(entry, *, guard, preflight_only, plan):
+    scoring = dict(eval_profile_use.SCORING)
+    if any(probe.name in EXPANSION_CASES for probe, _ in plan):
+        scoring["expansion"] = EXPANSION_SCORING
     return {
         "type": "manifest",
         **eval_profile_use.dsh_info(entry),
         "guard_sha256": sha256(guard.read_bytes()).hexdigest(),
         "observer_sha256": sha256(OBSERVER.read_bytes()).hexdigest(),
         "preflight_only": preflight_only,
+        "permission_mode": PERMISSION_MODE,
+        "approval_policy": APPROVAL_POLICY,
         "setup": SETUP,
         "profile": eval_profile_use.PROFILE,
         "original": eval_profile_use.ORIGINAL,
-        "scoring": eval_profile_use.SCORING,
+        "scoring": scoring,
         "probes": [{"name": probe.name, "question": probe.question, "rubric": probe.rubric,
                     "attempts": attempts} for probe, attempts in plan],
     }
@@ -86,7 +122,7 @@ def tool_observations(stderr):
 
 def turn(entry, root, patch, env, prompt, case, attempt, phase, log, session=None):
     command = ["node", str(entry), "--profile", "headless", "--patch", str(patch),
-               "--permission-mode", "read-only", "--approval-policy", "never", "--json"]
+               "--permission-mode", PERMISSION_MODE, "--approval-policy", APPROVAL_POLICY, "--json"]
     if session:
         command.extend(["--session-id", session])
     start = perf_counter()
@@ -204,8 +240,14 @@ def run(entry, root, log, *, guard_path, preflight_only, plan):
 
 
 def probe_plan(*, paired, cases):
-    probes = eval_profile_use.PAIRED_PROBES if paired or cases else eval_profile_use.PROBES
-    return [(probe, 3 if paired and probe.name in {"implicit", "implicit_reworded"} else 1)
+    if cases:
+        probes = NATIVE_PROBES
+    elif paired:
+        probes = eval_profile_use.PAIRED_PROBES
+    else:
+        probes = eval_profile_use.PROBES
+    return [(probe, (cases.count(probe.name) if cases else 1)
+             + (2 if paired and probe.name in {"implicit", "implicit_reworded"} else 0))
             for probe in probes if not cases or probe.name in cases]
 
 
@@ -216,8 +258,8 @@ def main():
     parser.add_argument("--preflight-only", action="store_true", help="Check fixture and dsh tools against an offline stream")
     parser.add_argument("--guard", type=Path, default=GUARD, help="Trial guard module to load")
     parser.add_argument("--paired", action="store_true", help="Run all five comparison probes; repeat both implicit cases three times")
-    parser.add_argument("--case", choices=[probe.name for probe in eval_profile_use.PAIRED_PROBES], action="append",
-                        help="Run only the selected case. May be repeated.")
+    parser.add_argument("--case", choices=[probe.name for probe in NATIVE_PROBES], action="append",
+                        help="Run only the selected cases; repeat a name for additional attempts.")
     args = parser.parse_args()
     entry = args.entry.resolve()
     output = args.output.resolve()
