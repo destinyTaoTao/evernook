@@ -29,10 +29,13 @@ class ProfileUseTest(TestCase):
             ("implicit", 1), ("requested_expansion", 3), ("atomic_reworded", 3), ("requested_two_and_invite", 2),
         ])
         self.assertEqual(native.probe_plan(paired=True, cases=["implicit", "implicit"]), [(runner.PROBES[0], 4)])
-        station_cases = ["distinct_sample_and_seal", "reading_copy_and_change", "distinct_sample_and_seal"]
-        station_plan = native.probe_plan(paired=False, cases=station_cases)
-        self.assertEqual([(probe.name, attempts) for probe, attempts in station_plan], [
-            ("distinct_sample_and_seal", 2), ("reading_copy_and_change", 1),
+        additional_cases = [
+            "distinct_sample_and_seal", "reading_copy_and_change", "distinct_sample_and_seal",
+            "proof_and_envelope_checks", "proof_and_envelope_checks",
+        ]
+        additional_plan = native.probe_plan(paired=False, cases=additional_cases)
+        self.assertEqual([(probe.name, attempts) for probe, attempts in additional_plan], [
+            ("proof_and_envelope_checks", 2), ("distinct_sample_and_seal", 2), ("reading_copy_and_change", 1),
         ])
 
     def test_native_manifest_records_scoring_for_selected_expansion_cases(self):
