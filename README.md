@@ -90,6 +90,7 @@ dsh 专用试用入口会提示模型按当前会话里提过的事项查证。�
 - [dsh Web 交互会话按需召回](docs/hosts.md#在-dsh-web-对话中按需召回)
 - [持续采集指定的 dsh 会话](docs/hosts.md#持续采集一个-dsh-web-会话)
 - [当前架构与运行边界](docs/current-architecture.md)
+- [个人助理共享记忆研究与取舍（2026-12）](docs/agent-memory-research-2026-12.md)
 - [验证写入中断恢复与本机读写耗时](scripts/check_capture_recovery.py)：在源码环境运行 `python scripts/check_capture_recovery.py`。脚本使用独立临时账本，在一次写入提交后、RPC 回执发出前终止测试服务，重启核对回执、原话和待处理任务。
 - [自然对话成对评测与复现命令](docs/trial.md#自然对话怎样使用记忆2026-12-02-源码实验)：分别核对原话是否进入模型输入、回答是否遵守约定。默认可离线检查，真实 dsh 对照需显式指定入口。
 - [验收要求](docs/requirements.md)
