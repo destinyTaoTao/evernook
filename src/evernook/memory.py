@@ -630,7 +630,7 @@ class Memory:
             current = self._current_lookup(db, now, ceiling, exclude_evidence)
             if topic is not None:
                 rows = topics.items(db, ceiling, now, topic, query=query, expression=expression, deep=deep,
-                                    vector_ids=vector_ids[:24], exclude=exclude_evidence)
+                                    vector_ids=vector_ids[:24], exclude=exclude_evidence, egress=egress)
                 seen: set[str] = set()
                 for position, row in enumerate(rows):
                     if position == 48:

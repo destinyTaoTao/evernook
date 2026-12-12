@@ -189,6 +189,37 @@ def query_expression(text: str) -> str:
     return " OR ".join(_query_tokens(text))
 
 
+_CODE_BOUNDARY = re.compile(_HAN_RUN.pattern + r"[\ufe00-\ufe0f\U000e0100-\U000e01ef]*(?:——)?")
+_CODE_LABEL = re.compile(r"(?:编号|单号|号码|编码|\b(?:serial|identifier|code))[\s:#]*\Z")
+
+
+def topic_codes(normalized: str, *, include_ambiguous: bool = False) -> set[str]:
+    """Find whole identifiers, allowing Han text directly beside a code."""
+    # Keep offsets into the normalized question for checking a preceding label.
+    text = _CODE_BOUNDARY.sub(lambda m: " " * len(m[0]), normalized)
+    codes = set()
+    for match in re.finditer(r"[\w\u2010-]+", text):
+        word = match.group()
+        if not (word.replace("\u2010", "-").isascii() and any(c.isalpha() for c in word)
+                and any(c.isdigit() for c in word)):
+            continue
+        start, end = match.span()
+        # 12AB and 12kg have the same shape. Require a label in the query,
+        # then allow the corresponding literal in an unlabeled record.
+        if (re.fullmatch(r"[0-9]+e-?[0-9]+", word) or
+                (not include_ambiguous and re.fullmatch(r"[0-9]+[a-z]+", word)
+                 and not _CODE_LABEL.search(normalized, 0, start))):
+            continue
+        # Combining marks, joiners and other connectors may still belong
+        # to a longer word. Nor can a redaction establish a new boundary.
+        edges = text[max(start - 1, 0):start] + text[end:end + 1]
+        if any(unicodedata.category(c) in {"Mn", "Mc", "Me", "Cf", "Pc", "Pd"} for c in edges):
+            continue
+        if not text.endswith("[redacted]", 0, start) and not text.startswith("[redacted]", end):
+            codes.add(word)
+    return codes
+
+
 _FACT_CODE = re.compile(r"(?<![a-z0-9_-])[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*(?![a-z0-9_-])")
 _FACT_NAME = re.compile(r"(?<![A-Za-z0-9_-])[A-Z][a-z]{2,31}(?:[ \t]+[A-Z][a-z]{2,31})+(?![A-Za-z0-9_-])")
 _SUBJECT_BOUNDARY = ("的", "由", "位于", "每", "改", "换", "迁")

@@ -18,12 +18,16 @@ class TopicTests(TestCase):
         self.writer = self.ledger.pair("writer", {"capture"})
         self.reader = self.ledger.pair("local-reader", {"recall", "private"})
 
-    def add(self, slot, text, topic, privacy=Privacy.NORMAL, kind="episode"):
-        raw = self.ledger.capture(self.writer, Event("sample", slot, "user", text, privacy=privacy))
-        draft = Draft(kind, slot, text, (EvidenceRef(raw, 0, len(text), text),), topic=topic)
+    def add(self, slot, text, topic, privacy=Privacy.NORMAL, kind="episode", *, action="assert", **options):
+        source = slot if action == "assert" else f"{slot}-{action}"
+        raw = self.ledger.capture(self.writer, Event("sample", source, "user", text, privacy=privacy))
+        draft = Draft(kind, slot, text, (EvidenceRef(raw, 0, len(text), text),), topic=topic, action=action, **options)
         key = self.app.memory.propose(draft)
         self.app.memory.owner_decide(key, accept=True)
         return key, raw
+
+    def revise(self, slot, text, topic, target, *, action="change", **options):
+        return self.add(slot, text, topic, kind="fact", action=action, target=target, **options)
 
     def test_selected_topic_quotes_are_current_scoped_and_redacted_across_boundaries(self):
         text = "仅供核对；联系人 contact@example.org，另有无关笔记。"
@@ -249,6 +253,199 @@ class TopicTests(TestCase):
         self.app.memory.owner_decide(receipt_fact, accept=True)
         for slot in ("receipt", "fact:" + receipt_fact):
             self.assertEqual(self.app.read_fact(self.reader, slot, include_quotes=True), empty)
+
+    def test_topic_code_priority_uses_only_the_visible_text_for_egress(self):
+        topic = "事实资料"
+        for scenario, code in (("current", "TT-4853"), ("alias", "KK-6271")):
+            with self.subTest(scenario=scenario):
+                text = "请去 https://example.org/records/" + code + " 查看。"
+                focus, _ = self.add(scenario, text, topic, kind="fact")
+                if scenario == "alias":
+                    focus, _ = self.revise(scenario, "找前台核对。", topic, focus)
+                fragment, _ = self.add(scenario + "-fragment", code + "Z", topic)
+                for egress, expected in ((True, [fragment, focus]), (False, [focus, fragment])):
+                    pack = self.app.memory.context(self.reader, "请查" + code, topic=topic, egress=egress,
+                                                   vector_ids=(fragment, focus))
+                    self.assertEqual([row["id"] for row in pack["memories"]], expected)
+                    if egress:
+                        self.assertNotIn("https://", encode(pack))
+
+    def test_topic_code_fragments_never_become_whole_after_redaction_or_normalization(self):
+        topic = "事实资料"
+        for index, template in enumerate(("{}--EXT", "É{}", "{}é", "İ{}", "{}\u0338Y", "{}\u2011EXT",
+                                           "{}https://example.org/",
+                                           "https://example.org/{} {}https://example.org/")):
+            for alias in (False, True):
+                with self.subTest(template=template, alias=alias):
+                    code = f"UC-{3410 + 11 * index + 110 * alias}"
+                    slot = "fragment-" + code
+                    body = template.format(code, code)
+                    focus, _ = self.add(slot, body, topic, kind="fact")
+                    if alias:
+                        focus, _ = self.revise(slot, "去北门。", topic, focus)
+                    first, _ = self.add(slot + "-other", code + "_ZZ", topic)
+                    pack = self.app.memory.context(self.reader, "请查" + code, topic=topic, egress=True,
+                                                   vector_ids=(first, focus))
+                    self.assertEqual([row["id"] for row in pack["memories"]][:2], [first, focus])
+
+    def test_topic_code_handles_digit_first_and_late_mentions_without_adding_candidates(self):
+        topic = "事实资料"
+        for index, code in enumerate(("12-AB9", "NV-3241")):
+            slot = f"entry-{index}"
+            old, _ = self.add(slot, code, topic, kind="fact")
+            current, _ = self.revise(slot, "从右侧进入。", topic, old)
+            fragment, _ = self.add(slot + "-fragment", code + "Z", topic)
+            primary, _ = self.add(slot + "-primary", "编号" + code, topic)
+            for prefix in ("查", "zzz " * 24):
+                with self.subTest(prefix=prefix, code=code):
+                    pack = self.app.memory.context(self.reader, prefix + code, topic=topic,
+                                                   vector_ids=(fragment, current, primary))
+                    self.assertEqual([row["id"] for row in pack["memories"]], [primary, current, fragment])
+            unrelated = self.app.memory.context(self.reader, "zzz " * 24 + code, topic=topic)
+            self.assertEqual(unrelated["memories"], [])
+
+    def test_topic_code_uses_only_visible_query_codes_in_a_comparison(self):
+        topic = "事实资料"
+        first, _ = self.add("listed", "记录 XN-4200。", topic)
+        other, _ = self.add("hidden", "记录 YT-5600。", topic)
+        fragment, _ = self.add("fragment", "记录 YT-5600Z。", topic)
+        question = "对比 XN-4200 和 https://example.org/YT-5600 的记录"
+        # The lexical and vector ranks together put the fragment first,
+        # then XN-4200 and YT-5600. Only the visible codes move ahead.
+        for egress, expected in ((True, [first, fragment, other]), (False, [first, other, fragment])):
+            pack = self.app.memory.context(self.reader, question, topic=topic, egress=egress,
+                                           vector_ids=(fragment, other, first))
+            self.assertEqual([row["id"] for row in pack["memories"]], expected)
+
+    def test_topic_ordinary_quantities_keep_the_existing_order(self):
+        topic = "事实资料"
+        for quantity in ("9000", "12kg", "1e-3"):
+            first, _ = self.add("value-" + quantity, quantity, topic)
+            other, _ = self.add("other-" + quantity, quantity + "Z", topic)
+            pack = self.app.memory.context(self.reader, "查询" + quantity, topic=topic,
+                                           vector_ids=(other, first))
+            self.assertEqual([row["id"] for row in pack["memories"]], [other, first])
+
+    def test_topic_prioritizes_explicit_codes_and_han_punctuation(self):
+        topic = "事实资料"
+        for index, (query, code) in enumerate((("请查编号 12AB", "12ab"), ("葛\U000e0100XR-9000", "XR-9000"),
+                                                ("编号——XZ-7412", "XZ-7412"), ("查VR\u20119033", "VR\u20119033"))):
+            with self.subTest(query=query):
+                slot = "box-" + str(index)
+                exact, _ = self.add(slot, code, topic)
+                old, _ = self.add(slot + "-old", code, topic, kind="fact")
+                current, _ = self.revise(slot + "-old", "仍在前台", topic, old)
+                fragment, _ = self.add(slot + "-partial", code + "Z", topic)
+                result = self.app.memory.context(self.reader, "zzz " * 24 + query, topic=topic,
+                                                 vector_ids=(fragment, current, exact))
+                self.assertEqual([row["id"] for row in result["memories"]], [exact, current, fragment])
+
+    def test_topic_alias_priority_stops_at_retraction_even_after_a_new_change(self):
+        topic = "事实资料"
+        code = "NV-1204"
+        old, _ = self.add("entry", code, topic, kind="fact")
+        gone, _ = self.revise("entry", "作废", topic, old, action="retract")
+        current, _ = self.revise("entry", "改走北门", topic, gone)
+        fragment, _ = self.add("other", code + "_EXT", topic)
+        for query in ("查" + code, "zzz " * 24 + code):
+            for egress in (False, True):
+                with self.subTest(egress=egress, query=query):
+                    pack = self.app.memory.context(self.reader, query, topic=topic, budget=640,
+                                                   vector_ids=(fragment, current), egress=egress)
+                    self.assertEqual([row["id"] for row in pack["memories"]], [fragment])
+
+    def test_topic_query_exact_old_code_ranks_current_value_before_fragment_hits(self):
+        topic = "事实资料"
+        old, old_raw = self.add("venue", "过往登记，编号 VK-7310。", topic, kind="fact")
+        current, current_raw = self.revise("venue", "轻舟音乐会凭证号码 CY-123。", topic, old, action="correct")
+        other, other_raw = self.add("other", "合成记录分册已校对，编号 YS-8731。", topic, kind="fact")
+
+        for query in ("VK-7310", "请查vk-7310对应的编号"):
+            with self.subTest(query=query):
+                full = self.app.memory.context(self.reader, query, topic=topic, deep=True, egress=True)
+                self.assertEqual([item["id"] for item in full["memories"]], [current, other])
+                self.assertEqual([item["id"] for item in full["evidence"]], [current_raw, other_raw])
+                self.assertNotIn(old_raw, encode(full))
+                self.assertNotIn("VK-7310", encode(full))
+
+        for budget in (512, 640):
+            with self.subTest(budget=budget):
+                pack = self.app.memory.context(self.reader, "VK-7310", topic=topic, budget=budget,
+                                               deep=True, egress=True)
+                shown = {item["id"] for item in pack["memories"] + pack["evidence"]}
+                self.assertTrue(shown)
+                self.assertLessEqual(shown, {current, current_raw})
+                self.assertLessEqual(len(encode(pack).encode()), budget)
+                self.assertTrue(pack["truncated"])
+
+    def test_topic_query_exact_codes_preserve_primary_and_alias_ties_in_hybrid(self):
+        topic = "事实资料"
+        code = "NV-1204"
+        text = "登记编号" + code
+        older, _ = self.add("first", text, topic, kind="fact")
+        first_old, _ = self.add("first-alias", text, topic, kind="fact")
+        first_alias, _ = self.revise("first-alias", "走东门", topic, first_old)
+        second_old, _ = self.add("second-alias", text, topic, kind="fact")
+        second_alias, _ = self.revise("second-alias", "走西门", topic, second_old)
+        newer, _ = self.add("second", text, topic, kind="fact")
+        fragments = [self.add(f"fragment-{i}", distractor, topic)[0]
+                     for i, distractor in enumerate(("XNV-1204", "NV-12045", "NV-1204-EXT", "NV-1204_EXTRA"))]
+        source = self.ledger.capture(self.writer, Event("sample", "quote-only", "user", code))
+        quote_only = self.app.memory.propose(Draft("episode", "quote-only", "只看地图",
+                                                  (EvidenceRef(source, 0, len(code), code),), topic=topic))
+        self.app.memory.owner_decide(quote_only, accept=True)
+
+        for query in (code, "请查ｎｖ－１２０４的入口"):
+            with self.subTest(query=query):
+                result = self.app.memory.context(self.reader, query, topic=topic, deep=True, egress=True,
+                                                 vector_ids=(fragments[0],))
+                self.assertEqual(result["retrieval"], "hybrid")
+                hits = [item["id"] for item in result["memories"]]
+                self.assertEqual(hits[:4], [newer, older, second_alias, first_alias])
+                self.assertCountEqual(hits[4:], [*fragments, quote_only])
+
+    def test_topic_query_disallowed_aliases_cannot_raise_a_vector_hit(self):
+        topic = "事实资料"
+        when = "2026-01-03T00:00:00Z"
+        public = self.ledger.pair("public-reader", {"recall"})
+        for scenario, code in (
+            ("cross_topic", "AX-7012"), ("hidden_ref", "BX-7234"), ("hidden_approval", "CX-7456"),
+            ("excluded_ref", "DX-7678"), ("excluded_approval", "EX-7890"), ("expired", "FX-7912"),
+            ("future", "GX-7134"), ("private", "HX-7356"), ("retracted", "JX-7578"),
+        ):
+            with self.subTest(scenario=scenario):
+                # Both visible candidates are vector hits. The longer identifier is
+                # first under the original order unless the old version raises its slot.
+                future = scenario == "future"
+                prior_body, revised_body = ("走东门", code) if future else (code, "走东门")
+                older_topic = "日常生活" if scenario == "cross_topic" else topic
+                privacy = Privacy.PRIVATE if scenario == "private" else Privacy.NORMAL
+                valid_at = "2026-01-04T00:00:00Z" if future else None
+                expires = "2026-01-02T00:00:00Z" if scenario == "expired" else None
+                with patch("evernook.memory.timestamp", side_effect=lambda value=None: timestamp(
+                        value or "2026-01-01T00:00:00Z")):
+                    old, raw = self.add(scenario, prior_body, older_topic, privacy, kind="fact", expires_at=expires)
+                    revised, _ = self.revise(
+                        scenario, revised_body, topic, old,
+                        action="retract" if scenario == "retracted" else "change", privacy=privacy, valid_at=valid_at)
+                    current = old if future else revised
+                    fragment, _ = self.add(f"{scenario}-fragment", code + "Z", topic)
+                with self.ledger.transaction() as db:
+                    approval = db.execute("SELECT approval FROM memories WHERE id=?", (old,)).fetchone()["approval"]
+                if scenario == "hidden_ref":
+                    self.ledger.hide(raw)
+                elif scenario == "hidden_approval":
+                    self.ledger.hide(approval)
+                exclude = {"excluded_ref": raw, "excluded_approval": approval}.get(scenario)
+                with patch("evernook.memory.timestamp", return_value=timestamp(when)):
+                    result = self.app.memory.context(public, code, topic=topic, egress=False,
+                                                     vector_ids=(fragment, current), exclude_evidence=exclude)
+                    self.assertEqual([item["id"] for item in result["memories"]],
+                                     [fragment] if scenario in {"private", "retracted"} else [fragment, current])
+                    if scenario == "private":
+                        allowed = self.app.memory.context(self.reader, code, topic=topic,
+                                                          vector_ids=(fragment, current))
+                        self.assertEqual([item["id"] for item in allowed["memories"]], [current, fragment])
 
     def test_topic_query_ranks_unique_match_before_truncating_recent_hits(self):
         target, _ = self.add("original", "蓝盒子 ALPINE-5720", "工作项目")
