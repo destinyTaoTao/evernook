@@ -249,6 +249,10 @@ class TrialLauncherTests(TestCase):
               ["查入场时间的事实键", { fact_keys: [key] }, [recall, fact]],
               ["不要用 read_fact，查一下之前的时间", { fact_keys: [key] }, [recall, fact]],
               ["查甲和乙的事实键及上一版", { fact_keys: [key] }, [recall, fact]],
+              ["请查旧版甲场地和乙场地的事实键及原话。", { fact_keys: [key] }, [recall, fact]],
+              ["查上一版的入场时间和票价", { fact_keys: [key] }, [recall, fact]],
+              ["查入场时间的上一版和当时的原话", { fact_keys: [key] }, []],
+              ["别查入场时间的上一版", { fact_keys: [key] }, [recall, fact]],
               ["用 read_fact 查票价和席位的旧版", { fact_keys: [key] }, [recall, fact]],
               [trace + "；查费用", { fact_keys: [key] }, [recall, fact]],
               [trace, { fact_keys: [key, wrong] }, [recall, fact]],
@@ -509,6 +513,22 @@ class TrialLauncherTests(TestCase):
             const decision = { kind: "enter", messages: [] };
             const step = (signal = new AbortController().signal) =>
               handlers.get("agent/pre-step")({ agent, turn, signal }, async () => decision);
+            for (const failedFirst of [true, false]) {
+              begin();
+              const start = () => {
+                const exec = { agent, name: recall, arguments: { query: "开放时间" }, token: Symbol() };
+                assert.equal(guard(exec), undefined);
+                return exec;
+              };
+              const success = start(), failure = start();
+              for (const exec of failedFirst ? [failure, success] : [success, failure]) {
+                handlers.get("tools/result")(exec, { isError: exec === failure,
+                  value: { structuredContent: { fact_keys: [key] } } });
+              }
+              assert.equal(await step(), decision);
+              assert.equal(calls.length, 0);
+              assert.deepEqual(allowed, [recall, fact]);
+            }
             for (const fields of [{}, { fact_keys: [key], truncated: true },
                                   { fact_keys: [key, "fact:" + "b".repeat(32)] }]) {
               begin();
@@ -651,6 +671,30 @@ class TrialLauncherTests(TestCase):
             ]) {
               const context = await readHistory(resultHistory, question);
               assert.deepEqual(await stream(original, context), original, label);
+            }
+            for (const question of [
+              "帮我查入场时间的上一版，不需要原话",
+              "请查开放时间的上一版，别引用原话。",
+              "查入场时间的上一版，不必提供原句",
+              "查入场时间的上一版，不要附带原文",
+              "查入场时间的上一版，原话就不用了",
+              "查入场时间的上一版，原话免了",
+              "查入场时间的上一版，原话我已经有了",
+              "查入场时间的上一版，只给时间。我手上已有截图和原话。",
+              "查入场时间的上一版，只给时间。示例参数是 include_quotes=true。",
+              "查入场时间的上一版及原话，原话还是算了",
+              "查入场时间的上一版，include_quotes=false",
+            ]) {
+              const before = calls.length;
+              const context = await readHistory(history, question);
+              assert(context, question);
+              assert.deepEqual({ calls: calls.slice(before), output: await stream(original, context) }, {
+                calls: [{ slot: key, previous: true, include_quotes: false }], output: original,
+              }, question);
+            }
+            for (const suffix of ["和原话", "，请引用当时的原句。", "，include_quotes=true"]) {
+              await readHistory(history, "查入场时间的上一版" + suffix);
+              assert.deepEqual(calls.at(-1), { slot: key, previous: true, include_quotes: true }, suffix);
             }
         """
         result = subprocess.run(["node", "--input-type=module", "-e", probe, guard.as_uri()],

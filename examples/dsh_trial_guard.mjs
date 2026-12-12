@@ -5,6 +5,7 @@ export const inject = ["tools", "agents", "llm"];
 
 const recall = "mcp__evernook__recall";
 const fact = "mcp__evernook__read_fact";
+const factKey = /^fact:[a-f0-9]{32}$/u;
 const topic = "mcp__evernook__read_topic";
 const browseTools = ["mcp__evernook__memory_map", topic];
 const denialCode = "EVERNOOK_TRIAL_TOOLS";
@@ -32,14 +33,35 @@ function permissions(state) {
   return names;
 }
 
+function requestsQuotes(text) {
+  // Only a standalone flag or the object of a request can opt in. Do not
+  // borrow the verb from a different clause, e.g. one describing an example.
+  const mentions = text.split(/[，,。！？!?]/u).map(part => part.trim())
+    .filter(part => /原话|原句|原文|引文|include_quotes/iu.test(part));
+  return mentions.length > 0 && mentions.every(part => {
+    if (/^include_quotes\s*=\s*true$/iu.test(part)) return true;
+    const command = part.replace(/^(?:请)?(?:帮我)?(?:再|先|只)?(?:用\s*read_fact\s*)?/iu, "");
+    return /^(?:给我|给出|提供|附上|返回|引用|展示)(?:当时的?)?(?:原话|原句|原文|引文)$/u.test(command)
+      || /^(?:查|读|找|追溯|给|返回|提供).+[和与及](?:当时的?)?(?:原话|原句|原文|引文)$/u.test(command);
+  });
+}
+
 // Narrow only an explicit request for a single fact's history. Merely seeing
 // a fact in a receipt (or a tool name in a quote) is not a request to trace it.
-function requestsHistory(text) {
-  const history = /上(?:一)?版|旧版|(?:变更|修改|更改|调整|更新|改动)前|原先|之前|以前|\bprevious\b/iu.exec(text);
-  if (!history || !/事实键|\bread_fact\b|追溯|(?:查|读|找).*?(?:上一版|旧版本)/iu.test(text)) return false;
-  const subject = text.slice(0, history.index).replace(/事实键\s*[和与及]/gu, "");
-  return !/[和与及]/u.test(subject)
-    && !/分别|各自|多个|多条|两个|两条|对比|比较|还要查|再查|另查|不要|不用|无需|翻译|截至|早于|更早|valid_at|known_at|previous\s*=\s*false/iu.test(text);
+function historyRequest(text) {
+  // A refusal of quotes does not cancel a separate request for the old value.
+  // Remove only an explicit quote opt-out before checking for other negations.
+  const request = text
+    .replace(/(?:不需要|不必|不用|不要|无需|别|勿|不)\s*(?:提供|附带|附上|返回|引用|显示|包含|给出|给我|看|带)?\s*(?:原话|原句|原文|引文)/gu, "")
+    .replace(/(?:原话|原句|原文|引文)\s*(?:就|也)?(?:不需要|不必|不用|不要|无需)|include_quotes\s*=\s*false/giu, "");
+  const history = /上(?:一)?版|旧版|(?:变更|修改|更改|调整|更新|改动)前|原先|之前|以前|\bprevious\b/iu.exec(request);
+  if (!history || !/事实键|\bread_fact\b|追溯|(?:查|读|找).*?(?:上一版|旧版本)/iu.test(request)) return;
+  if (/分别|各自|多个|多条|两个|两条|对比|比较|还要查|再查|另查|不|无需|别|勿|禁止|省略|翻译|截至|早于|更早|valid_at|known_at|previous\s*=\s*false/iu.test(request)) return;
+  // A conjunction may join two targets even after the temporal expression.
+  const before = request.slice(0, history.index).replace(/事实键\s*[和与及]\s*$/u, "");
+  const after = request.slice(history.index).replace(/[和与及]\s*(?:当时的?)?(?:原话|原句|原文|引文|事实键)/gu, "");
+  if (/[和与及]/u.test(before + after)) return;
+  return { quotes: request === text && requestsQuotes(text) };
 }
 
 function queryId(args) {
@@ -70,7 +92,7 @@ function historyAnswer(args, history) {
   // Only the MCP projection of the host's completed read can supply an
   // answer. Never parse rendered Markdown, user messages or model text.
   if (!args.previous || !args.include_quotes || history?.slot !== args.slot
-    || typeof history.fact_key !== "string" || !/^fact:[a-f0-9]{32}$/u.test(history.fact_key)
+    || typeof history.fact_key !== "string" || !factKey.test(history.fact_key)
     || history.fact_key === args.slot || !Array.isArray(history.quotes) || !history.quotes.length) return;
   const usable = text => typeof text === "string" && text.trim()
     && !/[|｜]{2}DSML[|｜]{2}|mcp__evernook__|fact:[a-f0-9]{32}/u.test(text);
@@ -200,8 +222,7 @@ export function apply(ctx) {
     const browsing = !current.seenUser && /^浏览记忆[：:]/u.test(text);
     // Separate list items may need independent searches even if an earlier item is absent.
     const multiple = text.trim().split(/[;；、\n]/u).filter(part => part.trim()).length > 1;
-    const history = !current.seenUser && !browsing && !multiple && requestsHistory(text)
-      ? { quotes: /原话|原句|原文|引文|include_quotes\s*=\s*true/iu.test(text) } : undefined;
+    const history = !current.seenUser && !browsing && !multiple ? historyRequest(text) : undefined;
     restrict(agent, { ...request(turn, browsing, multiple), history, seenUser: true, messageId: message.id });
   });
   ctx.tools.guard(({ name, agent, callId, arguments: args, signal, toolSet, token }) => {
@@ -220,21 +241,23 @@ export function apply(ctx) {
   ctx.on("tools/result", ({ agent, name, token, arguments: args, signal }, result) => {
     const state = states.get(agent)?.state;
     if (!state?.pending.delete(token)) return;
-    if (signal?.aborted || result.isError !== false) {
-      state.otherResult = true;
-      return;
-    }
     // Only the MCP server's structured fields are authoritative, never text or quotes.
     const receipt = result.value?.structuredContent;
+    if (signal?.aborted || result.isError !== false || !receipt) {
+      state.otherResult = true;
+      // A parallel failure leaves the apparent unique key inconclusive.
+      // A failed standalone lookup may still be retried before any key exists.
+      if (state.pending.size || state.keys.size) state.history = undefined;
+      return;
+    }
     const empty = receipt?.exhausted === true && receipt.empty_reason === "no_visible_results";
     if (!empty && receipt?.empty_reason !== "invalid_topic") state.otherResult = true;
-    if (!receipt) return;
     const priorHistory = state.history;
     if (receipt.truncated || receipt.empty_reason === "result_limited") state.history = undefined;
     const previousSize = state.keys.size;
     if (Array.isArray(receipt.fact_keys)) {
       for (const key of receipt.fact_keys) {
-        if (typeof key === "string" && /^fact:[a-f0-9]{32}$/u.test(key)) state.keys.add(key);
+        if (typeof key === "string" && factKey.test(key)) state.keys.add(key);
       }
     }
     if (name === recall && empty) {
