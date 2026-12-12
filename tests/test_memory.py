@@ -3,9 +3,11 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 from evernook import Event, EvidenceRef, Ledger, MemoryFailure, Privacy
+from evernook.consolidation import history_candidates
 from evernook.memory import Draft, Memory
-from evernook.models import encode
+from evernook.models import encode, timestamp
 from evernook.prompt import compact_context, recall_markdown
+from evernook.service import Application
 
 
 class MemoryTests(TestCase):
@@ -213,6 +215,169 @@ class MemoryTests(TestCase):
                 hit, = ticket["evidence"]
                 self.assertIn("TK92", hit["text"])
                 self.assertEqual(raw.quote[hit["start"]:hit["end"]], hit["text"])
+
+    def test_partial_revision_does_not_return_a_repeated_former_identifier(self):
+        cases = (("12-AB9", "12-AB9"), ("24CD8", "24cd8"), ("EF-2790", "ef-2790"),
+                 ("编号 12AB", "12ab"), ("QR‑914", "qr‑914"), ("编号９０‑ＡＢ７", "90‐ab7"),
+                 ("Serial number: 12CD", "12cd"), ("80-ED1", "80‑ED1"),
+                 ("Serial number is 12AZ", "12az"), ("编号为 37XY", "37xy"), ("12-CODE-1", "12-code-1"))
+        for index, (code, repeated) in enumerate(cases):
+            with self.subTest(code=code):
+                slot = f"number-{index}"
+                previous = f"OLD {code}."
+                present = "NEW SH-4560."
+                comparison = f"Previous number was {repeated}."
+                raw = self.evidence(f"{previous} {present} {comparison}")
+                before = EvidenceRef(raw.id, 0, len(previous), previous)
+                start = len(previous) + 1
+                after = EvidenceRef(raw.id, start, start + len(present), present)
+                old = self.accept(Draft("fact", slot, previous, (before,)))
+                current = self.accept(Draft("fact", slot, present, (after,), action="change", target=old))
+                query = f"{comparison} {present}"
+
+                for topic in (None, "事实资料"):
+                    with self.subTest(topic=topic):
+                        result = self.memory.context(self.reader, query, topic=topic, egress=True, deep=True)
+                        self.assertIn(current, {m["id"] for m in result["memories"]})
+                        hit, = (item for item in result["evidence"] if item["id"] == raw.id)
+                        self.assertEqual((hit["start"], hit["end"], hit["text"]), (after.start, after.end, present))
+                self.assertEqual(self.ledger.read(self.reader, raw.id)["text"], raw.quote)
+
+    def test_partial_code_citation_cannot_renew_a_replaced_number(self):
+        for index, (code, replacement, offset) in enumerate((("12-AB9", "12-AB90", 0), ("24CD8", "124CD8", 1))):
+            with self.subTest(code=code):
+                slot = f"gate-{index}"
+                previous = self.evidence(f"Old identifier {code}.")
+                first = self.accept(Draft("fact", slot, previous.quote, (previous,)))
+                new = f"Current number is {replacement}."
+                repeat = f"Previous number was {code}."
+                raw = self.evidence(f"{new} {repeat}")
+                start = raw.quote.index(replacement) + offset
+                clipped = EvidenceRef(raw.id, start, start + len(code), code)
+                current = self.accept(Draft("fact", slot, new, (clipped,), action="change", target=first))
+                for topic in (None, "事实资料"):
+                    result = self.memory.context(self.reader, repeat, topic=topic, egress=True, deep=True)
+                    self.assertIn(current, {item["id"] for item in result["memories"]})
+                    self.assertNotIn(raw.id, {item["id"] for item in result["evidence"]})
+                self.assertEqual(self.ledger.read(self.reader, raw.id)["text"], raw.quote)
+
+    def test_revision_with_trailing_space_keeps_the_next_independent_citation(self):
+        prior = self.evidence("Old number 12-AB9.")
+        first = self.accept(Draft("fact", "badge", prior.quote, (prior,)))
+        changed = "New number 12-CD9. "
+        separate = "Separate receipt 12-AB9. "
+        raw = self.evidence(changed + separate)
+        ref = EvidenceRef(raw.id, 0, len(changed), changed)
+        self.accept(Draft("fact", "badge", changed, (ref,), action="change", target=first))
+        receipt = EvidenceRef(raw.id, len(changed), len(raw.quote), separate)
+        self.accept(Draft("fact", "ticket", separate, (receipt,)))
+        item = self.accept(Draft("episode", "receipt", separate, (receipt,)))
+        result = self.memory.context(self.reader, separate, egress=True, deep=True)
+        self.assertIn(item, {hit["id"] for hit in result["memories"]})
+        hit, = result["evidence"]
+        self.assertEqual((hit["start"], hit["end"], hit["text"]), (receipt.start, receipt.end, separate))
+
+    def test_quantities_with_units_do_not_block_an_unrelated_confirmed_receipt(self):
+        units = (("12-kg", "12-kg"), ("12m²", "12m2"), ("2cm3", "2cm³"), ("12-lb", "12-lb"))
+        for index, (unit, repeated) in enumerate(units):
+            with self.subTest(unit=unit):
+                slot = f"carrier-{index}"
+                prior = self.evidence(f"Crate {unit} used carrier AB-90.")
+                first = self.accept(Draft("fact", slot, prior.quote, (prior,)))
+                changed = "New carrier SH-4560."
+                separate = f"Move the separate {repeated} crate."
+                raw = self.evidence(f"{changed} {separate}")
+                ref = EvidenceRef(raw.id, 0, len(changed), changed)
+                self.accept(Draft("fact", slot, changed, (ref,), action="change", target=first))
+                receipt = EvidenceRef(raw.id, len(changed) + 1, len(raw.quote), separate)
+                item = self.accept(Draft("episode", slot, separate, (receipt,)))
+                for topic in (None, "共同经历"):
+                    result = self.memory.context(self.reader, separate, egress=True, topic=topic, deep=True)
+                    self.assertIn(item, {hit["id"] for hit in result["memories"]})
+                    self.assertIn(separate, encode(result["evidence"]))
+
+    def test_private_revision_cannot_retire_a_public_receipt_for_a_normal_reader(self):
+        text = "Restricted label 19-AB7."
+        key = self.ledger.capture(self.writer, Event("private", "one", "user", text, privacy=Privacy.PRIVATE))
+        first = self.memory.propose(Draft("fact", "label", text, (EvidenceRef(key, 0, len(text), text),)))
+        self.memory.owner_decide(first, accept=True)
+        public = "Public notice."
+        ticket = "Separate receipt 19-AB7."
+        raw = self.evidence(f"{public} {ticket}")
+        notice = EvidenceRef(raw.id, 0, len(public), public)
+        revision = self.memory.propose(Draft("fact", "label", public, (notice,), action="change", target=first))
+        self.memory.owner_decide(revision, accept=True)
+        quote = EvidenceRef(raw.id, len(public) + 1, len(raw.quote), ticket)
+        episode = self.accept(Draft("episode", "receipt", ticket, (quote,)))
+        for topic in (None, "共同经历"):
+            result = self.memory.context(self.reader, ticket, egress=True, deep=True, topic=topic)
+            self.assertIn(episode, {item["id"] for item in result["memories"]})
+            self.assertIn(ticket, encode(result["evidence"]))
+            for restricted in (first, revision, key, text):
+                self.assertNotIn(restricted, encode(result))
+        app = Application(self.ledger)
+        self.assertEqual([row["id"] for row in app.read_topic(self.reader, "共同经历")["items"]], [episode])
+        with self.ledger.transaction() as db:
+            now = timestamp()
+            self.assertEqual([r["id"] for r in history_candidates(db, Privacy.NORMAL, now, now)], [episode])
+
+    def test_revision_excludes_a_repeated_former_identifier_from_current_summaries(self):
+        old = self.evidence("Old serial 85-TR4 was logged in 2026 at 12kg.")
+        first = self.accept(Draft("fact", "serial", old.quote, (old,), valid_at="2025-01-01T00:00:00Z"))
+        current = "NEW VX-7301."
+        comparison = "Superseded mapping ８５-ｔｒ４."
+        badge = "Separate badge 85-TR40 was recorded in 2026 at 12kg."
+        ticket = "Ticket receipt 85-TR4 accepted."
+        raw = self.evidence(" ".join((current, comparison, badge, ticket)))
+        spans = {
+            quote: EvidenceRef(raw.id, raw.quote.index(quote), raw.quote.index(quote) + len(quote), quote)
+            for quote in (current, comparison, badge, ticket)
+        }
+        self.accept(Draft("fact", "serial", current, (spans[current],), action="change", target=first,
+                          valid_at="2025-02-01T00:00:00Z"))
+        former = self.accept(Draft("episode", "comparison", comparison, (spans[comparison],)))
+        unrelated = self.accept(Draft("episode", "badge", badge, (spans[badge],)))
+        self.accept(Draft("fact", "ticket", ticket, (spans[ticket],)))
+        receipt = self.accept(Draft("episode", "receipt", ticket, (spans[ticket],)))
+
+        for topic in (None, "共同经历"):
+            with self.subTest(topic=topic):
+                bundle = self.memory.context(self.reader, comparison, topic=topic, egress=True, deep=True)
+                self.assertNotIn(former, encode(bundle))
+                self.assertNotIn(comparison, encode(bundle))
+                for quote, key in ((badge, unrelated), (ticket, receipt)):
+                    result = self.memory.context(self.reader, quote, topic=topic, egress=True, deep=True)
+                    self.assertIn(key, {item["id"] for item in result["memories"]})
+                    hit, = (item for item in result["evidence"] if item["id"] == raw.id)
+                    self.assertEqual(hit["text"].strip(), quote)
+                    self.assertEqual(raw.quote[hit["start"]:hit["end"]], hit["text"])
+
+        app = Application(self.ledger)
+        read_topic = app.read_topic(self.reader, "共同经历")
+        self.assertEqual({item["id"] for item in read_topic["items"]}, {unrelated, receipt})
+        self.assertEqual(app.read_topic(self.reader, "共同经历", memory_id=former)["quotes"], [])
+        quote, = app.read_topic(self.reader, "共同经历", memory_id=unrelated)["quotes"]
+        self.assertEqual((quote["text"], quote["start"], quote["end"]),
+                         (badge, spans[badge].start, spans[badge].end))
+        with self.ledger.transaction() as db:
+            now = timestamp()
+            self.assertEqual({row["id"] for row in history_candidates(db, Privacy.NORMAL, now, now)},
+                             {unrelated, receipt})
+
+        history = app.read_fact(self.reader, "serial", previous=True, include_quotes=True)
+        self.assertEqual(history["fact"]["id"], first)
+        self.assertEqual(history["quotes"][0]["text"], old.quote)
+        private = self.ledger.capture(self.writer, Event(
+            "s", "private", "user", "Private sample for VX-7301.", privacy=Privacy.PRIVATE))
+        local_reader = self.ledger.pair("local-reader", {"recall", "private"})
+        for reader, egress, visible in ((self.reader, False, False), (local_reader, True, False),
+                                        (local_reader, False, True)):
+            result = self.memory.context(reader, "Private sample VX-7301", deep=True, egress=egress)
+            self.assertEqual(private in {item["id"] for item in result["evidence"]}, visible)
+        local = self.memory.context(local_reader, comparison, topic="事实资料", deep=True, egress=False)
+        self.assertIn(raw.quote, [item["text"] for item in local["evidence"]])
+        excluded = self.memory.context(local_reader, comparison, deep=True, egress=True, exclude_evidence=raw.id)
+        self.assertNotIn(raw.id, encode(excluded))
 
     def test_revision_preserves_an_independent_receipt_but_not_a_former_number(self):
         previous = self.evidence("The workshop entrance was East Hall K43.")

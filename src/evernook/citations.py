@@ -6,7 +6,7 @@ import re
 import sqlite3
 from typing import NamedTuple
 
-from .lexical import normalize, query_grams
+from .lexical import normalize, prior_codes, query_grams, topic_codes
 
 CurrentLookup = Callable[[str, str], sqlite3.Row | None]
 Span = tuple[int, int]
@@ -40,18 +40,26 @@ class Citation(NamedTuple):
 
 def _clause(text: str, start: int, end: int) -> Span:
     left = 0
+    # Trailing spaces in a citation do not join it to the next sentence.
+    last = end
+    while last > start and text[last - 1].isspace():
+        last -= 1
     for stop in _END.finditer(text):
         if stop.end() <= start:
             left = stop.end()
-        if stop.end() >= end:
-            return left, stop.end()
+        if stop.end() >= last:
+            return left, max(end, stop.end())
     return left, len(text)
 
 
-def _codes(text: str) -> set[str]:
-    # A shared date or quantity alone is not evidence of a repeated identifier.
-    return {token for token in re.findall(r"[a-z0-9_]+(?:-[a-z0-9_]+)*", normalize(text))
-            if token.lstrip("_")[:1].isalpha() and any(c.isdigit() for c in token)}
+def _codes(text: str, *, require_label_for_ambiguous: bool = False) -> set[str]:
+    normalized = normalize(text).replace("\u2010", "-")
+    legacy = {token for token in re.findall(r"[a-z0-9_]+(?:-[a-z0-9_]+)*", normalized)
+              if token.lstrip("_")[:1].isalpha() and any(c.isdigit() for c in token)}
+    # A shared quantity such as 12kg cannot establish an old identifier.
+    # Once a prior version labels 12AB as a code, later mentions need no label.
+    return legacy | (prior_codes(normalized) if require_label_for_ambiguous
+                     else topic_codes(normalized, include_ambiguous=True))
 
 
 def _repeated_codes(text: str, old: set[str]) -> Iterable[Span]:
@@ -112,13 +120,19 @@ def _spans(text: str, citations: Iterable[Citation]) -> list[Span] | None:
             if ref.previous and not whole:
                 prior.add(ref.previous)
                 if ref.memory not in replaced:
-                    replaced[ref.memory] = _codes(ref.previous)
+                    replaced[ref.memory] = _codes(ref.previous, require_label_for_ambiguous=True)
             if text[start:end] not in ref.revision:
                 retired.append(clause)
                 continue
             # A code retained by another slot does not renew this revision's old value.
             if ref.previous and not whole:
-                replaced[ref.memory].difference_update(_codes(text[start:end]))
+                retained = replaced[ref.memory] & _codes(text[start:end])
+                # The reference can end just before the final digit of the
+                # replacement. A clipped prefix is neither retained nor quotable.
+                if retained and not retained <= _codes(text[max(0, start - 1):end + 1]):
+                    retired.append(clause)
+                    continue
+                replaced[ref.memory].difference_update(retained)
             if clause != (start, end):
                 retired.append(clause)
         verified.append((start, end))

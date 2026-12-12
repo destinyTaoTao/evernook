@@ -1,6 +1,6 @@
 """Unicode-normalized character grams for SQLite FTS5, including unsegmented Chinese."""
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 import re
 import unicodedata
 
@@ -191,24 +191,23 @@ def query_expression(text: str) -> str:
 
 _CODE_BOUNDARY = re.compile(_HAN_RUN.pattern + r"[\ufe00-\ufe0f\U000e0100-\U000e01ef]*(?:——)?")
 _CODE_LABEL = re.compile(r"(?:编号|单号|号码|编码|\b(?:serial|identifier|code))[\s:#]*\Z")
+_PRIOR_LABEL = re.compile(r"(?:(?:编号|单号|号码|编码)(?:\s*[是为])?|"
+                          r"\b(?:serial(?:\s+number)?|identifier|code)(?:\s+is)?)[\s:#]*\Z")
+_SUFFIX = re.compile(r"[0-9]+[a-z]+")
+_MEASURE = re.compile(r"[0-9]+-?(?:[kcm]?m[23]?|[mk]?g|m?l|lbs?|oz|ft|in|yd|mi|[kmg]?hz|[kmg]?b|ms|s|min|hr)")
 
 
-def topic_codes(normalized: str, *, include_ambiguous: bool = False) -> set[str]:
+def _code_tokens(normalized: str) -> Iterator[tuple[str, int]]:
     """Find whole identifiers, allowing Han text directly beside a code."""
     # Keep offsets into the normalized question for checking a preceding label.
     text = _CODE_BOUNDARY.sub(lambda m: " " * len(m[0]), normalized)
-    codes = set()
     for match in re.finditer(r"[\w\u2010-]+", text):
         word = match.group()
         if not (word.replace("\u2010", "-").isascii() and any(c.isalpha() for c in word)
                 and any(c.isdigit() for c in word)):
             continue
         start, end = match.span()
-        # 12AB and 12kg have the same shape. Require a label in the query,
-        # then allow the corresponding literal in an unlabeled record.
-        if (re.fullmatch(r"[0-9]+e-?[0-9]+", word) or
-                (not include_ambiguous and re.fullmatch(r"[0-9]+[a-z]+", word)
-                 and not _CODE_LABEL.search(normalized, 0, start))):
+        if re.fullmatch(r"[0-9]+e-?[0-9]+", word):
             continue
         # Combining marks, joiners and other connectors may still belong
         # to a longer word. Nor can a redaction establish a new boundary.
@@ -216,8 +215,20 @@ def topic_codes(normalized: str, *, include_ambiguous: bool = False) -> set[str]
         if any(unicodedata.category(c) in {"Mn", "Mc", "Me", "Cf", "Pc", "Pd"} for c in edges):
             continue
         if not text.endswith("[redacted]", 0, start) and not text.startswith("[redacted]", end):
-            codes.add(word)
-    return codes
+            yield word, start
+
+
+def topic_codes(normalized: str, *, include_ambiguous: bool = False) -> set[str]:
+    # 12AB and 12kg have the same shape. Require a label in the query,
+    # then allow the corresponding literal in an unlabeled record.
+    return {word for word, start in _code_tokens(normalized)
+            if include_ambiguous or not _SUFFIX.fullmatch(word) or _CODE_LABEL.search(normalized, 0, start)}
+
+
+def prior_codes(normalized: str) -> set[str]:
+    """Only a labelled mention can turn a common measure into an old identifier."""
+    return {word for word, start in _code_tokens(normalized)
+            if not (_SUFFIX.fullmatch(word) or _MEASURE.fullmatch(word)) or _PRIOR_LABEL.search(normalized, 0, start)}
 
 
 _FACT_CODE = re.compile(r"(?<![a-z0-9_-])[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*(?![a-z0-9_-])")
