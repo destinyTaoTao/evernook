@@ -124,6 +124,78 @@ class MemoryTests(TestCase):
         self.assertEqual(self.memory.fact(self.reader, "entry")["text"], raw.quote)
         self.assertEqual(self.ledger.read(self.reader, raw.id)["text"], raw.quote)
 
+    def test_verbatim_narrow_revision_remains_current_only_while_its_sources_are_visible(self):
+        prior = self.evidence("北辰凭证原用 K43。")
+        first = self.accept(Draft("fact", "pass", prior.quote, (prior,)))
+        quote = "现用凭证 D28"
+        prefix = "旧编号 K43。🎟 "
+        raw = self.evidence(prefix + quote + "，请签到时领取。")
+        narrow = EvidenceRef(raw.id, len(prefix), len(prefix) + len(quote), quote)
+        support = self.evidence(quote)
+        self.accept(Draft("fact", "pass", quote, (narrow, support), action="change", target=first))
+        summary = self.accept(Draft("episode", "pass-note", quote, (narrow,)))
+
+        def check(current, exclude=None):
+            for topic in (None, "共同经历"):
+                with self.subTest(topic=topic, current=current, exclude=exclude):
+                    result = self.memory.context(self.reader, "D28", topic=topic, deep=True, egress=True,
+                                                 exclude_evidence=exclude)
+                    self.assertEqual(summary in {m["id"] for m in result["memories"]}, current)
+                    hits = [(e["start"], e["end"], e["text"]) for e in result["evidence"] if e["id"] == raw.id]
+                    self.assertEqual(hits, [(narrow.start, narrow.end, quote)] if current else [])
+                    if topic is None:
+                        counts = {m["topic"]: m["count"] for m in result["topic_index"]}
+                        self.assertEqual(counts.get("共同经历", 0), int(current))
+
+        check(True)
+        check(False, support.id)
+        check(True)
+        self.ledger.hide(support.id)
+        check(False)
+
+    def test_same_narrow_range_with_a_different_revision_body_still_blocks_summaries(self):
+        old = self.evidence("旧编号 K43。")
+        prior = self.accept(Draft("fact", "pass", old.quote, (old,)))
+        other = self.accept(Draft("fact", "other-pass", old.quote, (old,)))
+        quote = "现用凭证 D28。"
+        raw = self.evidence("旧编号 K43。" + quote)
+        narrow = EvidenceRef(raw.id, len(old.quote), len(raw.quote), quote)
+        self.accept(Draft("fact", "pass", quote, (narrow,), action="change", target=prior))
+        summary = self.accept(Draft("episode", "pass-note", quote, (narrow,)))
+
+        self.assertEqual([m["id"] for m in self.memory.context(
+            self.reader, "", topic="共同经历", egress=True)["memories"]], [summary])
+        self.accept(Draft("fact", "other-pass", "现用凭证 Z88。", (narrow,), action="change", target=other))
+        for topic in (None, "共同经历"):
+            with self.subTest(topic=topic):
+                result = self.memory.context(self.reader, "D28", topic=topic, deep=True, egress=True)
+                self.assertNotIn(summary, {m["id"] for m in result["memories"]})
+                self.assertNotIn(raw.id, {e["id"] for e in result["evidence"]})
+        result = self.memory.context(self.reader, "", egress=True)
+        self.assertNotIn("共同经历", {m["topic"] for m in result["topic_index"]})
+
+    def test_a_separate_old_range_on_a_verbatim_revision_source_stays_out_of_the_topic(self):
+        old = self.evidence("旧编号 K43。")
+        first = self.accept(Draft("fact", "pass", old.quote, (old,)))
+        quote = "现用凭证 D28。"
+        raw = self.evidence(old.quote + quote)
+        narrow = EvidenceRef(raw.id, len(old.quote), len(raw.quote), quote)
+        self.accept(Draft("fact", "pass", quote, (narrow,), action="change", target=first))
+        current = self.accept(Draft("episode", "pass-note", quote, (narrow,)))
+        stale_range = EvidenceRef(raw.id, 0, narrow.start, old.quote)
+        stale = self.accept(Draft("episode", "old-note", stale_range.quote, (stale_range,)))
+
+        for topic in (None, "共同经历"):
+            with self.subTest(topic=topic):
+                result = self.memory.context(self.reader, "凭证 D28", topic=topic, deep=True, egress=True)
+                self.assertIn(current, {m["id"] for m in result["memories"]})
+                self.assertNotIn(stale, {m["id"] for m in result["memories"]})
+                hit, = [e for e in result["evidence"] if e["id"] == raw.id]
+                self.assertEqual((hit["start"], hit["end"], hit["text"]), (narrow.start, narrow.end, quote))
+        result = self.memory.context(self.reader, "", egress=True)
+        counts = {m["topic"]: m["count"] for m in result["topic_index"]}
+        self.assertEqual(counts["共同经历"], 1)
+
     def test_repeated_old_identifier_is_filtered_across_sentences(self):
         previous = self.evidence("The sample studio entrance was North Hall K43.")
         first = self.accept(Draft("fact", "entry", previous.quote, (previous,)))

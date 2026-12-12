@@ -223,14 +223,27 @@ _LEGACY_DEPENDENCIES = """SELECT DISTINCT ar.memory AS item,f.id AS fact
 
 
 def _catalog_ctes(db: sqlite3.Connection, *, inclusion: str = "1") -> str:
+    # Only catalog scans need this working set. SQLite allocates pages on demand
+    # and Ledger closes this connection at the end of the transaction.
+    db.execute("PRAGMA main.cache_size=-8192")
     db.create_function("catalog_explicit_action", 1, _explicit_action, deterministic=True)
     db.create_function("catalog_supports", 4, catalog_supports, deterministic=True)
     deps = ("SELECT item,fact FROM action_facts" if
             db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='action_facts'").fetchone()
             else _LEGACY_DEPENDENCIES)
     live = f"({_VERSION})='current' AND {_SOURCE_VISIBLE} AND {_ACTION_VISIBLE} AND ({inclusion})"
-    # A live whole-source assertion cannot restrict the source. If any other
-    # citation can, collect every controlling span before counting or paging.
+    # A live verbatim whole-source revision does not restrict its source. For a
+    # narrow revision, a single live verbatim controller preserves the quoted
+    # range even when the surrounding sentence or an old identifier is retired.
+    # The span calculation is still needed for other ranges or controllers.
+    # Here m belongs to the other reference. Only r comes from the outer query.
+    competing = f"""SELECT 1 FROM refs other JOIN memories m ON m.id=other.memory
+        WHERE other.evidence=r.evidence AND (other.start<>r.start OR other.end<>r.end
+          OR (other.memory<>r.memory AND m.privacy<=?1 AND {CONTROLS}))"""
+    exact_revision = f"""r.start>=0 AND r.end-r.start=length(m.body) AND EXISTS (
+        SELECT 1 FROM evidence e WHERE e.id=r.evidence AND (
+            (r.start=0 AND m.body=e.body) OR (
+              m.body=substr(e.body,r.start+1,r.end-r.start) AND NOT EXISTS ({competing}))))"""
     return f"""WITH candidates AS (
         SELECT f.id,f.slot,f.action,f.valid,f.decided,f.seq,f.target FROM memories f
         WHERE f.kind='fact' AND f.state='active' AND f.decided<=?2 AND f.seq>coalesce((
@@ -249,7 +262,7 @@ def _catalog_ctes(db: sqlite3.Connection, *, inclusion: str = "1") -> str:
             WHERE linked.evidence=r.evidence AND s.kind IN ('episode','experience','insight')
               AND s.state='active' AND s.privacy<=?1)
           AND (({live}) IS NOT TRUE OR (m.kind IN ('fact','user') AND m.base IS NOT NULL
-            AND (r.start<>0 OR r.end<>length(m.body) OR m.body<>(SELECT body FROM evidence WHERE id=r.evidence))))),
+            AND NOT ({exact_revision})))),
       controls AS (
         SELECT r.evidence,json_group_array(json_array(r.start,r.end,
             CASE WHEN {live} THEN 1 ELSE 0 END,
