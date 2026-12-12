@@ -81,6 +81,24 @@ _FACT_HEAD_VISIBLE = f"""m.privacy=?1 AND {_SOURCE_VISIBLE} AND m.action<>'retra
     AND (m.expires IS NULL OR m.expires>?2)"""
 
 
+def context_deadline(db: sqlite3.Connection, privacy: Privacy, start: str, until: str, *, history: bool) -> str:
+    """Bound a page by the next possible time change, even without a WAL write."""
+    # After a clock rollback, even committed approvals and purge blocks may
+    # have future knowledge dates. Non-fact items use validity independently
+    # of approval time, and pending preferences can affect a summary's quotes.
+    edges: Sequence[str | None] = db.execute("""
+        SELECT min(m.valid) FILTER (WHERE m.valid>?1),
+            min(m.expires) FILTER (WHERE m.expires>?1),
+            min(m.decided) FILTER (WHERE m.kind='fact' AND m.decided>?1),
+            (SELECT min(max(valid,known)) FROM fact_blocks WHERE max(valid,known)>?1)
+        FROM memories m WHERE (m.state='active' OR
+            (?2 AND m.kind='user' AND m.state='pending' AND m.base IS NOT NULL))
+        AND (m.privacy<=?3 OR (m.kind='fact' AND EXISTS (
+            SELECT 1 FROM memories p WHERE p.kind='fact' AND p.slot=m.slot AND p.state='active' AND p.privacy=0)))""",
+        (start, history, int(privacy))).fetchone()
+    return min(edge for edge in (*edges, until) if edge)
+
+
 def fact_heads(db: sqlite3.Connection, privacy: Privacy, now: str) -> list[sqlite3.Row]:
     """Choose the effective version before partitioning. Only revisable disputes are useful anchors."""
     return db.execute(_catalog_ctes(db) + f""", heads AS (

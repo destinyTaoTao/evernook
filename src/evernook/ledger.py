@@ -78,7 +78,8 @@ class Ledger:
         return cls(root)
 
     @contextmanager
-    def transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+    def transaction(self, *, write: bool = False, defer_write: bool = False) -> Iterator[sqlite3.Connection]:
+        """Use deferred locking for a writer that can discard and replay a read snapshot."""
         # rw mode refuses a missing file rather than silently switching to an empty ledger.
         db = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=5, isolation_level=None)
         db.row_factory = sqlite3.Row
@@ -87,7 +88,7 @@ class Ledger:
             db.execute("PRAGMA secure_delete=ON")
             if write:
                 db.execute("PRAGMA synchronous=FULL")
-            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            db.execute("BEGIN IMMEDIATE" if write and not defer_write else "BEGIN")
             yield db
             db.commit()
         finally:

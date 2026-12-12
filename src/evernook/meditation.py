@@ -2,18 +2,18 @@
 
 from collections import Counter
 from collections.abc import Callable, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 import unicodedata
 import hashlib
 import sqlite3
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from .ledger import Ledger
 from .memory import ACTION_KINDS, Draft, MAX_BASIS, Memory
 from .models import EvidenceRef, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
-from .providers import ModelRouter, SOURCE_WINDOW, source_preview
+from .providers import ModelRouter, Provider, SOURCE_WINDOW, source_preview
 from . import consolidation, dream_schedule, runs
 from .topics import TOPICS
 
@@ -123,6 +123,18 @@ def schedule_micro(db: sqlite3.Connection, entry: str, session: str, branch: str
                ON CONFLICT(id) DO UPDATE SET due=excluded.due,cutoff=excluded.cutoff,finished=NULL,
                failures=0,retry=NULL,lease=NULL,lease_until=NULL""", (job, entry, session, branch, due, occurrence))
     return job
+
+
+@dataclass
+class _PreparedPage:
+    sources: list[dict[str, str]]
+    facts: list[dict[str, str]]
+    active: list[dict[str, str]]
+    history: list[dict[str, Any]]
+    context_ids: tuple[str, ...]
+    basis: frozenset[str]
+    fact_ids: set[str]
+    revision_targets: set[str]
 
 
 class Meditation:
@@ -313,6 +325,7 @@ class Meditation:
         drafts: list[tuple[Draft, consolidation.Merge | None, frozenset[str], Privacy]] = []
         conversion_rejected: Counter[str] = Counter()
         processed_windows: dict[str, tuple[int, int]] = {}
+        lease_unusable = False
         try:
             for privacy in (Privacy.NORMAL, Privacy.PRIVATE):
                 if daily and partitions.get(privacy) in {"completed", "no_visible_sources"}:
@@ -325,104 +338,22 @@ class Meditation:
                     elif daily and privacy in partitions:
                         partitions[privacy] = "no_visible_sources"
                     continue
-                with self.ledger.transaction(write=True) as db:
-                    if db.execute("SELECT lease FROM jobs WHERE id=?", (job["id"],)).fetchone()[0] != lease:
-                        self._outcome(db, run, job, "stale", conversion_rejected=conversion_rejected)
-                        return "stale"
-                    current = {row["id"] for row in self._sources(db, job)}
-                    batch = [row for row in batch if row["id"] in current]
-                    if not batch:
-                        if daily:
-                            partitions[privacy] = "no_visible_sources"
-                        continue
-                    recent = consolidation.fact_heads(db, privacy, now)
-                    active_rows = [row for row in self.memory._current(db, "active", now, int(privacy))
-                                   if row["privacy"] == int(privacy)][:12]
-                    dependencies: set[str] = set()
-                    context_sources: dict[str, set[str]] = {}
-                    selected_heads: list[sqlite3.Row] = []
-                    active = []
-                    history = []
-                    anchor_offsets: dict[str, int] = {}
-                    citation_spans: dict[tuple[str, str], tuple[int, int]] = {}
-                    historical = consolidation.history_candidates(db, privacy, job["cutoff"], now) if daily else []
-                    for row in [*recent, *active_rows, *historical]:
-                        if row["kind"] == "fact" and row["action"] == "dispute":
-                            # The slot and version address a clarification without supplying the disputed value.
-                            selected_heads.append(row)
-                            context_sources[row["id"]] = set()
-                            continue
-                        linked = _context_basis(db, row)
-                        if len(dependencies | linked) > MAX_BASIS - 24:
-                            continue
-                        dependencies.update(linked)
-                        context_sources[row["id"]] = linked
-                        if row["kind"] == "fact":
-                            selected_heads.append(row)
-                        elif row["kind"] == "active":
-                            active.append({"slot": row["slot"].removeprefix(f"{privacy.name.lower()}:"),
-                                           "text": row["body"]})
-                        else:
-                            anchors = db.execute("""SELECT * FROM (
-                                SELECT e.id,c.local_at,r.start,r.end,length(e.body) AS size,e.occurred,
-                                    row_number() OVER (PARTITION BY e.id ORDER BY r.start,r.end) AS position
-                                FROM refs r JOIN evidence e ON e.id=r.evidence
-                                LEFT JOIN evidence_clock c ON c.evidence=e.id
-                                WHERE r.memory=? AND e.privacy=? AND e.recorded<=?)
-                                WHERE position=1 ORDER BY occurred DESC,id LIMIT 2""",
-                                (row["id"], int(privacy), job["cutoff"])).fetchall()
-                            for ref in anchors:
-                                citation_spans[row["id"], ref["id"]] = (ref["start"], ref["end"])
-                                # One model window per original. Give the first selected parent's citation priority.
-                                anchor_offsets.setdefault(ref["id"], min(ref["start"], max(0, ref["size"] - SOURCE_WINDOW)))
-                            history.append({"id": row["id"], "kind": row["kind"], "topic": row["topic"],
-                                            "day": (anchors[0]["local_at"] or "")[:10] if anchors else "",
-                                            "source_ids": [ref["id"] for ref in anchors], "text": row["body"]})
-                    # Give each candidate one citation before spending the remaining historical budget.
-                    historical_sources = list(dict.fromkeys(row["source_ids"][i] for i in range(2)
-                        for row in history if len(row["source_ids"]) > i))[:10]
-                    if historical_sources:
-                        for item in history:
-                            item["source_ids"] = [key for key in item["source_ids"] if key in historical_sources
-                                                  and citation_spans[item["id"], key][0] >= anchor_offsets[key]
-                                                  and citation_spans[item["id"], key][1] <= anchor_offsets[key] + SOURCE_WINDOW]
-                        marks = ",".join("?" for _ in historical_sources)
-                        older = db.execute(f"""SELECT id,role,body,privacy,recorded,
-                            (SELECT local_at FROM evidence_clock WHERE evidence=evidence.id) AS local_at FROM evidence
-                            WHERE id IN ({marks}) AND hidden=0 AND privacy=? AND recorded<=?
-                            AND NOT EXISTS (SELECT 1 FROM approval_intents a WHERE a.evidence=evidence.id)
-                            ORDER BY recorded DESC""", (*historical_sources, int(privacy), job["cutoff"])).fetchall()
-                        selected = [row for row in batch if row["id"] not in historical_sources]
-                        batch = [*selected[:24 - len(older)], *older]
-                    ordered = batch if job["kind"] == "micro" else list(reversed(batch))
-                    batch_inputs = [{"id": row["id"], "role": row["role"], "text": row["body"],
-                                     "local_at": row["local_at"] or ""}
-                                    for row in ordered][:24]
-                    if job["kind"] == "micro":
-                        offsets = {row["id"]: row["next_offset"] for row in batch}
-                    else:
-                        offsets = {key: anchor_offsets[key] for key in historical_sources}
-                    for item in batch_inputs:
-                        item["offset"] = str(offsets.get(item["id"], 0))
-                    if len(recent) == consolidation.FACT_HEAD_LIMIT:
-                        # Freeze the source windows and background first. Related heads
-                        # can use spare basis or exchange it with the head they replace.
-                        matched, related = consolidation.related_fact_heads(
-                            db, privacy, now, selected_heads, recent[-1], batch_inputs, remote=provider.remote)
-                        if related:
-                            def fits(proposed: list[dict[str, str]]) -> bool:
-                                return self.router.summary_fits(job["kind"], provider, batch_inputs, proposed, active, history)
-
-                            _supplement_fact_heads(db, selected_heads, context_sources, matched, related, fits)
-                            dependencies = set().union(*context_sources.values())
-                    facts = _fact_inputs(selected_heads)
-                    fact_ids = {row["id"] for row in selected_heads if row["action"] != "dispute"}
-                    # A scheduled successor can be private. Keep write eligibility local.
-                    revision_targets = {row["id"] for row in selected_heads if row["revisable"]}
-                    db.executemany("INSERT INTO run_inputs VALUES (?,?)", [(run, row["id"]) for row in batch_inputs])
-                    db.executemany("INSERT INTO run_memories VALUES (?,'context',?)", [(run, key) for key in context_sources])
+                page = self._prepare_page(job, run, lease, privacy, provider, {row["id"] for row in batch})
+                if isinstance(page, str):
+                    # Commit any finished partition and leave only this page for a new lease.
+                    if daily:
+                        partitions[privacy] = "retry"
+                    if page == "stale":
+                        lease_unusable = True
+                        break
+                    continue
+                if page is None:
+                    if daily:
+                        partitions[privacy] = "no_visible_sources"
+                    continue
                 try:
-                    output = self.router.summarize(job["kind"], privacy, batch_inputs, facts=facts, active=active, background=history)
+                    output = self.router.summarize(job["kind"], privacy, page.sources, facts=page.facts,
+                                                   active=page.active, background=page.history)
                 except MemoryFailure as failure:
                     if not daily:
                         raise
@@ -432,12 +363,11 @@ class Meditation:
                 if daily:
                     partitions[privacy] = "completed"
                 if job["kind"] == "micro":
-                    processed_windows.update({row["id"]: (int(row["offset"]), len(row["text"])) for row in batch_inputs})
-                basis = frozenset(dependencies | {row["id"] for row in batch_inputs})
-                converted = self._convert(job, privacy, batch_inputs, output, provider.remote, fact_ids,
-                                          revision_targets, {row["id"] for row in history},
+                    processed_windows.update({row["id"]: (int(row["offset"]), len(row["text"])) for row in page.sources})
+                converted = self._convert(job, privacy, page.sources, output, provider.remote, page.fact_ids,
+                                          page.revision_targets, {row["id"] for row in page.history},
                                           conversion_rejected)
-                drafts.extend((draft, merge, basis, privacy) for draft, merge in converted)
+                drafts.extend((draft, merge, page.basis, privacy) for draft, merge in converted)
         except MemoryFailure as failure:
             with self.ledger.transaction(write=True) as db:
                 next_retry = timestamp((datetime.now(UTC) + timedelta(seconds=min(3600, 30 * 2 ** min(job["failures"], 7)))).isoformat())
@@ -452,7 +382,8 @@ class Meditation:
         pending_state: str | None = None
         with self.ledger.transaction(write=True) as db:
             latest = db.execute("SELECT * FROM jobs WHERE id=?", (job["id"],)).fetchone()
-            if latest["finished"] or latest["lease"] != lease:
+            if (latest["finished"] or latest["lease"] != lease or latest["cutoff"] != job["cutoff"]
+                    or (lease_unusable and not processed_windows and "completed" not in partitions.values())):
                 self._outcome(db, run, job, "stale", conversion_rejected=conversion_rejected)
                 return "stale"
             if not daily and sources and not any(self.router.selected(job["kind"], Privacy(row["privacy"])) for row in sources):
@@ -491,13 +422,16 @@ class Meditation:
             if daily:
                 db.executemany("INSERT OR REPLACE INTO dream_partitions VALUES (?,?,?)",
                                [(job["id"], int(tier), state) for tier, state in partitions.items()])
-                if "waiting_model" in partitions.values() or partition_error is not None:
-                    delay = min(3600, 30 * 2 ** min(job["failures"], 7)) if partition_error else 3600
+                retry_pending = "retry" in partitions.values()
+                if "waiting_model" in partitions.values() or retry_pending:
+                    delay = 0 if retry_pending else 3600
+                    if partition_error:
+                        delay = min(3600, 30 * 2 ** min(job["failures"], 7))
                     retry = timestamp((datetime.now(UTC) + timedelta(seconds=delay)).isoformat())
                     db.execute("UPDATE jobs SET failures=failures+?,lease=NULL,lease_until=NULL,retry=? WHERE id=?",
                                (int(partition_error is not None), retry, job["id"]))
                     state = "partial" if "completed" in partitions.values() else (
-                        "retry" if partition_error else "model_unconfigured")
+                        "retry" if retry_pending else "model_unconfigured")
                     self._outcome(db, run, job, state, outputs, conversion_rejected, validation_rejected,
                                   error=str(partition_error) if partition_error else None, retry_at=retry)
                     pending_state = state
@@ -524,6 +458,146 @@ class Meditation:
         if pending_state == "retry" and partition_error is not None:
             raise partition_error
         return pending_state or "completed"
+
+    def _prepare_page(self, job: sqlite3.Row, run: int, lease: str, privacy: Privacy, provider: Provider,
+                      source_ids: set[str]) -> _PreparedPage | Literal["stale", "refresh"] | None:
+        # On a conflict, take the write lock once and omit the optional scan.
+        for optimistic in (True, False):
+            try:
+                with self.ledger.transaction(write=True, defer_write=optimistic) as db:
+                    # BEGIN alone has no read snapshot. A writer may still commit
+                    # a new fact up to the first read, so sample time after it.
+                    held = db.execute("""SELECT lease_until FROM jobs
+                        WHERE id=? AND lease=? AND cutoff=? AND finished IS NULL""",
+                                      (job["id"], lease, job["cutoff"])).fetchone()
+                    now = timestamp()
+                    if not held or not held["lease_until"] or held["lease_until"] <= now:
+                        return "stale"
+                    page = self._select_page(db, job, privacy, provider, source_ids, now, supplement_facts=optimistic)
+                    if page is None:
+                        return None
+                    until = held["lease_until"]
+                    deadline = (consolidation.context_deadline(db, privacy, now, until, history=bool(page.history))
+                                if page.context_ids else until)
+                    inputs = [(run, row["id"]) for row in page.sources]
+                    context = [(run, key) for key in page.context_ids]
+                    db.executemany("INSERT INTO run_inputs VALUES (?,?)", inputs)
+                    db.executemany("INSERT INTO run_memories VALUES (?,'context',?)", context)
+                    ready = timestamp()
+                    if not now <= ready < deadline:
+                        db.rollback()
+                        if ready >= until:
+                            return "stale"
+                        continue
+            except sqlite3.OperationalError as failure:
+                if not optimistic or getattr(failure, "sqlite_errorcode", None) not in {
+                    sqlite3.SQLITE_BUSY, sqlite3.SQLITE_BUSY_SNAPSHOT
+                }:
+                    raise
+                continue
+            # A synchronous commit can itself cross an expiry. Withdraw only
+            # this unsent page's links, never those of a completed partition.
+            committed = timestamp()
+            if now <= committed < deadline:
+                return page
+            with self.ledger.transaction(write=True) as db:
+                db.executemany("DELETE FROM run_inputs WHERE run=? AND evidence=?", inputs)
+                db.executemany("DELETE FROM run_memories WHERE run=? AND role='context' AND memory=?", context)
+            if committed >= until:
+                return "stale"
+        return "refresh"
+
+    def _select_page(self, db: sqlite3.Connection, job: sqlite3.Row, privacy: Privacy, provider: Provider,
+                     source_ids: set[str], now: str, *, supplement_facts: bool) -> _PreparedPage | None:
+        batch = [row for row in self._sources(db, job) if row["privacy"] == privacy and row["id"] in source_ids]
+        if not batch:
+            return None
+        recent = consolidation.fact_heads(db, privacy, now)
+        active_rows = [row for row in self.memory._current(db, "active", now, int(privacy))
+                       if row["privacy"] == int(privacy)][:12]
+        dependencies: set[str] = set()
+        context_sources: dict[str, set[str]] = {}
+        selected_heads: list[sqlite3.Row] = []
+        active: list[dict[str, str]] = []
+        history: list[dict[str, Any]] = []
+        anchor_offsets: dict[str, int] = {}
+        citation_spans: dict[tuple[str, str], tuple[int, int]] = {}
+        historical = consolidation.history_candidates(db, privacy, job["cutoff"], now) if job["kind"] == "dream" else []
+        for row in [*recent, *active_rows, *historical]:
+            if row["kind"] == "fact" and row["action"] == "dispute":
+                # The slot and version address a clarification without supplying the disputed value.
+                selected_heads.append(row)
+                context_sources[row["id"]] = set()
+                continue
+            linked = _context_basis(db, row)
+            if len(dependencies | linked) > MAX_BASIS - 24:
+                continue
+            dependencies.update(linked)
+            context_sources[row["id"]] = linked
+            if row["kind"] == "fact":
+                selected_heads.append(row)
+            elif row["kind"] == "active":
+                active.append({"slot": row["slot"].removeprefix(f"{privacy.name.lower()}:"),
+                               "text": row["body"]})
+            else:
+                anchors = db.execute("""SELECT * FROM (
+                    SELECT e.id,c.local_at,r.start,r.end,length(e.body) AS size,e.occurred,
+                        row_number() OVER (PARTITION BY e.id ORDER BY r.start,r.end) AS position
+                    FROM refs r JOIN evidence e ON e.id=r.evidence
+                    LEFT JOIN evidence_clock c ON c.evidence=e.id
+                    WHERE r.memory=? AND e.privacy=? AND e.recorded<=?)
+                    WHERE position=1 ORDER BY occurred DESC,id LIMIT 2""",
+                    (row["id"], int(privacy), job["cutoff"])).fetchall()
+                for ref in anchors:
+                    citation_spans[row["id"], ref["id"]] = (ref["start"], ref["end"])
+                    # One model window per original. Give the first selected parent's citation priority.
+                    anchor_offsets.setdefault(ref["id"], min(ref["start"], max(0, ref["size"] - SOURCE_WINDOW)))
+                history.append({"id": row["id"], "kind": row["kind"], "topic": row["topic"],
+                                "day": (anchors[0]["local_at"] or "")[:10] if anchors else "",
+                                "source_ids": [ref["id"] for ref in anchors], "text": row["body"]})
+        # Give each candidate one citation before spending the remaining historical budget.
+        historical_sources = list(dict.fromkeys(row["source_ids"][i] for i in range(2)
+            for row in history if len(row["source_ids"]) > i))[:10]
+        if historical_sources:
+            for item in history:
+                item["source_ids"] = [key for key in item["source_ids"] if key in historical_sources
+                                      and citation_spans[item["id"], key][0] >= anchor_offsets[key]
+                                      and citation_spans[item["id"], key][1] <= anchor_offsets[key] + SOURCE_WINDOW]
+            marks = ",".join("?" for _ in historical_sources)
+            older = db.execute(f"""SELECT id,role,body,privacy,recorded,
+                (SELECT local_at FROM evidence_clock WHERE evidence=evidence.id) AS local_at FROM evidence
+                WHERE id IN ({marks}) AND hidden=0 AND privacy=? AND recorded<=?
+                AND NOT EXISTS (SELECT 1 FROM approval_intents a WHERE a.evidence=evidence.id)
+                ORDER BY recorded DESC""", (*historical_sources, int(privacy), job["cutoff"])).fetchall()
+            selected = [row for row in batch if row["id"] not in historical_sources]
+            batch = [*selected[:24 - len(older)], *older]
+        ordered = batch if job["kind"] == "micro" else list(reversed(batch))
+        batch_inputs = [{"id": row["id"], "role": row["role"], "text": row["body"],
+                         "local_at": row["local_at"] or ""}
+                        for row in ordered][:24]
+        if job["kind"] == "micro":
+            offsets = {row["id"]: row["next_offset"] for row in batch}
+        else:
+            offsets = {key: anchor_offsets[key] for key in historical_sources}
+        for item in batch_inputs:
+            item["offset"] = str(offsets.get(item["id"], 0))
+        if supplement_facts and len(recent) == consolidation.FACT_HEAD_LIMIT:
+            # Freeze the source windows and background first. Related heads
+            # can use spare basis or exchange it with the head they replace.
+            matched, related = consolidation.related_fact_heads(
+                db, privacy, now, selected_heads, recent[-1], batch_inputs, remote=provider.remote)
+            if related:
+                def fits(proposed: list[dict[str, str]]) -> bool:
+                    return self.router.summary_fits(job["kind"], provider, batch_inputs, proposed, active, history)
+
+                _supplement_fact_heads(db, selected_heads, context_sources, matched, related, fits)
+                dependencies = set().union(*context_sources.values())
+        facts = _fact_inputs(selected_heads)
+        fact_ids = {row["id"] for row in selected_heads if row["action"] != "dispute"}
+        # A scheduled successor can be private. Keep write eligibility local.
+        revision_targets = {row["id"] for row in selected_heads if row["revisable"]}
+        basis = frozenset(dependencies | {row["id"] for row in batch_inputs})
+        return _PreparedPage(batch_inputs, facts, active, history, tuple(context_sources), basis, fact_ids, revision_targets)
 
     @staticmethod
     def _sources(db: sqlite3.Connection, job: sqlite3.Row) -> list[sqlite3.Row]:

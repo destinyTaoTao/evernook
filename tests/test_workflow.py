@@ -1,6 +1,10 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import sqlite3
 from pathlib import Path
 import subprocess
 import sys
@@ -9,10 +13,11 @@ from threading import Thread
 from unittest import TestCase
 from unittest.mock import patch
 
+from evernook import consolidation
 from evernook import Event, EvidenceRef, Ledger, MemoryFailure, Privacy
 from evernook.memory import Draft, Memory
 from evernook.meditation import Meditation
-from evernook.models import encode
+from evernook.models import encode, timestamp
 from evernook.providers import ModelRouter, Provider
 from evernook.runs import query_runs
 from evernook.service import Application, Client, server_for
@@ -108,6 +113,425 @@ class WorkflowTests(TestCase):
         self.assertEqual(next_page["sources"][0]["text"], normal_raw[560:])
         self.assertEqual([row["id"] for row in next_page["fact_heads"]], recent[Privacy.NORMAL][:11] + [target])
         self.assertEqual(memory.proposals(self.confirm), [])
+
+    def test_foreground_writes_during_fact_search_force_fresh_inputs_in_both_partitions(self):
+        router = ModelRouter({"micro": {
+            "remote": Provider("https://unused.example/v1", "normal-fixture", True),
+            "local": Provider("http://127.0.0.1:19111", "private-fixture"),
+        }}, remote_tasks=frozenset({"micro"}))
+        worker = Meditation(self.ledger, router)
+        partitions = {}
+        for tier, code in ((Privacy.NORMAL, "QL-740"), (Privacy.PRIVATE, "HX-314")):
+            target, _ = self._approved_fact(worker.memory, f"old-{tier}", f"合成登记编号为 {code}。", privacy=tier)
+            recent = [self._approved_fact(worker.memory, f"recent-{tier}-{i}", f"纸样 {i} 存在展示柜。",
+                                          privacy=tier) for i in range(13)]
+            hidden = self.ledger.capture(self.capture, Event("write-conflict", f"hidden-{tier}", "user",
+                                                            f"待隐藏原话 {tier}", privacy=tier))
+            survivor = self.ledger.capture(self.capture, Event("write-conflict", f"usable-{tier}", "user",
+                                                              f"核对合成登记编号 {code}。", privacy=tier))
+            partitions[tier] = target, recent, hidden, survivor
+        job = worker.end_session(self.capture, "write-conflict")
+        search = consolidation.related_fact_heads
+        foreground = []
+
+        def write(tier, source, fact_source):
+            key = self.ledger.capture(self.capture, Event("foreground", f"capture-{tier}", "user", "新采集"))
+            self.ledger.hide(source)
+            self.ledger.hide(fact_source)
+            return key
+
+        def search_and_write(db, tier, *args, **kwargs):
+            matched, related = search(db, tier, *args, **kwargs)
+            target, recent, hidden, _ = partitions[tier]
+            self.assertIn(target, [row["id"] for row in related])
+            # The writer must commit before the reader can finish preparing its page.
+            foreground.append(executor.submit(write, tier, hidden, recent[-1][1]).result(timeout=5))
+            return matched, related
+
+        reply = {"choices": [{"message": {"content": '{"drafts":[]}'}}]}
+        with (
+            ThreadPoolExecutor(max_workers=1) as executor,
+            patch.object(consolidation, "related_fact_heads", side_effect=search_and_write) as lookup,
+            patch.object(router, "_request", return_value=reply) as request,
+        ):
+            self.assertEqual(worker.run_due(job_id=job), "completed")
+        self.assertEqual(lookup.call_count, 2)
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(len(foreground), 2)
+        for key in foreground:
+            self.assertEqual(self.ledger.read(self.reader, key)["text"], "新采集")
+        expected_sources, expected_facts = set(), set()
+        for tier, call in zip((Privacy.NORMAL, Privacy.PRIVATE), request.call_args_list, strict=True):
+            _, recent, _, survivor = partitions[tier]
+            self.assertEqual(call.args[0].remote, tier == Privacy.NORMAL)
+            payload = json.loads(call.args[2]["messages"][-1]["content"])
+            self.assertEqual([row["id"] for row in payload["sources"]], [survivor])
+            facts = [fact for fact, _ in recent[-2::-1]]
+            self.assertEqual([row["id"] for row in payload["fact_heads"]], facts)
+            expected_sources.add(survivor)
+            expected_facts.update(facts)
+        with self.ledger.transaction() as db:
+            run, = db.execute("SELECT seq FROM run_attempts WHERE job=?", (job,)).fetchall()
+            self.assertEqual(db.execute("SELECT state FROM run_results WHERE run=?", run).fetchone()[0], "completed")
+            self.assertEqual({row[0] for row in db.execute("SELECT evidence FROM run_inputs WHERE run=?", run)},
+                             expected_sources)
+            self.assertEqual({row[0] for row in db.execute("SELECT memory FROM run_memories WHERE run=?", run)},
+                             expected_facts)
+
+    def test_capture_in_same_session_invalidates_lease_before_send(self):
+        router = ModelRouter({"micro": {"local": Provider("http://127.0.0.1:19111", "fixture")}})
+        worker = Meditation(self.ledger, router)
+        for i in range(12):
+            self._approved_fact(worker.memory, f"recent-{i}", f"纸样 {i} 存在展示柜。")
+        self.ledger.capture(self.capture, Event("stale-page", "first", "user", "核对合成编号 QL-740。"))
+        job = worker.end_session(self.capture, "stale-page")
+        search = consolidation.related_fact_heads
+
+        def invalidate_lease(*args, **kwargs):
+            result = search(*args, **kwargs)
+            executor.submit(self.ledger.capture, self.capture,
+                            Event("stale-page", "new", "user", "同一会话后续原话")).result(timeout=5)
+            return result
+
+        with (
+            ThreadPoolExecutor(max_workers=1) as executor,
+            patch.object(consolidation, "related_fact_heads", side_effect=invalidate_lease) as lookup,
+            patch.object(router, "_request") as request,
+        ):
+            self.assertEqual(worker.run_due(job_id=job), "stale")
+        lookup.assert_called_once()
+        request.assert_not_called()
+        with self.ledger.transaction() as db:
+            run, = db.execute("SELECT seq FROM run_attempts WHERE job=?", (job,)).fetchall()
+            self.assertEqual(db.execute("SELECT state FROM run_results WHERE run=?", run).fetchone()[0], "stale")
+            self.assertEqual(db.execute("SELECT evidence FROM run_inputs WHERE run=?", run).fetchall(), [])
+            self.assertEqual(db.execute("SELECT memory FROM run_memories WHERE run=?", run).fetchall(), [])
+            self.assertEqual(tuple(db.execute("SELECT lease,finished FROM jobs WHERE id=?", (job,)).fetchone()),
+                             (None, None))
+
+    def test_expiry_and_private_successor_during_lookup_refresh_context_before_sending(self):
+        router = ModelRouter({"micro": {"remote": Provider("https://unused.example/v1", "synthetic", True)}},
+                             remote_tasks=frozenset({"micro"}))
+        worker = Meditation(self.ledger, router)
+        edge = timestamp((datetime.now(UTC) + timedelta(minutes=3)).isoformat())
+        expiring, _ = self._approved_fact(worker.memory, "short", "临时编号 UC-381。", expires_at=edge)
+        shadowed, _ = self._approved_fact(worker.memory, "gate", "原入口为右侧。")
+        private, _ = self._approved_fact(worker.memory, "gate", "合成私密入口。", action="change",
+                                         target=shadowed, valid_at=edge, privacy=Privacy.PRIVATE)
+        stable = [self._approved_fact(worker.memory, f"box-{i}", f"合成箱位 {i}。")[0] for i in range(10)]
+        source = self.ledger.capture(self.capture, Event("crossing", "question", "user", "核对 UC-381。"))
+        job = worker.end_session(self.capture, "crossing")
+        now = timestamp()
+        lookup = consolidation.related_fact_heads
+
+        def cross_boundary(db, tier, at, selected, *args, **kwargs):
+            nonlocal now
+            self.assertEqual({row["id"] for row in selected}, {expiring, shadowed, *stable})
+            result = lookup(db, tier, at, selected, *args, **kwargs)
+            now = edge
+            return result
+
+        reply = {"choices": [{"message": {"content": '{"drafts":[]}'}}]}
+        with (
+            patch("evernook.meditation.timestamp", side_effect=lambda value=None: timestamp(value or now)),
+            patch.object(consolidation, "related_fact_heads", side_effect=cross_boundary) as search,
+            patch.object(router, "_request", return_value=reply) as request,
+        ):
+            self.assertEqual(worker.run_due(job_id=job), "completed")
+        search.assert_called_once()
+        request.assert_called_once()
+        payload = json.loads(request.call_args.args[2]["messages"][-1]["content"])
+        self.assertEqual([row["id"] for row in payload["sources"]], [source])
+        self.assertEqual([row["id"] for row in payload["fact_heads"]], stable[::-1])
+        self.assertNotIn(private, encode(payload))
+        with self.ledger.transaction() as db:
+            run, = db.execute("SELECT seq FROM run_attempts WHERE job=?", (job,)).fetchall()
+            self.assertEqual({row[0] for row in db.execute("SELECT memory FROM run_memories WHERE run=?", run)},
+                             set(stable))
+
+    def test_lease_expires_during_selection_without_another_writer(self):
+        router = ModelRouter({"micro": {"local": Provider("http://127.0.0.1:19111", "fixture")}})
+        worker = Meditation(self.ledger, router)
+        self.ledger.capture(self.capture, Event("lease-time", "first", "user", "取回合成登记记录。"))
+        job = worker.end_session(self.capture, "lease-time")
+        select = worker._select_page
+        now = timestamp()
+
+        def cross_lease(db, *args, **kwargs):
+            nonlocal now
+            selected = select(db, *args, **kwargs)
+            now = db.execute("SELECT lease_until FROM jobs WHERE id=?", (job,)).fetchone()[0]
+            return selected
+
+        with (
+            patch("evernook.meditation.timestamp", side_effect=lambda value=None: timestamp(value or now)),
+            patch.object(worker, "_select_page", side_effect=cross_lease) as prepare,
+            patch.object(router, "_request") as request,
+        ):
+            self.assertEqual(worker.run_due(job_id=job), "stale")
+        prepare.assert_called_once()
+        request.assert_not_called()
+        with self.ledger.transaction() as db:
+            run, = db.execute("SELECT seq FROM run_attempts WHERE job=?", (job,)).fetchall()
+            self.assertEqual(db.execute("SELECT state FROM run_results WHERE run=?", run).fetchone()[0], "stale")
+            self.assertEqual(db.execute("SELECT evidence FROM run_inputs WHERE run=?", run).fetchall(), [])
+
+    def test_two_time_changes_leave_no_audit_inputs_and_requeue_the_unsent_page(self):
+        router = ModelRouter({"micro": {"local": Provider("http://127.0.0.1:19111", "fixture")}})
+        worker = Meditation(self.ledger, router)
+        origin = datetime.now(UTC)
+        boundaries = [timestamp((origin + timedelta(minutes=i)).isoformat()) for i in (2, 4)]
+        for pos, edge in enumerate(boundaries):
+            self._approved_fact(worker.memory, f"note-{pos}", f"合成资料 {pos}。", expires_at=edge)
+        source = self.ledger.capture(self.capture, Event("two-expiries", "question", "user", "查验合成资料。"))
+        job = worker.end_session(self.capture, "two-expiries")
+        now = timestamp()
+        select = worker._select_page
+        observed = []
+
+        def cross_twice(*args, **kwargs):
+            nonlocal now
+            page = select(*args, **kwargs)
+            observed.append((kwargs["supplement_facts"], len(page.facts)))
+            now = boundaries[len(observed) - 1]
+            return page
+
+        reply = {"choices": [{"message": {"content": '{"drafts":[]}'}}]}
+        with (
+            patch("evernook.meditation.timestamp", side_effect=lambda value=None: timestamp(value or now)),
+            patch.object(router, "_request", return_value=reply) as request,
+        ):
+            with patch.object(worker, "_select_page", side_effect=cross_twice):
+                self.assertEqual(worker.run_due(job_id=job), "partial")
+            request.assert_not_called()
+            self.assertEqual(observed, [(True, 2), (False, 1)])
+            with self.ledger.transaction() as db:
+                run, = db.execute("SELECT seq FROM run_attempts WHERE job=?", (job,)).fetchall()
+                self.assertEqual(db.execute("SELECT state FROM run_results WHERE run=?", run).fetchone()[0], "partial")
+                self.assertFalse(db.execute("SELECT 1 FROM run_inputs WHERE run=?", run).fetchone())
+                self.assertFalse(db.execute("SELECT 1 FROM run_memories WHERE run=?", run).fetchone())
+            self.assertEqual(worker.run_due(job_id=job), "completed")
+            request.assert_called_once()
+            payload = json.loads(request.call_args.args[2]["messages"][-1]["content"])
+            self.assertEqual(payload["fact_heads"], [])
+            self.assertEqual([row["id"] for row in payload["sources"]], [source])
+
+    def test_revision_committed_before_the_first_read_is_current_in_the_request(self):
+        router = ModelRouter({"micro": {"local": Provider("http://127.0.0.1:19111", "fixture")}})
+        worker = Meditation(self.ledger, router)
+        prior, _ = self._approved_fact(worker.memory, "gate", "早先的合成号码 TT-274。")
+        self.ledger.capture(self.capture, Event("gate-check", "ask", "user", "核对合成号码。"))
+        job = worker.end_session(self.capture, "gate-check")
+        latest = []
+        transaction = self.ledger.transaction
+
+        def revise_before_read(sql):
+            if sql.lstrip().upper().startswith("SELECT") and not latest:
+                new, _ = self._approved_fact(worker.memory, "gate", "新合成号码 VR-183。", action="change", target=prior)
+                latest.append(new)
+
+        @contextmanager
+        def observe(**options):
+            with transaction(**options) as db:
+                if options.get("defer_write"):
+                    db.set_trace_callback(revise_before_read)
+                yield db
+
+        reply = {"choices": [{"message": {"content": '{"drafts":[]}'}}]}
+        with (
+            patch.object(self.ledger, "transaction", side_effect=observe),
+            patch.object(router, "_request", return_value=reply) as request,
+        ):
+            self.assertEqual(worker.run_due(job_id=job), "completed")
+        self.assertEqual(len(latest), 1)
+        request.assert_called_once()
+        payload = json.loads(request.call_args.args[2]["messages"][-1]["content"])
+        self.assertEqual([row["id"] for row in payload["fact_heads"]], latest)
+
+    def test_time_change_during_audit_rolls_back_the_obsolete_context(self):
+        self._check_audit_time("INSERT INTO run_inputs")
+
+    def test_expiry_during_commit_does_not_reach_the_provider(self):
+        self._check_audit_time("COMMIT")
+
+    def _check_audit_time(self, statement):
+        router = ModelRouter({"micro": {"local": Provider("http://127.0.0.1:19111", "fixture")}})
+        worker = Meditation(self.ledger, router)
+        edge = timestamp((datetime.now(UTC) + timedelta(minutes=2)).isoformat())
+        old, _ = self._approved_fact(worker.memory, "ticket", "合成号码 UG-718。", expires_at=edge)
+        source = self.ledger.capture(self.capture, Event("audit-edge", "one", "user", "核对票据。"))
+        job = worker.end_session(self.capture, "audit-edge")
+        now = timestamp()
+        select = worker._select_page
+        selections = []
+
+        def observe(db, *args, **kwargs):
+            page = select(db, *args, **kwargs)
+            selections.append([row["id"] for row in page.facts])
+
+            def cross_during_audit(sql):
+                nonlocal now
+                if sql.startswith(statement):
+                    now = edge
+
+            db.set_trace_callback(cross_during_audit)
+            return page
+
+        reply = {"choices": [{"message": {"content": '{"drafts":[]}'}}]}
+        with (
+            patch("evernook.meditation.timestamp", side_effect=lambda value=None: timestamp(value or now)),
+            patch.object(worker, "_select_page", side_effect=observe),
+            patch.object(router, "_request", return_value=reply) as request,
+        ):
+            self.assertEqual(worker.run_due(job_id=job), "completed")
+        request.assert_called_once()
+        self.assertEqual(json.loads(request.call_args.args[2]["messages"][-1]["content"])["fact_heads"], [])
+        self.assertEqual(selections, [[old], []])
+        with self.ledger.transaction() as db:
+            run, = db.execute("SELECT seq FROM run_attempts WHERE job=?", (job,)).fetchall()
+            self.assertEqual([r[0] for r in db.execute("SELECT evidence FROM run_inputs WHERE run=?", run)], [source])
+            self.assertFalse(db.execute("SELECT 1 FROM run_memories WHERE run=?", run).fetchone())
+
+    def test_clock_catches_up_with_an_already_committed_revision(self):
+        self._check_clock_recovery("change")
+
+    def test_clock_catches_up_with_a_purged_revision(self):
+        self._check_clock_recovery("purge")
+
+    def test_clock_catches_up_with_an_item_approved_after_expiry(self):
+        self._check_clock_recovery("active")
+
+    def _check_clock_recovery(self, case):
+        router = ModelRouter({"micro": {"local": Provider("http://127.0.0.1:19111", "fixture")}})
+        worker = Meditation(self.ledger, router)
+        origin = datetime.now(UTC)
+        edge = timestamp((origin + timedelta(minutes=2)).isoformat())
+        text = "核对合成号码 VR-183。"
+        source = self.ledger.capture(self.capture, Event("time-seed", "two", "user", text))
+        refs = (EvidenceRef(source, 0, len(text), text),)
+        if case == "active":
+            proposal = worker.memory.propose(Draft("active", "task", text, refs, expires_at=edge))
+            prior = proposal
+            decision = timestamp((origin + timedelta(minutes=12)).isoformat())
+        else:
+            prior, _ = self._approved_fact(worker.memory, "gate", "早先的合成号码 TT-274。")
+            proposal = worker.memory.propose(Draft("fact", "gate", text, refs, action="change", target=prior))
+            decision = edge
+        with patch("evernook.memory.timestamp", side_effect=lambda value=None: timestamp(value or decision)):
+            worker.memory.owner_decide(proposal, accept=True)
+        if case == "purge":
+            self.ledger.hide(source, purge=True)
+        self.ledger.capture(self.capture, Event("clock", "now", "user", "查验合成资料。"))
+        job = worker.end_session(self.capture, "clock")
+        now = timestamp()
+        select = worker._select_page
+        observed = []
+
+        def advance(*args, **kwargs):
+            nonlocal now
+            page = select(*args, **kwargs)
+            observed.append(list(page.context_ids))
+            now = edge
+            return page
+
+        reply = {"choices": [{"message": {"content": '{"drafts":[]}'}}]}
+        with (
+            patch("evernook.meditation.timestamp", side_effect=lambda value=None: timestamp(value or now)),
+            patch.object(worker, "_select_page", side_effect=advance),
+            patch.object(router, "_request", return_value=reply) as request,
+        ):
+            self.assertEqual(worker.run_due(job_id=job), "completed")
+        request.assert_called_once()
+        expected = [proposal] if case == "change" else []
+        self.assertEqual(observed, [[prior], expected])
+        payload = json.loads(request.call_args.args[2]["messages"][-1]["content"])
+        self.assertEqual([row["id"] for row in payload["fact_heads"]], expected)
+        self.assertEqual(payload["active_items"], [])
+        with self.ledger.transaction() as db:
+            self.assertEqual([r[0] for r in db.execute("SELECT memory FROM run_memories")], expected)
+
+    def test_micro_refresh_of_second_partition_preserves_first_page(self):
+        self._check_second_partition("micro")
+
+    def test_dream_refresh_of_second_partition_preserves_first_page(self):
+        self._check_second_partition("dream")
+
+    def test_micro_lease_expiry_in_second_partition_preserves_first_page(self):
+        self._check_second_partition("micro", expire_lease=True)
+
+    def test_dream_lease_expiry_in_second_partition_preserves_first_page(self):
+        self._check_second_partition("dream", expire_lease=True)
+
+    def _check_second_partition(self, kind, *, expire_lease=False):
+        router = ModelRouter({kind: {
+            "remote": Provider("https://unused.example/v1", "synthetic", True),
+            "local": Provider("http://127.0.0.1:19111", "fixture"),
+        }}, remote_tasks=frozenset({kind}))
+        worker = Meditation(self.ledger, router)
+        origin = datetime.now(UTC)
+        boundaries = [timestamp((origin + timedelta(minutes=i)).isoformat()) for i in (2, 4)]
+        for pos, edge in enumerate(boundaries):
+            self._approved_fact(worker.memory, f"private-{pos}", f"仅限本机的合成资料 {pos}。",
+                                expires_at=edge, privacy=Privacy.PRIVATE)
+        normal = self.ledger.capture(self.capture, Event("mixed", "first", "user", "核对普通合成资料。"))
+        private = self.ledger.capture(self.capture, Event("mixed", "next", "user", "核对本机资料。",
+                                                          privacy=Privacy.PRIVATE))
+        job = worker.end_session(self.capture, "mixed") if kind == "micro" else worker.queue_daily()
+        now = timestamp()
+        select = worker._select_page
+        seen = []
+
+        def cross_twice(db, job, tier, *args, **kwargs):
+            nonlocal now
+            page = select(db, job, tier, *args, **kwargs)
+            if tier == Privacy.PRIVATE:
+                seen.append(len(page.facts))
+                now = (db.execute("SELECT lease_until FROM jobs WHERE id=?", (job["id"],)).fetchone()[0]
+                       if expire_lease else boundaries[len(seen) - 1])
+            return page
+
+        reply = {"choices": [{"message": {"content": '{"drafts":[]}'}}]}
+        with (
+            patch("evernook.meditation.timestamp", side_effect=lambda value=None: timestamp(value or now)),
+            patch.object(router, "_request", return_value=reply) as request,
+        ):
+            with patch.object(worker, "_select_page", side_effect=cross_twice):
+                first = worker.run_due(job_id=job)
+            self.assertEqual(seen, [2] if expire_lease else [2, 1])
+            self.assertEqual(worker.run_due(job_id=job), "completed")
+        self.assertEqual([call.args[0].remote for call in request.call_args_list], [True, False])
+        self.assertEqual(first, "partial")
+        payloads = [json.loads(call.args[2]["messages"][-1]["content"]) for call in request.call_args_list]
+        self.assertEqual([row["id"] for row in payloads[0]["sources"]], [normal])
+        self.assertIn(private, {row["id"] for row in payloads[1]["sources"]})
+        self.assertEqual(payloads[1]["fact_heads"], [])
+        with self.ledger.transaction() as db:
+            for source in (normal, private):
+                self.assertEqual(db.execute("SELECT count(*) FROM run_inputs WHERE evidence=?", (source,)).fetchone()[0], 1)
+
+    def test_non_busy_audit_failure_rolls_back_inputs_without_retry_or_send(self):
+        router = ModelRouter({"micro": {"local": Provider("http://127.0.0.1:19111", "fixture")}})
+        worker = Meditation(self.ledger, router)
+        self._approved_fact(worker.memory, "sample", "合成纸样存放在展示柜。")
+        self.ledger.capture(self.capture, Event("audit-failure", "first", "user", "核对合成纸样。"))
+        job = worker.end_session(self.capture, "audit-failure")
+        with self.ledger.transaction(write=True) as db:
+            db.execute("""CREATE TRIGGER broken_fixture_audit BEFORE INSERT ON run_memories BEGIN
+                INSERT INTO missing_fixture_table VALUES (NEW.memory);
+                END""")
+        with (
+            patch.object(worker, "_select_page", wraps=worker._select_page) as select,
+            patch.object(router, "_request") as request,
+        ):
+            with self.assertRaises(sqlite3.OperationalError) as error:
+                worker.run_due(job_id=job)
+        self.assertEqual(error.exception.sqlite_errorcode, sqlite3.SQLITE_ERROR)
+        select.assert_called_once()
+        request.assert_not_called()
+        with self.ledger.transaction() as db:
+            run, = db.execute("SELECT seq FROM run_attempts WHERE job=?", (job,)).fetchall()
+            self.assertEqual(db.execute("SELECT evidence FROM run_inputs WHERE run=?", run).fetchall(), [])
+            self.assertEqual(db.execute("SELECT memory FROM run_memories WHERE run=?", run).fetchall(), [])
 
     def test_dream_looks_up_an_old_fact_from_its_selected_historical_quote(self):
         router = ModelRouter({"dream": {"local": Provider("http://127.0.0.1:19111", "fixture")}})
