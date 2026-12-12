@@ -1,5 +1,7 @@
 """Evidence and calendar checks for daily consolidation."""
 
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 import re
@@ -7,9 +9,10 @@ import sqlite3
 
 from .catalog import NO_RECEIPTS, _LATEST_ACTIVE, _SOURCE_VISIBLE, _STATUS, _catalog_ctes
 from .citations import spans_supported
-from .lexical import normalize
+from .lexical import FactClues, complete_words, normalize
 from .memory import Draft, Memory
 from .models import EvidenceRef, MemoryFailure, Privacy, timestamp
+from .providers import PII, SOURCE_WINDOW, model_preview, source_preview
 from .topics import TOPICS
 
 TABLE = {"dream_merges": """CREATE TABLE IF NOT EXISTS dream_merges(
@@ -71,14 +74,82 @@ def anchor_dates(text: str, refs: tuple[EvidenceRef, ...], sources: dict[str, di
     return _RELATIVE.sub(resolve, text)
 
 
+FACT_HEAD_LIMIT = 12
+RELATED_HEAD_LIMIT = 3
+MAX_PHRASE_HEADS = 3
+_FACT_HEAD_VISIBLE = f"""m.privacy=?1 AND {_SOURCE_VISIBLE} AND m.action<>'retract'
+    AND (m.expires IS NULL OR m.expires>?2)"""
+
+
 def fact_heads(db: sqlite3.Connection, privacy: Privacy, now: str) -> list[sqlite3.Row]:
     """Choose the effective version before partitioning. Only revisable disputes are useful anchors."""
     return db.execute(_catalog_ctes(db) + f""", heads AS (
         SELECT m.*, ({_LATEST_ACTIVE}) AS revisable FROM memories m JOIN effective f ON f.id=m.id
-        WHERE m.privacy=?1 AND {_SOURCE_VISIBLE} AND m.action<>'retract'
-          AND (m.expires IS NULL OR m.expires>?2))
+        WHERE {_FACT_HEAD_VISIBLE})
         SELECT * FROM heads WHERE action<>'dispute' OR revisable
-        ORDER BY decided DESC,seq DESC LIMIT 12""", (int(privacy), now)).fetchall()
+        ORDER BY decided DESC,seq DESC LIMIT ?3""", (int(privacy), now, FACT_HEAD_LIMIT)).fetchall()
+
+
+def related_fact_heads(db: sqlite3.Connection, privacy: Privacy, now: str, recent: Sequence[sqlite3.Row],
+                       boundary: sqlite3.Row, inputs: list[dict[str, str]], *,
+                       remote: bool) -> tuple[set[str], list[sqlite3.Row]]:
+    """Search past the recency boundary, then recheck the text the provider can see."""
+    try:
+        windows = []
+        for item in inputs:
+            if item["role"] == "user":
+                offset = int(item.get("offset", "0"))
+                windows.append(complete_words(source_preview(item, remote), left=offset > 0,
+                                              right=offset + SOURCE_WINDOW < len(item["text"])))
+        clues = FactClues(windows)
+    except MemoryFailure:
+        # The ordinary provider call handles unsafe inputs and partition retries.
+        return set(), []
+    if not clues.expression:
+        return set(), []
+
+    def matches(row: sqlite3.Row) -> set[str]:
+        if row["action"] == "dispute":
+            return set()
+        text = row["body"]
+        # Exclude false hits before the more expensive full credential check.
+        # Only the provider's actual validated rendering can admit a match.
+        preview = PII.sub("[redacted]", text) if remote else text
+        overlap = clues.matches(complete_words(preview[:360], right=len(preview) > 360))
+        if not overlap or not remote:
+            return overlap
+        try:
+            if model_preview(text, remote, 360) != preview[:360]:
+                return set()
+        except MemoryFailure:
+            return set()
+        return overlap
+
+    # The effective set must not be ranked anew for every common FTS hit.
+    rows = db.execute(_catalog_ctes(db) + f"""SELECT m.*,1 AS revisable FROM memory_search s
+        CROSS JOIN memories m ON m.id=s.id WHERE memory_search MATCH ?3 AND (m.decided,m.seq)<(?4,?5)
+          AND m.id IN (SELECT id FROM effective) AND {_FACT_HEAD_VISIBLE} AND m.action<>'dispute' AND ({_LATEST_ACTIVE})
+        ORDER BY m.decided DESC,m.seq DESC""",
+                      (int(privacy), now, clues.expression, boundary["decided"], boundary["seq"]))
+    recent_matches = {row["id"]: matches(row) for row in recent}
+    scored = []
+    for row in rows:
+        # Redacted, truncated and partial hits cannot consume a candidate place.
+        if overlap := matches(row):
+            scored.append((overlap, row))
+            if len(scored) == 96:
+                break
+    all_matches = [*recent_matches.values(), *(terms for terms, _ in scored)]
+    counts = Counter(phrase for overlap in all_matches for phrase in overlap)
+    frequent = {phrase for phrase, count in counts.items() if count > MAX_PHRASE_HEADS}
+    for overlap in all_matches:
+        overlap.difference_update(frequent)
+    # A shorter piece of the same phrase is weak evidence for a different head.
+    related = [(overlap, row) for overlap, row in scored if overlap
+               and not any(overlap <= other for other in recent_matches.values())
+               and not any(overlap < other for other, _ in scored)]
+    related.sort(key=lambda item: len(item[0]), reverse=True)
+    return {key for key, overlap in recent_matches.items() if overlap}, [row for _, row in related]
 
 
 def history_candidates(db: sqlite3.Connection, privacy: Privacy, cutoff: str, now: str) -> list[sqlite3.Row]:

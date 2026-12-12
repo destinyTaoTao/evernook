@@ -1,7 +1,7 @@
 """Durable, source-fenced micro and daily model jobs."""
 
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import unicodedata
@@ -65,6 +65,45 @@ def _quote_bounds(original: str, quote: str, preview: str) -> tuple[int, int]:
 
 def _key(prefix: str, *parts: str) -> str:
     return prefix + ":" + hashlib.sha256(encode(parts).encode()).hexdigest()[:40]
+
+
+def _context_basis(db: sqlite3.Connection, row: sqlite3.Row) -> set[str]:
+    linked = {item[0] for item in db.execute(
+        "SELECT evidence FROM refs WHERE memory=? UNION SELECT evidence FROM memory_basis WHERE memory=?",
+        (row["id"], row["id"]))}
+    if row["approval"]:
+        linked.add(row["approval"])
+    return linked
+
+
+def _fact_inputs(heads: list[sqlite3.Row]) -> list[dict[str, str]]:
+    return [{"id": row["id"], "slot": row["slot"], "status": "disputed", "text": ""}
+            if row["action"] == "dispute" else
+            {"id": row["id"], "slot": row["slot"], "text": row["body"]} for row in heads]
+
+
+def _supplement_fact_heads(db: sqlite3.Connection, selected: list[sqlite3.Row], context: dict[str, set[str]],
+                           matched: set[str], related: list[sqlite3.Row],
+                           fits: Callable[[list[dict[str, str]]], bool]) -> None:
+    replaceable = [row for row in selected if row["action"] != "dispute" and row["id"] not in matched]
+    added = 0
+    for row in related:
+        if len(selected) == consolidation.FACT_HEAD_LIMIT and not replaceable:
+            break
+        evicted = replaceable[-1]["id"] if len(selected) == consolidation.FACT_HEAD_LIMIT else None
+        linked = _context_basis(db, row)
+        combined = linked.union(*(sources for key, sources in context.items() if key != evicted))
+        proposed = [head for head in selected if head["id"] != evicted] + [row]
+        if len(combined) > MAX_BASIS - 24 or not fits(_fact_inputs(proposed)):
+            continue
+        if evicted:
+            replaceable.pop()
+            del context[evicted]
+        selected[:] = proposed
+        context[row["id"]] = linked
+        added += 1
+        if added == consolidation.RELATED_HEAD_LIMIT:
+            break
 
 
 def schedule_micro(db: sqlite3.Connection, entry: str, session: str, branch: str, now: str,
@@ -296,40 +335,30 @@ class Meditation:
                         if daily:
                             partitions[privacy] = "no_visible_sources"
                         continue
-                    eligible_heads = consolidation.fact_heads(db, privacy, now)
+                    recent = consolidation.fact_heads(db, privacy, now)
                     active_rows = [row for row in self.memory._current(db, "active", now, int(privacy))
                                    if row["privacy"] == int(privacy)][:12]
                     dependencies: set[str] = set()
-                    context_ids = []
-                    facts, active = [], []
-                    fact_ids: set[str] = set()
-                    revision_targets: set[str] = set()
+                    context_sources: dict[str, set[str]] = {}
+                    selected_heads: list[sqlite3.Row] = []
+                    active = []
                     history = []
                     anchor_offsets: dict[str, int] = {}
                     citation_spans: dict[tuple[str, str], tuple[int, int]] = {}
                     historical = consolidation.history_candidates(db, privacy, job["cutoff"], now) if daily else []
-                    for row in [*eligible_heads, *active_rows, *historical]:
+                    for row in [*recent, *active_rows, *historical]:
                         if row["kind"] == "fact" and row["action"] == "dispute":
                             # The slot and version address a clarification without supplying the disputed value.
-                            facts.append({"id": row["id"], "slot": row["slot"], "status": "disputed", "text": ""})
-                            revision_targets.add(row["id"])
-                            context_ids.append(row["id"])
+                            selected_heads.append(row)
+                            context_sources[row["id"]] = set()
                             continue
-                        linked = {item[0] for item in db.execute(
-                            "SELECT evidence FROM refs WHERE memory=? UNION SELECT evidence FROM memory_basis WHERE memory=?",
-                            (row["id"], row["id"]))}
-                        if row["approval"]:
-                            linked.add(row["approval"])
+                        linked = _context_basis(db, row)
                         if len(dependencies | linked) > MAX_BASIS - 24:
                             continue
                         dependencies.update(linked)
-                        context_ids.append(row["id"])
+                        context_sources[row["id"]] = linked
                         if row["kind"] == "fact":
-                            facts.append({"id": row["id"], "slot": row["slot"], "text": row["body"]})
-                            fact_ids.add(row["id"])
-                            # A scheduled successor can be private. Keep write eligibility local.
-                            if row["revisable"]:
-                                revision_targets.add(row["id"])
+                            selected_heads.append(row)
                         elif row["kind"] == "active":
                             active.append({"slot": row["slot"].removeprefix(f"{privacy.name.lower()}:"),
                                            "text": row["body"]})
@@ -375,8 +404,23 @@ class Meditation:
                         offsets = {key: anchor_offsets[key] for key in historical_sources}
                     for item in batch_inputs:
                         item["offset"] = str(offsets.get(item["id"], 0))
+                    if len(recent) == consolidation.FACT_HEAD_LIMIT:
+                        # Freeze the source windows and background first. Related heads
+                        # can use spare basis or exchange it with the head they replace.
+                        matched, related = consolidation.related_fact_heads(
+                            db, privacy, now, selected_heads, recent[-1], batch_inputs, remote=provider.remote)
+                        if related:
+                            def fits(proposed: list[dict[str, str]]) -> bool:
+                                return self.router.summary_fits(job["kind"], provider, batch_inputs, proposed, active, history)
+
+                            _supplement_fact_heads(db, selected_heads, context_sources, matched, related, fits)
+                            dependencies = set().union(*context_sources.values())
+                    facts = _fact_inputs(selected_heads)
+                    fact_ids = {row["id"] for row in selected_heads if row["action"] != "dispute"}
+                    # A scheduled successor can be private. Keep write eligibility local.
+                    revision_targets = {row["id"] for row in selected_heads if row["revisable"]}
                     db.executemany("INSERT INTO run_inputs VALUES (?,?)", [(run, row["id"]) for row in batch_inputs])
-                    db.executemany("INSERT INTO run_memories VALUES (?,'context',?)", [(run, key) for key in context_ids])
+                    db.executemany("INSERT INTO run_memories VALUES (?,'context',?)", [(run, key) for key in context_sources])
                 try:
                     output = self.router.summarize(job["kind"], privacy, batch_inputs, facts=facts, active=active, background=history)
                 except MemoryFailure as failure:

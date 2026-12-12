@@ -12,6 +12,7 @@ from unittest.mock import patch
 from evernook import Event, EvidenceRef, Ledger, MemoryFailure, Privacy
 from evernook.memory import Draft, Memory
 from evernook.meditation import Meditation
+from evernook.models import encode
 from evernook.providers import ModelRouter, Provider
 from evernook.runs import query_runs
 from evernook.service import Application, Client, server_for
@@ -24,6 +25,397 @@ class WorkflowTests(TestCase):
         fact = memory.propose(Draft("fact", slot, text, (EvidenceRef(source, 0, len(text), text),), **revision))
         memory.owner_decide(fact, accept=True)
         return fact, source
+
+    def test_model_can_revise_an_older_fact_from_the_current_user_words(self):
+        router = ModelRouter({"micro": {"remote": Provider("https://unused.example/v1", "fixture", True)}},
+                             remote_tasks=frozenset({"micro"}))
+        worker = Meditation(self.ledger, router)
+        memory = worker.memory
+        original = "红鹤天文观测站登记编号原为 HX-314。"
+        target, _ = self._approved_fact(memory, "observatory", original)
+        recent = [self._approved_fact(memory, f"sample-{i}", f"纸样 {i} 存在展示柜。")
+                  for i in range(132)]
+        revision = "红鹤天文观测站改用新编号 HX-926。"
+        source = self.ledger.capture(self.capture, Event("observatory", "change", "user", revision))
+        worker.end_session(self.capture, "observatory")
+
+        def respond(provider, route, request):
+            payload = json.loads(request["messages"][-1]["content"])
+            self.assertEqual(payload["sources"][0]["text"], revision)
+            heads = payload["fact_heads"]
+            self.assertEqual([row["id"] for row in heads], [item[0] for item in recent[:-12:-1]] + [target])
+            anchor = heads[-1]
+            self.assertEqual(anchor["text"], original)
+            draft = {"kind": "fact", "action": "change", "target": anchor["id"], "slot": anchor["slot"],
+                     "text": revision, "sources": [{"id": source, "quote": revision}]}
+            return {"choices": [{"message": {"content": json.dumps({"drafts": [draft]})}}]}
+
+        with patch.object(router, "_request", side_effect=respond) as request:
+            self.assertEqual(worker.run_due(), "completed")
+            request.assert_called_once()
+        proposal, = memory.proposals(self.confirm)
+        self.assertEqual((proposal["slot"], proposal["action"], proposal["text"]),
+                         ("observatory", "change", revision))
+        previous = memory.fact(self.reader, "observatory")
+        self.assertEqual(previous["id"], target)
+        memory.owner_decide(proposal["id"], accept=True)
+        self.assertEqual(memory.fact(self.reader, "observatory")["id"], proposal["id"])
+        self.assertEqual(memory.fact(self.reader, "observatory", valid_at=previous["valid_at"])["text"], original)
+
+    def test_related_fact_heads_use_only_the_partition_user_text_in_the_current_page(self):
+        router = ModelRouter({"micro": {
+            "remote": Provider("https://unused.example/v1", "remote-fixture", True),
+            "local": Provider("http://127.0.0.1:19111", "private-fixture"),
+        }}, remote_tasks=frozenset({"micro"}))
+        worker = Meditation(self.ledger, router)
+        memory = worker.memory
+        target, _ = self._approved_fact(memory, "service", "红鹤天文观测站的登记编号是 HX-314。")
+        for slot, body in (("redacted", "紫藤水文观测站的登记编号是 ZT-402。"),
+                           ("assistant", "金鹭湿地巡护站的登记编号是 JL-230。"),
+                           ("wrong-tier", "青莲光学实验室的登记编号是 QL-740。"),
+                           ("partial", "红鹤编织屋的登记编号是 HH-800。"),
+                           ("nearby", "蓝雁天文观测站的登记编号是 LY-800。")):
+            self._approved_fact(memory, slot, body)
+        private, _ = self._approved_fact(memory, "private-lab", "青莲光学实验室的方位在东面。",
+                                         privacy=Privacy.PRIVATE)
+        recent = {tier: [self._approved_fact(memory, f"page-{tier}-{i}", f"合成纸样 {i} 存在展示柜。",
+                                            privacy=tier)[0] for i in range(13)][::-1]
+                  for tier in (Privacy.NORMAL, Privacy.PRIVATE)}
+        session = "split-page"
+        normal_raw = ("甲" * 560 + "红鹤天文观测站的新登记编号是 HX-926。")
+        long_user = self.ledger.capture(self.capture, Event(session, "long-user", "user", normal_raw))
+        url_user = self.ledger.capture(self.capture, Event(session, "redacted", "user",
+            "登记编号见 https://unused.example/紫藤水文观测站"))
+        self.ledger.capture(self.capture, Event(session, "answer", "assistant", "金鹭湿地巡护站在南面。"))
+        private_user = self.ledger.capture(self.capture, Event(session, "private", "user", "青莲光学实验室迁至北面。",
+                                                               privacy=Privacy.PRIVATE))
+        worker.end_session(self.capture, session)
+        reply = {"choices": [{"message": {"content": '{"drafts":[]}'}}]}
+        with patch.object(router, "_request", return_value=reply) as request:
+            self.assertEqual(worker.run_due(), "partial")
+            self.assertEqual(worker.run_due(), "completed")
+        self.assertEqual(request.call_count, 3)
+        first, local, next_page = [json.loads(call.args[2]["messages"][-1]["content"])
+                                   for call in request.call_args_list]
+        first_sources = {row["id"]: row["text"] for row in first["sources"]}
+        self.assertEqual(first_sources[long_user], "甲" * 560)
+        self.assertEqual(first_sources[url_user], "登记编号见 [redacted]")
+        self.assertNotIn(private_user, first_sources)
+        self.assertEqual([row["id"] for row in first["fact_heads"]], recent[Privacy.NORMAL][:12])
+        self.assertEqual([row["id"] for row in local["sources"]], [private_user])
+        self.assertEqual([row["id"] for row in local["fact_heads"]], recent[Privacy.PRIVATE][:11] + [private])
+        self.assertEqual([row["id"] for row in next_page["sources"]], [long_user])
+        self.assertEqual(next_page["sources"][0]["text"], normal_raw[560:])
+        self.assertEqual([row["id"] for row in next_page["fact_heads"]], recent[Privacy.NORMAL][:11] + [target])
+        self.assertEqual(memory.proposals(self.confirm), [])
+
+    def test_dream_looks_up_an_old_fact_from_its_selected_historical_quote(self):
+        router = ModelRouter({"dream": {"local": Provider("http://127.0.0.1:19111", "fixture")}})
+        worker = Meditation(self.ledger, router)
+        memory = worker.memory
+        target, _ = self._approved_fact(memory, "registry", "红鹤天文观测站登记编号原为 HX-314。")
+        self._approved_fact(memory, "prefix", "雨燕野外标本室的样品柜位于东北。")
+        self._approved_fact(memory, "excluded", "乌桕古籍整理馆的读者入口位于南面。")
+        quote = "红鹤天文观测站改用新编号 HX-926。"
+        prefix = "雨燕野外标本室的样品柜移走。" + "甲" * 700
+        original = self.ledger.capture(self.capture, Event("historical", "long", "user", prefix + quote))
+        episode = memory.propose(Draft("episode", "historical", "曾经做过巡检。",
+            (EvidenceRef(original, len(prefix), len(prefix + quote), quote),)))
+        memory.owner_decide(episode, accept=True)
+        excluded = self.ledger.capture(self.capture, Event("older", "question", "user", "乌桕古籍整理馆入口改在北面。"))
+        recent = [self._approved_fact(memory, f"filler-{i}", f"合成纸样 {i} 存在展示柜。")
+                  for i in range(26)]
+
+        def respond(provider, route, request):
+            payload = json.loads(request["messages"][-1]["content"])
+            entries = {row["id"]: row["text"] for row in payload["sources"]}
+            self.assertEqual(len(entries), 24)
+            self.assertNotIn(excluded, entries)
+            self.assertIn(quote, entries[original])
+            self.assertNotIn("雨燕野外标本室", entries[original])
+            self.assertEqual(payload["background"][0]["source_ids"], [original])
+            self.assertEqual([row["id"] for row in payload["fact_heads"]],
+                             [item[0] for item in recent[:-12:-1]] + [target])
+            anchor = payload["fact_heads"][-1]
+            draft = {"kind": "fact", "action": "change", "target": target, "slot": anchor["slot"], "text": quote,
+                     "sources": [{"id": original, "quote": quote}]}
+            return {"choices": [{"message": {"content": json.dumps({"drafts": [draft]})}}]}
+
+        with patch.object(router, "_request", side_effect=respond) as request:
+            self.assertEqual(worker.run_dream()["status"], "completed")
+            request.assert_called_once()
+        proposal, = memory.proposals(self.confirm)
+        self.assertEqual(proposal["sources"], [{"id": original, "start": len(prefix), "end": len(prefix + quote)}])
+        self.assertEqual(memory.fact(self.reader, "registry")["id"], target)
+        memory.owner_decide(proposal["id"], accept=True)
+        self.assertEqual(memory.fact(self.reader, "registry")["text"], quote)
+
+    def test_expanded_fact_heads_respect_time_visibility_and_concurrent_changes(self):
+        router = ModelRouter({"micro": {"remote": Provider("https://unused.example/v1", "fixture", True)}},
+                             remote_tasks=frozenset({"micro"}))
+        worker = Meditation(self.ledger, router)
+        memory = worker.memory
+        target, _ = self._approved_fact(memory, "open", "红鹤天文观测站的档案已放入白柜。")
+        _, hidden = self._approved_fact(memory, "hidden", "雨燕野外标本室采用北侧折页柜。")
+        self.ledger.hide(hidden)
+        self._approved_fact(memory, "expired", "乌桕古籍整理馆采用西侧玻璃柜。",
+                            valid_at="2000-01-01T00:00:00Z", expires_at="2000-01-03T00:00:00Z")
+        self._approved_fact(memory, "future", "白枫微生物档案库采用灰色存储柜。", valid_at="2097-01-01T00:00:00Z")
+        corrected, _ = self._approved_fact(memory, "corrected", "紫藤水文观测站采用蓝柜。")
+        self._approved_fact(memory, "corrected", "松针化学材料库采用白柜。", action="correct", target=corrected)
+        scheduled, _ = self._approved_fact(memory, "scheduled", "青莲光学实验室位于石窟西侧。")
+        self._approved_fact(memory, "scheduled", "工场搬迁至南部院区。", action="change", target=scheduled,
+                            privacy=Privacy.PRIVATE, valid_at="2097-01-01T00:00:00Z")
+        superseded, _ = self._approved_fact(memory, "made-private", "银杏山地测绘室采用彩色标志。")
+        self._approved_fact(memory, "made-private", "改用方形标志。", action="change", target=superseded,
+                            privacy=Privacy.PRIVATE)
+        disputed, _ = self._approved_fact(memory, "disputed", "灰岩月相资料馆使用二号柜。")
+        self._approved_fact(memory, "disputed", "灰岩月相资料馆使用的柜号尚待检查。", action="dispute", target=disputed)
+        self._approved_fact(memory, "clipped", "甲" * 370 + "稻穗地理图样场 QA-713 采用白柜。")
+        self._approved_fact(memory, "url", "图册链接是 https://unused.example/云雀精工测试所/CT-917")
+        recent = [self._approved_fact(memory, f"newer-{i}", f"合成纸样 {i} 存在展示柜。") for i in range(12)]
+        quote = "红鹤天文观测站的档案改放到磁柜。"
+        source = self.ledger.capture(self.capture, Event("concurrent", "revision", "user", quote))
+        extra = ("雨燕野外标本室、乌桕古籍整理馆、白枫微生物档案库、紫藤水文观测站、青莲光学实验室、"
+                 "银杏山地测绘室、灰岩月相资料馆、稻穗地理图样场 QA-713、云雀精工测试所 CT-917 也会检查。")
+        self.ledger.capture(self.capture, Event("concurrent", "references", "user", extra))
+        worker.end_session(self.capture, "concurrent")
+        concurrent = "红鹤天文观测站已把档案归入银柜。"
+
+        def respond(provider, route, request):
+            payload = json.loads(request["messages"][-1]["content"])
+            self.assertIn(extra, [row["text"] for row in payload["sources"]])
+            heads = payload["fact_heads"]
+            self.assertEqual([row["id"] for row in heads], [item[0] for item in recent[:-12:-1]] + [target])
+            self._approved_fact(memory, "open", concurrent, action="change", target=target)
+            draft = {"kind": "fact", "action": "change", "target": target, "slot": heads[-1]["slot"], "text": quote,
+                     "sources": [{"id": source, "quote": quote}]}
+            return {"choices": [{"message": {"content": json.dumps({"drafts": [draft]})}}]}
+
+        with patch.object(router, "_request", side_effect=respond) as request:
+            self.assertEqual(worker.run_due(), "completed")
+            request.assert_called_once()
+        self.assertEqual(memory.proposals(self.confirm), [])
+        self.assertEqual(worker.status()["recent"][0]["rejection_reasons"], {"fact_revision_conflict": 1})
+        self.assertEqual(memory.fact(self.reader, "open")["text"], concurrent)
+
+    def test_generic_shared_fields_do_not_displace_recent_fact_heads(self):
+        router = ModelRouter({"micro": {"local": Provider("http://127.0.0.1:19111", "fixture")}})
+        worker = Meditation(self.ledger, router)
+        memory = worker.memory
+        old = ("水杉校友展的活动集合地点应设东厅。", "风荷游园季的活动报名编号需要重新确认。",
+               "书画工坊的快递收件地址今天生效。", "每周五晚上去听讲座。", "本月的活动计划是观察候鸟。",
+               "江北合唱协会一队报名结束。", "Silver Lake Dance School opens at noon.",
+               "活动集合地点在水杉圆厅，属于校友展。", "青梢天文观测站南区采用自助登记。",
+               "活动集合地点改在水杉圆厅，属于校友展。", "活动集合地点的说明发给了校友展团队。")
+        for i, text in enumerate(old):
+            self._approved_fact(memory, f"generic-{i}", text)
+        recent = [self._approved_fact(memory, f"recent-{i}", f"合成纸样 {i} 存在展示柜。")[0] for i in range(12)]
+        current = ("海棠青年组的活动集合地点已经确定。", "竹露摄影周的活动报名编号请核对一下。",
+                   "野蜂模型赛的快递收件地址明天更新。", "每周五晚上去打排球。", "本月的活动计划是核验音响。",
+                   "江北合唱协会二队开始选拔。", "Silver Lake Tech Club needs a badge.",
+                   "活动集合地点在海棠广场，属于青少年赛。", "青梢天文观测站北区已经开放。",
+                   "活动集合地点改在海棠广场，属于青少年赛。", "活动集合地点的说明需要发给青少年赛团队。")
+        for i, text in enumerate(current):
+            self.ledger.capture(self.capture, Event("new-subject", str(i), "user", text))
+        worker.end_session(self.capture, "new-subject")
+
+        reply = {"choices": [{"message": {"content": '{"drafts":[]}'}}]}
+        with patch.object(router, "_request", return_value=reply) as request:
+            self.assertEqual(worker.run_due(), "completed")
+            request.assert_called_once()
+        payload = json.loads(request.call_args.args[2]["messages"][-1]["content"])
+        self.assertEqual([row["text"] for row in payload["sources"]], list(current))
+        self.assertEqual([row["id"] for row in payload["fact_heads"]], recent[::-1])
+
+    def test_hidden_and_spaced_code_hits_cannot_crowd_out_a_visible_identifier(self):
+        router = ModelRouter({"micro": {"remote": Provider("https://unused.example/v1", "fixture", True)}},
+                             remote_tasks=frozenset({"micro"}))
+        worker = Meditation(self.ledger, router)
+        # Redacting a long address brings the real target into the visible window.
+        old = "See https://unused.example/" + "a" * 390 + " Crate CR-745 is in drawer B."
+        target, _ = self._approved_fact(worker.memory, "crate", old)
+        noise = ("Section CR, shelf 745.", "See https://unused.example/CR-745",
+                 "a" * 370 + " CR-745")
+        for i in range(126):
+            self._approved_fact(worker.memory, f"noise-{i}", noise[i % len(noise)])
+        self.ledger.capture(self.capture, Event("crate", "move", "user", "Crate CR-745 moved to drawer F."))
+        worker.end_session(self.capture, "crate")
+        reply = {"choices": [{"message": {"content": '{"drafts":[]}'}}]}
+        with patch.object(router, "_request", return_value=reply) as request:
+            self.assertEqual(worker.run_due(), "completed")
+            request.assert_called_once()
+        payload = json.loads(request.call_args.args[2]["messages"][-1]["content"])
+        self.assertEqual(payload["fact_heads"][-1]["id"], target)
+        self.assertEqual(payload["fact_heads"][-1]["text"], "See [redacted] Crate CR-745 is in drawer B.")
+        self.assertNotIn("https://", str(payload))
+
+    def test_truncated_identifiers_in_either_preview_cannot_trigger_expansion(self):
+        router = ModelRouter({"micro": {"local": Provider("http://127.0.0.1:19111", "fixture")}})
+        worker = Meditation(self.ledger, router)
+        self._approved_fact(worker.memory, "long-head", "x" * 353 + " CR-7450")
+        self._approved_fact(worker.memory, "folded-head", "x" * 353 + " BG-65ß0")
+        self._approved_fact(worker.memory, "long-name", "x" * 344 + " Silver Lake Tech Club")
+        self._approved_fact(worker.memory, "folded-user", "QR-52SS in the tray.")
+        self._approved_fact(worker.memory, "left-edge", "ZX-449 in the drawer.")
+        self._approved_fact(worker.memory, "right-edge", "KL-256 in the drawer.")
+        complete, _ = self._approved_fact(worker.memory, "newline", "NL-504 in the drawer.")
+        recent = [self._approved_fact(worker.memory, f"recent-{i}", f"合成样品 {i}。")[0] for i in range(12)]
+        for i, text in enumerate(("Crates CR-745 and BG-65SS moved.", "Silver Lake opening time changed.",
+                                  "x" * 553 + " KL-2569", "x" * 557 + " XXZX-449.",
+                                  "x" * 553 + " QR-52ß9", "x" * 552 + " NL-504\nfinished.")):
+            self.ledger.capture(self.capture, Event("edges", str(i), "user", text))
+        worker.end_session(self.capture, "edges")
+        reply = {"choices": [{"message": {"content": '{"drafts":[]}'}}]}
+        with patch.object(router, "_request", return_value=reply) as request:
+            self.assertEqual(worker.run_due(), "partial")
+            self.assertEqual(worker.run_due(), "completed")
+        self.assertEqual(request.call_count, 2)
+        for call, expected in zip(request.call_args_list, (recent[:-12:-1] + [complete], recent[::-1])):
+            body = json.loads(call.args[2]["messages"][-1]["content"])
+            self.assertEqual([head["id"] for head in body["fact_heads"]], expected)
+
+    def test_older_fact_cannot_overflow_an_otherwise_sendable_page(self):
+        router = ModelRouter({"micro": {"remote": Provider("https://unused.example/v1", "fixture", True)}},
+                             remote_tasks=frozenset({"micro"}))
+        worker = Meditation(self.ledger, router)
+        old = "Crate CR-745 " + "🟦" * 347
+        short, _ = self._approved_fact(worker.memory, "small", "ZX-449 is in the next box.")
+        self._approved_fact(worker.memory, "crate", old)
+        recent = [self._approved_fact(worker.memory, f"flat-{i}", "纸样" if not i else "蓝" * 158)[0]
+                  for i in range(12)]
+        for i in range(24):
+            text = ("Crates CR-745 and ZX-449 moved." if not i else "").ljust(560, "🟧")
+            self.ledger.capture(self.capture, Event("size", str(i), "user", text))
+        worker.end_session(self.capture, "size")
+
+        def respond(provider, route, payload):
+            size = len(encode(payload).encode())
+            self.assertLessEqual(size, 65536)
+            body = json.loads(payload["messages"][-1]["content"])
+            self.assertEqual(len(body["sources"]), 24)
+            self.assertEqual([h["id"] for h in body["fact_heads"]], recent[:-12:-1] + [short])
+            self.assertGreater(size + len(old.encode()) - len(body["fact_heads"][-1]["text"].encode()), 65536)
+            return {"choices": [{"message": {"content": '{"drafts":[]}'}}]}
+
+        with patch.object(router, "_request", side_effect=respond) as request:
+            self.assertEqual(worker.run_due(), "completed")
+            request.assert_called_once()
+
+    def test_related_fact_heads_reserve_at_most_three_places_for_exact_identifiers(self):
+        router = ModelRouter({"micro": {"local": Provider("http://127.0.0.1:19111", "fixture")}})
+        worker = Meditation(self.ledger, router)
+        memory = worker.memory
+        related = [self._approved_fact(memory, f"shipment-{i}", f"Packing instructions for CR-{730 + i}.")[0]
+                   for i in range(4)]
+        self._approved_fact(memory, "nearby-code", "Packing instructions for CR-7300.")
+        recent = [self._approved_fact(memory, f"recent-{i}", f"Paper sample {i} is on display.")[0] for i in range(12)]
+        latest = "Packing instructions changed for ＣＲ-７３０, cr-731, CR-732 and CR-733. Confirm this later."
+        self.ledger.capture(self.capture, Event("shipping", "batch", "user", latest))
+        worker.end_session(self.capture, "shipping")
+
+        reply = {"choices": [{"message": {"content": '{"drafts":[]}'}}]}
+        with patch.object(router, "_request", return_value=reply) as request:
+            self.assertEqual(worker.run_due(), "completed")
+            request.assert_called_once()
+        payload = json.loads(request.call_args.args[2]["messages"][-1]["content"])
+        heads = [row["id"] for row in payload["fact_heads"]]
+        self.assertEqual(heads[:9], recent[:-10:-1])
+        self.assertEqual(len(heads), 12)
+        self.assertEqual(len(set(heads[9:]) & set(related)), 3)
+
+    def test_related_fact_heads_recognize_short_named_objects_in_user_sentences(self):
+        router = ModelRouter({"micro": {"remote": Provider("https://unused.example/v1", "fixture", True)}},
+                             remote_tasks=frozenset({"micro"}))
+        worker = Meditation(self.ledger, router)
+        memory = worker.memory
+        cases = (
+            ("joined-id", "备用标签 MK47X 在东边。", "请把 mk47x 的归档位置改到西边，数量仍是 84630。"),
+            ("han-name", "青梢资料馆位于北台。", "请更新青梢资料馆的新通知，周末闭馆。"),
+            ("english-name", "Copper Birch handles specimen intake.",
+             "Please change Copper Birch hours and check packing instructions."),
+        )
+        targets = {slot: self._approved_fact(memory, slot, old)[0] for slot, old, _ in cases}
+        for slot, old in (("partial-id", "备用标签 LMK47X 在东边。"), ("amount", "纸样数量是 84630。"),
+                          ("english-phrase", "Packing instructions are for local delivery.")):
+            self._approved_fact(memory, slot, old)
+        recent = [self._approved_fact(memory, f"recent-{i}", f"Paper sample {i} is on display.")[0] for i in range(12)]
+
+        reply = {"choices": [{"message": {"content": '{"drafts":[]}'}}]}
+        for slot, _, text in cases:
+            with self.subTest(slot=slot):
+                self.ledger.capture(self.capture, Event(slot, "update", "user", text))
+                worker.end_session(self.capture, slot)
+                with patch.object(router, "_request", return_value=reply) as request:
+                    self.assertEqual(worker.run_due(), "completed")
+                    request.assert_called_once()
+                payload = json.loads(request.call_args.args[2]["messages"][-1]["content"])
+                self.assertEqual([row["text"] for row in payload["sources"]], [text])
+                self.assertEqual([row["id"] for row in payload["fact_heads"]], recent[:-12:-1] + [targets[slot]])
+
+    def test_related_fact_heads_keep_matching_recent_versions_and_dispute_addresses(self):
+        router = ModelRouter({"micro": {"local": Provider("http://127.0.0.1:19111", "fixture")}})
+        worker = Meditation(self.ledger, router)
+        memory = worker.memory
+        self._approved_fact(memory, "older-candidate", "The drawer with AR-330 is on the left.")
+        disputed, _ = self._approved_fact(memory, "dispute", "青莲光学实验室位于右侧。")
+        dispute, _ = self._approved_fact(memory, "dispute", "青莲光学实验室的位置还需核验。", action="dispute",
+                                         target=disputed)
+        recent = [self._approved_fact(memory, f"recent-{i}", f"Specimen QR-{901 + i} is on display.")[0]
+                  for i in range(11)]
+        identifiers = ", ".join(f"QR-{901 + i}" for i in range(11))
+        text = f"Review {identifiers}. Check AR-330 when there is time."
+        self.ledger.capture(self.capture, Event("check", "user", "user", text))
+        worker.end_session(self.capture, "check")
+
+        reply = {"choices": [{"message": {"content": '{"drafts":[]}'}}]}
+        with patch.object(router, "_request", return_value=reply) as request:
+            self.assertEqual(worker.run_due(), "completed")
+            request.assert_called_once()
+        payload = json.loads(request.call_args.args[2]["messages"][-1]["content"])
+        heads = payload["fact_heads"]
+        self.assertEqual([row["id"] for row in heads], recent[::-1] + [dispute])
+        self.assertEqual(heads[-1], {"id": dispute, "slot": "dispute", "status": "disputed", "text": ""})
+
+    def test_related_fact_heads_share_the_existing_background_source_budget(self):
+        router = ModelRouter({"micro": {"local": Provider("http://127.0.0.1:19111", "fixture")}})
+        worker = Meditation(self.ledger, router)
+        memory = worker.memory
+
+        def approve_multiple_sources(slot, body):
+            refs = []
+            for i in range(24):
+                source = self.ledger.capture(self.capture, Event(slot, str(i), "user", body))
+                refs.append(EvidenceRef(source, 0, len(body), body))
+            fact = memory.propose(Draft("fact", slot, body, tuple(refs)))
+            memory.owner_decide(fact, accept=True)
+            return fact
+
+        approve_multiple_sources("costly", "蛇纹纸样白蓝标本库使用 CB-714。")
+        cheap, _ = self._approved_fact(memory, "cheap", "The key for crate CR-745 is in drawer B.")
+        _, omitted_source = self._approved_fact(memory, "oldest-recent", "合成纸样存在展示柜。")
+        heavy = [approve_multiple_sources(f"background-{i}", "合成纸样存在展示柜。") for i in range(2)]
+        light = [self._approved_fact(memory, f"background-light-{i}", "合成纸样存在展示柜。")[0] for i in range(9)]
+        text = "The key for crate CR-745 moved to drawer F."
+        source = self.ledger.capture(self.capture, Event("budget", "cheap", "user", text))
+        self.ledger.capture(self.capture, Event("budget", "costly", "user", "蛇纹纸样白蓝标本库的 CB-714 快递尚待检查。"))
+        worker.end_session(self.capture, "budget")
+
+        def respond(provider, route, request):
+            payload = json.loads(request["messages"][-1]["content"])
+            heads = payload["fact_heads"]
+            self.assertEqual([row["id"] for row in heads], [*light[::-1], *heavy[::-1], cheap])
+            draft = {"kind": "fact", "action": "change", "target": cheap, "slot": heads[-1]["slot"], "text": text,
+                     "sources": [{"id": source, "quote": text}]}
+            return {"choices": [{"message": {"content": json.dumps({"drafts": [draft]})}}]}
+
+        with patch.object(router, "_request", side_effect=respond) as request:
+            self.assertEqual(worker.run_due(), "completed")
+            request.assert_called_once()
+        proposal, = memory.proposals(self.confirm)
+        self.ledger.hide(omitted_source)
+        memory.owner_decide(proposal["id"], accept=True)
+        self.assertEqual(memory.fact(self.reader, "cheap")["text"], text)
 
     def test_model_can_clarify_a_dispute_without_using_it_as_a_fact(self):
         router = ModelRouter({"micro": {"remote": Provider("https://unused.example/v1", "fixture", True)}},

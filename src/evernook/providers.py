@@ -19,6 +19,7 @@ from .topics import TOPICS
 
 TASKS = frozenset({"micro", "dream", "embedding"})
 SOURCE_WINDOW = 560
+SUMMARY_BYTES = 65536
 PII = re.compile(
     r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b|(?<!\w)(?:\+?\d[\d() -]{7,}\d)(?!\w)|"
     r"https?://[^\s<>\"']+|[A-Za-z]:[\\/][^\s<>\"']+",
@@ -169,7 +170,7 @@ class ModelRouter:
     def _request(provider: Provider, method: str, payload: dict[str, Any]) -> dict[str, Any]:
         body = encode(payload).encode()
         embedding = method == "/embeddings"
-        if len(body) > (131072 if embedding else 65536):
+        if len(body) > (131072 if embedding else SUMMARY_BYTES):
             raise MemoryFailure("model_input_too_large")
         response_limit = 4 * 1024 * 1024 if embedding else 262144
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
@@ -198,15 +199,10 @@ class ModelRouter:
         except (OSError, URLError, UnicodeError, json.JSONDecodeError):
             raise MemoryFailure("provider_failed") from None
 
-    def summarize(self, task: str, privacy: Privacy, evidence: list[dict[str, str]],
-                  *, facts: list[dict[str, str]] | None = None,
-                  active: list[dict[str, str]] | None = None,
-                  background: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-        if task not in {"micro", "dream"}:
-            raise MemoryFailure("invalid_model_task")
-        provider = self.selected(task, privacy)
-        if provider is None:
-            raise MemoryFailure("provider_unconfigured")
+    @staticmethod
+    def _summary_request(task: str, provider: Provider, evidence: list[dict[str, str]],
+                         facts: list[dict[str, str]] | None, active: list[dict[str, str]] | None,
+                         background: list[dict[str, Any]] | None) -> tuple[dict[str, Any], dict[tuple[str, str], str]]:
         sources = [{"id": row["id"], "role": row["role"], "day": row.get("local_at", "")[:10],
                     "text": source_preview(row, provider.remote)}
                    for row in evidence]
@@ -287,6 +283,29 @@ class ModelRouter:
             payload["response_format"] = {"type": "json_object"}
         if provider.thinking is not None:
             payload["thinking"] = {"type": "enabled" if provider.thinking else "disabled"}
+        return payload, aliases
+
+    @classmethod
+    def summary_fits(cls, task: str, provider: Provider, evidence: list[dict[str, str]], facts: list[dict[str, str]],
+                     active: list[dict[str, str]], background: list[dict[str, Any]]) -> bool:
+        """Measure an optional context change using exactly the request sent by summarize."""
+        try:
+            payload, _ = cls._summary_request(task, provider, evidence, facts, active, background)
+        except MemoryFailure:
+            # Let the regular summary path handle errors in the original page.
+            return False
+        return len(encode(payload).encode()) <= SUMMARY_BYTES
+
+    def summarize(self, task: str, privacy: Privacy, evidence: list[dict[str, str]],
+                  *, facts: list[dict[str, str]] | None = None,
+                  active: list[dict[str, str]] | None = None,
+                  background: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+        if task not in {"micro", "dream"}:
+            raise MemoryFailure("invalid_model_task")
+        provider = self.selected(task, privacy)
+        if provider is None:
+            raise MemoryFailure("provider_unconfigured")
+        payload, aliases = self._summary_request(task, provider, evidence, facts, active, background)
         result = self._request(provider, "/chat/completions", payload)
         try:
             choice = result["choices"][0]

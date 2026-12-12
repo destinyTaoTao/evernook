@@ -181,8 +181,111 @@ def query_grams(text: str) -> list[str]:
     return sorted(tokens)[:96]
 
 
+def _query_tokens(text: str) -> list[str]:
+    return [f'"{_token(term)}"' for term in query_grams(text)]
+
+
 def query_expression(text: str) -> str:
-    return " OR ".join(f'"{_token(term)}"' for term in query_grams(text))
+    return " OR ".join(_query_tokens(text))
+
+
+_FACT_CODE = re.compile(r"(?<![a-z0-9_-])[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*(?![a-z0-9_-])")
+_FACT_NAME = re.compile(r"(?<![A-Za-z0-9_-])[A-Z][a-z]{2,31}(?:[ \t]+[A-Z][a-z]{2,31})+(?![A-Za-z0-9_-])")
+_SUBJECT_BOUNDARY = ("的", "由", "位于", "每", "改", "换", "迁")
+_ATTRIBUTE_SUFFIX = ("地点", "地址", "位置", "时间", "日期", "编号", "号码", "金额", "数量")
+
+
+def complete_words(text: str, *, left: bool = False, right: bool = False) -> str:
+    """Do not infer a complete identifier at a cut through a provider window."""
+    if not left and not right:
+        return text
+
+    def token_char(char: str) -> bool:
+        folded = char.casefold()
+        return folded.isascii() and (folded.isalnum() or folded in "-_")
+
+    # Keep the original capitalization for name recognition.
+    text = unicodedata.normalize("NFKC", text)
+    start, end = 0, len(text)
+    while left and start < end and token_char(text[start]):
+        start += 1
+    while right and end > start and token_char(text[end - 1]):
+        end -= 1
+    # Removing only the clipped word could turn a longer proper name into
+    # a different one. Include short edge fragments such as the initial.
+    if start or end < len(text):
+        for name in re.finditer(r"[A-Z][a-z]*(?:[ \t]+[A-Z][a-z]*)+", text):
+            if name.start() < start:
+                start = max(start, name.end())
+            if name.end() > end:
+                end = min(end, name.start())
+    return text[start:end]
+
+
+def _fact_literals(text: str) -> list[str]:
+    phrases = []
+    for token in _FACT_CODE.findall(normalize(text)):
+        if 5 <= len(token) <= 64:
+            digits = sum(char.isdigit() for char in token)
+            if digits and ("-" in token or "_" in token or (digits >= 2 and token[1].isalpha())):
+                phrases.append(token)
+    # The first two words of a longer name may just be a city.
+    for match in _FACT_NAME.findall(unicodedata.normalize("NFKC", text)):
+        words = match.removeprefix("The ").casefold().split()
+        if 2 <= len(words) <= 5:
+            phrases.append(" ".join(words))
+    return phrases
+
+
+class FactClues:
+    """Use the visible user windows both to probe FTS and to verify whole anchors."""
+
+    def __init__(self, windows: Sequence[str]):
+        self._literals: set[str] = set()
+        self._names: dict[str, set[str]] = {}
+        probes: set[str] = set()
+        for text in windows:
+            phrases = _fact_literals(text)
+            self._literals.update(phrases)
+            for word in _HAN_RUN.findall(normalize(text)):
+                if len(word) == 4:
+                    self._literals.add(word)
+                    phrases.append(word)
+                # The subject may follow an instruction. Retain the next character
+                # after the comparison range so truncation never creates a boundary.
+                for start in range(len(word) - 4):
+                    prefix = word[start:start + 5]
+                    self._names.setdefault(prefix, set()).add(word[start:start + 25])
+                    phrases.append(prefix)
+            phrases = list(dict.fromkeys(phrases))
+            if len(phrases) > 16:
+                # Keep the opening guesses, then sample the rest of this window.
+                rest = phrases[8:]
+                phrases = phrases[:8] + [rest[i * (len(rest) - 1) // 7] for i in range(8)]
+            probes.update(phrases)
+        groups = [" AND ".join(_query_tokens(phrase)[:5]) for phrase in sorted(probes)]
+        self.expression = " OR ".join(f"({group})" for group in groups)
+
+    def matches(self, preview: str) -> set[str]:
+        overlap = self._literals.intersection(_fact_literals(preview))
+        # Common field names inside two differently named facts are weak.
+        # Require a boundary on at least one side of the first substantive phrase.
+        subject = next((word for word in _HAN_RUN.findall(normalize(preview)) if len(word) >= 4), "")
+        if len(subject) == 4 and subject in self._literals:
+            overlap.add(subject)
+        if "的" in subject[:4]:
+            return overlap
+        for mention in self._names.get(subject[:5], ()):
+            for width in range(5, min(len(subject), len(mention), 24) + 1):
+                if subject[width - 1] != mention[width - 1]:
+                    break
+                if (width in (len(subject), len(mention)) or subject.startswith(_SUBJECT_BOUNDARY, width)
+                        or mention.startswith(_SUBJECT_BOUNDARY, width)
+                        or (subject[width] != mention[width] and "是" in (subject[width], mention[width]))):
+                    if not subject[:width].endswith(_ATTRIBUTE_SUFFIX):
+                        overlap.add(subject[:width])
+                    break
+        return overlap
 
 
 def excerpt_bounds(text: str, terms: Sequence[str], width: int) -> tuple[int, int] | None:
