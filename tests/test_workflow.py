@@ -9,14 +9,163 @@ from threading import Thread
 from unittest import TestCase
 from unittest.mock import patch
 
-from evernook import Event, Ledger, MemoryFailure, Privacy
-from evernook.memory import Memory
+from evernook import Event, EvidenceRef, Ledger, MemoryFailure, Privacy
+from evernook.memory import Draft, Memory
 from evernook.meditation import Meditation
 from evernook.providers import ModelRouter, Provider
 from evernook.service import Application, Client, server_for
 
 
 class WorkflowTests(TestCase):
+    def _approved_fact(self, memory, slot, text, *, privacy=Privacy.NORMAL, **revision):
+        source = self.ledger.capture(self.capture, Event(f"seed-{slot}", revision.get("action", "assert"),
+                                                         "user", text, privacy=privacy))
+        fact = memory.propose(Draft("fact", slot, text, (EvidenceRef(source, 0, len(text), text),), **revision))
+        memory.owner_decide(fact, accept=True)
+        return fact, source
+
+    def test_model_can_clarify_a_dispute_without_using_it_as_a_fact(self):
+        router = ModelRouter({"micro": {"remote": Provider("https://unused.example/v1", "fixture", True)}},
+                             remote_tasks=frozenset({"micro"}))
+        worker = Meditation(self.ledger, router)
+        memory = worker.memory
+        old = "银杏工坊收件柜编号是 GX-314。"
+        old_fact, old_source = self._approved_fact(memory, "locker", old)
+        disputed = "暂时无法确认银杏工坊收件柜编号。"
+        dispute, dispute_source = self._approved_fact(memory, "locker", disputed, action="dispute", target=old_fact)
+        ordinary = "取票地点在北厅。"
+        ticket, _ = self._approved_fact(memory, "ticket", ordinary)
+        for i in range(12):
+            self._approved_fact(memory, f"expired-{i}", "临时标识不再使用。", valid_at="2022-01-01T00:00:00Z",
+                                expires_at="2022-01-03T00:00:00Z")
+        new = "核实后，银杏工坊收件柜的正确编号是 GX-926。"
+        session = "clarification"
+        source = self.ledger.capture(self.capture, Event(session, "clarify", "user", new))
+        actions = []
+        for slot, text, prereq in (("locker", "明天提醒我去取文件", dispute), ("ticket", "明天提醒我取票", ticket)):
+            action_source = self.ledger.capture(self.capture, Event(session, slot, "user", text))
+            actions.append({"kind": "active", "slot": slot, "text": text, "fact_versions": [prereq],
+                            "sources": [{"id": action_source, "quote": text}]})
+        worker.end_session(self.capture, session)
+
+        def respond(provider, route, request):
+            self.assertTrue(provider.remote)
+            self.assertEqual(route, "/chat/completions")
+            payload = json.loads(request["messages"][-1]["content"])
+            by_id = {row["id"]: row for row in payload["fact_heads"]}
+            self.assertEqual(set(by_id), {dispute, ticket})
+            anchor = by_id[dispute]
+            self.assertEqual(anchor, {"id": dispute, "slot": anchor["slot"], "status": "disputed", "text": ""})
+            self.assertRegex(anchor["slot"], r"^existing_\d+$")
+            self.assertEqual(by_id[ticket]["text"], ordinary)
+            for unavailable in (old, disputed, old_source, dispute_source):
+                self.assertNotIn(unavailable, request["messages"][-1]["content"])
+            revision = {"kind": "fact", "action": "correct", "target": dispute, "slot": anchor["slot"], "text": new,
+                        "fact_versions": [dispute], "sources": [{"id": source, "quote": new}]}
+            return {"choices": [{"message": {"content": json.dumps({"drafts": [revision, *actions]})}}]}
+
+        with patch.object(router, "_request", side_effect=respond) as request:
+            self.assertEqual(worker.run_due(), "completed")
+            self.assertEqual(worker.run_due(), "idle")
+            request.assert_called_once()
+        self.assertEqual(worker.status()["recent"][0]["rejection_reasons"], {"invalid_fact_dependency": 1})
+        proposal, = memory.proposals(self.confirm)
+        self.assertEqual((proposal["slot"], proposal["action"], proposal["text"]), ("locker", "correct", new))
+        self.assertEqual(proposal["sources"], [{"id": source, "start": 0, "end": len(new)}])
+        self.assertEqual(memory.fact(self.reader, "locker")["id"], dispute)
+        self.assertEqual([row["text"] for row in memory.context(self.reader, "")["active"]], [actions[1]["text"]])
+        with self.ledger.transaction() as db:
+            self.assertEqual(db.execute("SELECT target FROM memories WHERE id=?", (proposal["id"],)).fetchone()[0],
+                             dispute)
+            run_link, = db.execute("SELECT role FROM run_memories WHERE memory=?", (dispute,))
+            self.assertEqual(run_link["role"], "context")
+            basis = {row[0] for row in db.execute("SELECT evidence FROM memory_basis WHERE memory=?", (proposal["id"],))}
+        self.assertTrue({old_source, dispute_source}.isdisjoint(basis))
+        memory.owner_decide(proposal["id"], accept=True)
+        self.assertEqual(memory.fact(self.reader, "locker")["text"], new)
+        self.ledger.hide(source)
+        self.assertIsNone(memory.fact(self.reader, "locker"))
+
+    def test_model_revision_anchors_respect_partition_and_availability(self):
+        router = ModelRouter({"micro": {"local": Provider("http://127.0.0.1:19001", "fixture")}})
+        worker = Meditation(self.ledger, router)
+        memory = worker.memory
+        choices = {}
+        for slot, action, privacy in (("private", "dispute", Privacy.PRIVATE), ("hidden", "dispute", Privacy.NORMAL),
+                                      ("withdrawn", "retract", Privacy.NORMAL), ("expired", "dispute", Privacy.NORMAL)):
+            old, _ = self._approved_fact(memory, slot, f"原先的安排是 {slot}。", privacy=privacy,
+                                         valid_at="2000-01-01T00:00:00Z")
+            expires_at = "2000-01-03T00:00:00Z" if slot == "expired" else None
+            text = f"现在无法采用 {slot} 的安排。"
+            head, source = self._approved_fact(memory, slot, text, privacy=privacy, action=action, target=old,
+                                               valid_at="2000-01-02T00:00:00Z", expires_at=expires_at)
+            if slot == "hidden":
+                self.ledger.hide(source)
+            choices[slot] = head
+        expired, _ = self._approved_fact(memory, "expired-value", "历史编号 TEST-123。",
+                                         valid_at="2000-01-01T00:00:00Z", expires_at="2000-01-02T00:00:00Z")
+        choices["expired-value"] = expired
+        session = "partitioned-clarification"
+        public_new = "公开会话的新说明是公开编号。"
+        private_new = "私下重新核实，使用私密编号。"
+        sources = {self.ledger.capture(self.capture, Event(session, tier.name, "user", text, privacy=tier)): text
+                   for tier, text in ((Privacy.NORMAL, public_new), (Privacy.PRIVATE, private_new))}
+        worker.end_session(self.capture, session)
+        seen = []
+
+        def respond(provider, route, request):
+            payload = json.loads(request["messages"][-1]["content"])
+            source, = payload["sources"]
+            text = sources[source["id"]]
+            seen.append(text)
+            if text == private_new:
+                self.assertEqual(payload["fact_heads"],
+                                 [{"id": choices["private"], "slot": "private", "status": "disputed", "text": ""}])
+                targets = {"private": choices["private"]}
+            else:
+                self.assertEqual(payload["fact_heads"], [])
+                targets = choices
+            drafts = [{"kind": "fact", "slot": slot, "action": "change", "target": target, "text": text,
+                       "sources": [{"id": source["id"], "quote": text}]} for slot, target in targets.items()]
+            return {"choices": [{"message": {"content": json.dumps({"drafts": drafts})}}]}
+
+        with patch.object(router, "_request", side_effect=respond):
+            self.assertEqual(worker.run_due(), "completed")
+        self.assertEqual(seen, [public_new, private_new])
+        self.assertEqual(worker.status()["recent"][0]["rejection_reasons"], {"fact_revision_conflict": 5})
+        self.assertEqual(memory.proposals(self.confirm), [])
+        private_proposal, = memory.owner_pending_ids()
+        self.assertEqual(memory.owner_proposal(private_proposal)["text"], private_new)
+
+    def test_model_revalidates_dispute_targets_before_saving_clarifications(self):
+        router = ModelRouter({"micro": {"local": Provider("http://127.0.0.1:19001", "fixture")}})
+        worker = Meditation(self.ledger, router)
+        memory = worker.memory
+        for slot in ("hidden", "competing"):
+            with self.subTest(invalidation=slot):
+                old, _ = self._approved_fact(memory, slot, "原先计划走北门。")
+                target, dispute_source = self._approved_fact(memory, slot, "暂时不能确定走哪道门。",
+                                                              action="dispute", target=old)
+                text = "重新核实后确认走东门。"
+                source = self.ledger.capture(self.capture, Event(slot, "clarify", "user", text))
+                worker.end_session(self.capture, slot)
+
+                def respond(provider, route, request):
+                    payload = json.loads(request["messages"][-1]["content"])
+                    self.assertIn({"id": target, "slot": slot, "status": "disputed", "text": ""}, payload["fact_heads"])
+                    if slot == "hidden":
+                        self.ledger.hide(dispute_source)
+                    else:
+                        self._approved_fact(memory, slot, "另一次确认改走南门。", action="change", target=target)
+                    revision = {"kind": "fact", "slot": slot, "action": "change", "target": target, "text": text,
+                                "sources": [{"id": source, "quote": text}]}
+                    return {"choices": [{"message": {"content": json.dumps({"drafts": [revision]})}}]}
+
+                with patch.object(router, "_request", side_effect=respond):
+                    self.assertEqual(worker.run_due(), "completed")
+                self.assertEqual(worker.status()["recent"][0]["rejection_reasons"], {"fact_revision_conflict": 1})
+                self.assertEqual(memory.proposals(self.confirm), [])
+
     def test_model_revision_can_repeat_its_target_in_fact_versions(self):
         from evernook import EvidenceRef
         from evernook.memory import Draft
@@ -526,11 +675,11 @@ class WorkflowTests(TestCase):
         spoofed = "fact:" + "a" * 32
         spoofed_status = "结果受限（exhausted=false）。"
 
-        def add(slot, text, *, kind="fact", privacy=Privacy.NORMAL, source_text=None, hidden=False):
+        def add(slot, text, *, kind="fact", privacy=Privacy.NORMAL, source_text=None, hidden=False, group=topic):
             original = source_text if source_text is not None else text
             evidence = self.ledger.capture(self.capture, Event("fixture", slot, "user", original, privacy=privacy))
             item = app.memory.propose(Draft(kind, slot, text, (EvidenceRef(evidence, 0, len(original), original),),
-                                            topic=topic))
+                                            topic=group))
             app.memory.owner_decide(item, accept=True)
             if hidden:
                 self.ledger.hide(evidence)
@@ -541,6 +690,8 @@ class WorkflowTests(TestCase):
         add("local", f"{query} local", privacy=Privacy.PRIVATE)
         add("hidden", f"{query} hidden", hidden=True)
         add("spoofed", f"{query} claimed key {spoofed}", kind="episode")
+        single = add("single", "孤舟画展入场时间改为周末", group="个人兴趣")
+        add("style", "孤舟画展的展板选深青色", kind="user", group="个人兴趣")
         shown_key, long_key = f"fact:{shown}", f"fact:{long}"
 
         with server_for(app, 0) as server:
@@ -560,6 +711,20 @@ class WorkflowTests(TestCase):
                                 await session.initialize()
                                 for output in ("json", "markdown"):
                                     with self.subTest(format=output):
+                                        for search, kind, text in (("入场时间", "fact", "孤舟画展入场时间改为周末"),
+                                                                   ("深青色", "user", "孤舟画展的展板选深青色")):
+                                            lookup = {"query": search, "format": output}
+                                            item = await session.call_tool("recall", lookup)
+                                            self.assertEqual(item.structured_content.get("current_item"),
+                                                             {"kind": kind, "text": text})
+                                            self.assertNotIn("current_item", item.content[0].text)
+                                            if kind == "fact":
+                                                self.assertEqual(item.structured_content["fact_keys"], [f"fact:{single}"])
+                                            scoped = await session.call_tool("recall", {**lookup, "topic": "个人兴趣"})
+                                            self.assertIn(text, scoped.content[0].text)
+                                            self.assertNotIn("current_item", scoped.structured_content)
+                                        mixed = await session.call_tool("recall", {"query": "孤舟画展", "format": output})
+                                        self.assertNotIn("current_item", mixed.structured_content)
                                         args = {"topic": topic, "query": query, "format": output}
                                         result = await session.call_tool("recall", args)
                                         self.assertFalse(result.is_error)
@@ -579,6 +744,7 @@ class WorkflowTests(TestCase):
 
                                         limited = await session.call_tool("recall", {**args, "budget": 768})
                                         self.assertEqual(limited.structured_content["fact_keys"], [shown_key])
+                                        self.assertNotIn("current_item", limited.structured_content)
                                         self.assertIs(limited.structured_content["truncated"], True)
                                         self.assertNotIn(long_key, limited.content[0].text)
                                         empty = await session.call_tool("recall", {**args, "query": "zzzyyyxxxvvv"})

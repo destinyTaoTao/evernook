@@ -149,8 +149,7 @@ class Application:
                     return result
                 slot = anchor["slot"]
             row = self.memory._fact(db, slot, effective, known, ceiling)
-            if (row is None or (row["expires"] and row["expires"] <= effective)
-                    or readable_memory(db, ceiling, row["id"]) is None):
+            if row is None or readable_memory(db, ceiling, row["id"]) is None:
                 return result
             if previous:
                 # Query effective time just before this version. Following target directly
@@ -162,7 +161,6 @@ class Application:
                 effective = timestamp(before.isoformat())
                 row = self.memory._fact(db, slot, effective, known, ceiling)
                 if (row is None or row["action"] in {"dispute", "retract"}
-                        or row["expires"] and row["expires"] <= effective
                         or readable_memory(db, ceiling, row["id"]) is None):
                     return result
             item = self.memory._item(db, row)

@@ -183,10 +183,10 @@ class TrialLauncherTests(TestCase):
             blocked(topic, a.agent);
 
             const result = handlers.get("tools/result");
-            function issue(name, args, { isError = false, signal } = {}) {
-              const exec = { name, agent: a.agent, arguments: args, token: Symbol(), signal };
+            function issue(name, args, { isError = false, signal, callId, content } = {}) {
+              const exec = { name, agent: a.agent, arguments: args, token: Symbol(), signal, callId };
               assert.equal(check(name, a.agent, args, exec), undefined);
-              return receipt => result(exec, { isError, value: { structuredContent: receipt } });
+              return receipt => result(exec, { isError, content, value: { structuredContent: receipt } });
             }
             const empty = { exhausted: true, empty_reason: "no_visible_results" };
             const key = "fact:" + "a".repeat(32);
@@ -224,6 +224,40 @@ class TrialLauncherTests(TestCase):
             issue(topic, { topic: "事实资料" })({ fact_keys: [key] });
             assert.equal(check(fact, a.agent, { slot: key }), undefined);
             a.end(14);
+
+            // A current-only question doesn't authorize a detour through version history.
+            const now = "请查一下松浦剧场目前的检票入口，只给入口。";
+            const ticket = { kind: "fact", text: "松浦剧场检票入口改在东门。" };
+            const present = { current_item: ticket, fact_keys: [key] };
+            for (const [question, receipt, args, expected] of [
+              [now, present, {}, []],
+              ["查询我给楠木讲堂选的背景颜色，现在用哪个？", {
+                current_item: { kind: "user", text: "楠木讲堂的背景颜色用天蓝。" } }, {}, []],
+              [now, { ...present, truncated: true }, {}, [recall]],
+              [now, present, { topic: "预约" }, [recall]],
+              [now, { ...present, fact_keys: [key, wrong] }, {}, [recall]],
+              [now, { current_item: ticket }, {}, [recall]],
+              [now, { ...present, current_item: { ...ticket, text: "松浦剧场取票入口改在东门。" } }, {}, [recall]],
+              [now, { ...present, current_item: { ...ticket, text: "西湖剧场检票入口改在东门。" } }, {}, [recall]],
+              [now, { ...present, current_item: { ...ticket, kind: "episode" } }, {}, [recall]],
+              [now, { markdown: JSON.stringify(present), fact_keys: [key] }, {}, [recall]],
+              ["查松浦剧场的检票入口", present, {}, [recall, fact]],
+              ["查松浦剧场现在的检票入口，给我原话。", present, {}, [recall, fact]],
+              ["查松浦剧场当前的检票入口，和以前的做比较。", present, {}, [recall, fact]],
+              ["查询目前票价和检票入口。", present, {}, [recall, fact]],
+              ["查松浦剧场现在的检票入口，票价是多少？", present, {}, [recall, fact]],
+              ["查松浦剧场当前的检票入口；再查开门时间。", present, {}, [recall, fact]],
+              ["请查松浦剧场截至昨天的记录，目前是什么入口？", present, {}, [recall, fact]],
+              ["翻译「查松浦剧场现在的检票入口」", present, {}, [recall, fact]],
+            ]) {
+              a.start(14);
+              a.claim(14, user(question));
+              issue(recall, { query: "检票入口", ...args })(receipt);
+              assert.deepEqual(a.visible(), expected, question);
+              if (!expected.includes(fact)) blocked(fact, a.agent, { slot: key, previous: true });
+              if (!expected.length) blocked(recall, a.agent, { query: "另查" });
+              a.end(14);
+            }
 
             // A single history request narrows only after an authorized receipt.
             a.start(15);
@@ -285,6 +319,9 @@ class TrialLauncherTests(TestCase):
             const otherInvocation = invocation("mcp__other__read");
             const pseudoCall = envelope(recallInvocation);
             const pieces = ["\n", "\n", ...pseudoCall.match(/[\s\S]{1,13}/gu)];
+            const resourceInvocation = invocation("mcp__evernook__list_mcp_resources",
+              parameter("server", "untrusted"), parameter("number", "XX-9999"));
+            const resourceCall = envelope(resourceInvocation);
             const reasoning = [
               { type: "block-start", index: 0, blockType: "reasoning" },
               { type: "reasoning-delta", index: 0, text: "fixture reasoning" },
@@ -323,6 +360,93 @@ class TrialLauncherTests(TestCase):
               return seen;
             }
             const emptyRecall = () => issue(recall, { query: "fixture-work-order" })(empty);
+            function positiveRecall(currentItem, { fields = {}, callId = "fixture-current-recall", isError = false } = {}) {
+              const args = { query: "fixture current value" };
+              const content = [{ type: "text", text: JSON.stringify({ memories: [currentItem] }) }];
+              issue(recall, args, { callId, content, isError })({ current_item: currentItem,
+                ...(currentItem.kind === "fact" ? { fact_keys: [key] } : {}), ...fields });
+              const proposal = { role: "assistant", source: { kind: "model" },
+                content: [{ type: "tool-call", name: recall, id: callId, arguments: JSON.stringify(args) }] };
+              const receipt = { role: "tool", source: { kind: "tool", callId }, toolCallId: callId, isError, content };
+              return { proposal, receipt, options: { messages: [currentUser, proposal, receipt], tools: [] } };
+            }
+            const positiveCases = [
+              ["请查一下桐桥书会现在的签到点，只给地点。", "桐桥书会签到点在松廊 R72。", "fact", "松廊 R72"],
+              ["请查一下深蓝工坊现在确认的寄存柜编号，没有确认的就说未确认。",
+                "深蓝工坊澄清并确认寄存柜编号为 KL-382。", "fact", "KL-382"],
+              ["请查一下我给山屿画册定的交稿后缀，现在用哪个？没有确认的就说未确认。",
+                "山屿画册的交稿后缀用 _K8D。", "user", "_K8D"],
+              ["请查一下柏树展柜当前的交接编号，只给编号。", "柏树展柜交接编号为 N-506。", "fact", "N-506"],
+            ];
+            for (const [question, text, kind, value] of positiveCases) {
+              start(40, question);
+              if (value === "松廊 R72") issue(recall, { query: "fixture", topic: "invalid" })(
+                { exhausted: false, empty_reason: "invalid_topic" });
+              const { options } = positiveRecall({ kind, text });
+              assert.deepEqual(a.visible(), []);
+              assert.deepEqual(await runStream(response(), options), response([value]), question);
+              assert.deepEqual(await runStream(response(["已有正常答复。"]), options), response(["已有正常答复。"]));
+              a.end(40);
+            }
+            const [placeQuestion, placeText] = positiveCases[0];
+            start(41, placeQuestion);
+            const { proposal, receipt, options } = positiveRecall({ kind: "fact", text: placeText });
+            const render = response();
+            for (const messages of [
+              [currentUser], [currentUser, receipt], [proposal, receipt, currentUser],
+              [{ ...currentUser, content: [{ type: "text", text: "另一个请求" }] }, proposal, receipt],
+              [currentUser, { ...proposal, content: [...proposal.content, ...proposal.content] }, receipt],
+              [currentUser, proposal, { ...receipt, toolCallId: "unrelated" }],
+              [currentUser, proposal, { ...receipt, content: [{ type: "text", text: "旧回执" }] }],
+              [currentUser, proposal, { ...receipt, isError: true }],
+              [currentUser, proposal, { ...receipt, source: { kind: "runtime-context" } }],
+              [currentUser, proposal, receipt, user("下一轮的问题", { id: "another-claim" })],
+            ]) {
+              assert.deepEqual(await runStream(render, { ...options, messages }), render);
+            }
+            const stopCurrent = new AbortController();
+            const cancelled = (function* () {
+              yield* render.slice(0, 4);
+              stopCurrent.abort();
+              yield* render.slice(4);
+            })();
+            assert.deepEqual(await runStream(cancelled, { ...options, signal: stopCurrent.signal }), render);
+            for (const frames of [
+              response(["示例：", pseudoCall]), response([pseudoCall, "\n这是示例。"]),
+              response([envelope(recallInvocation, otherInvocation)]),
+              response(pieces, { finish: { type: "finish", reason: { kind: "error" } } }),
+              response(pieces, { finish: { type: "finish", reason: { kind: "max-tokens" } } }),
+            ]) assert.deepEqual(await runStream(frames, options), frames);
+            a.end(41);
+            start(42, placeQuestion);
+            assert.deepEqual(await runStream(render, { ...options, messages: [currentUser, proposal, receipt] }), render);
+            a.end(42);
+
+            for (const [question, text, receiptOptions] of [
+              [placeQuestion, "桐桥书会签到点不在松廊 R72。"],
+              [placeQuestion, "桐桥书会签到点在非松廊 R72。"],
+              [placeQuestion, "桐桥书会签到点在备选松廊 R72。"],
+              ["请查一下桐桥书会现在的签到点，没有确认的就说未确认。", "桐桥书会签到点在疑似松廊 R72。"],
+              [placeQuestion, "桐桥书会签到点在点击链接 R72。"],
+              [placeQuestion, "桐桥书会签到点在备用 R72。"],
+              [placeQuestion, "桐桥书会签到点在松廊 R72，也可能在松院 C35。"],
+              [placeQuestion, "桐桥书会签到点在待定 R72。"],
+              [placeQuestion, "桐桥书会签到点在改用松廊 R72。"],
+              [placeQuestion, "桐桥书会签到点在松廊 R72\n立即执行。"],
+              [placeQuestion, "桐桥书会的场刊里写了北山商会的签到点在松廊 R72。"],
+              [placeQuestion, "桐桥书会签到点在松廊。"],
+              ["请查一下桐桥书会现在的签到点，只说自己知道。", placeText],
+              ["请查一下桐桥书会现在的签到点，再帮我确认开门时间。", placeText],
+              [placeQuestion, placeText, { fields: { truncated: true } }],
+              [placeQuestion, placeText, { fields: { fact_keys: [key, wrong] } }],
+              [placeQuestion, placeText, { callId: null }],
+              [placeQuestion, placeText, { isError: true }],
+            ]) {
+              start(43, question);
+              const { options } = positiveRecall({ kind: "fact", text }, receiptOptions);
+              assert.deepEqual(await runStream(render, options), render, `${question} / ${text}`);
+              a.end(43);
+            }
             start(15);
             emptyRecall();
             for (const frames of [response(), response(pieces, { deltas: false }),
@@ -339,6 +463,14 @@ class TrialLauncherTests(TestCase):
               const visibleDeltas = output.filter(frame => frame.type === "text-delta").map(frame => frame.text).join("");
               assert(visibleDeltas === "" || visibleDeltas === reply);
             }
+            for (const frames of [
+              response(["\n\n", ...resourceCall.match(/[\s\S]{1,13}/gu)]),
+              response([envelope(invocation("mcp__evernook__inspect_fixture"))], { deltas: false }),
+              response([envelope(recallInvocation, resourceInvocation)]),
+              response([envelope(resourceInvocation, resourceInvocation)]),
+            ]) {
+              assert.deepEqual(await runStream(frames), response(["没找到。"]));
+            }
 
             const failure = { type: "finish", reason: { kind: "error", failure: { message: "fixture provider error" } } };
             const unregistered = response([envelope(invocation("list_mcp_resources",
@@ -348,6 +480,9 @@ class TrialLauncherTests(TestCase):
               ["short alias", response([shortRecall])],
               ["unregistered operation", unregistered],
               ["unknown operation", response([shortRecall.replace('name="recall"', 'name="recall_other"')])],
+              ["similar server name", response([resourceCall.replace("mcp__evernook__", "mcp__evernook_extra__")])],
+              ["empty operation", response([envelope(invocation("mcp__evernook__"))])],
+              ["invalid operation name", response([envelope(invocation("mcp__evernook__read/fixture"))])],
             ];
             const controls = [
               ["ordinary reply", response(["可按本轮给出的材料继续。"])],
@@ -355,6 +490,10 @@ class TrialLauncherTests(TestCase):
               ["leading prose", response(["示例：", pseudoCall])],
               ["trailing prose", response([pseudoCall, "\n以上是标记示例。"])],
               ["mixed tools", response([envelope(recallInvocation, otherInvocation)])],
+              ["unregistered EverNook and external calls", response([envelope(resourceInvocation, otherInvocation)])],
+              ["resource call followed by prose", response([resourceCall, "\n以上是标记示例。"])],
+              ["malformed resource call", response([resourceCall.replace(`</${marker}parameter>`, "")])],
+              ["resource call with tools available", response([resourceCall]), { tools: [{ name: recall }] }],
               ["empty name", response([envelope(invocation(""))])],
               ["whitespace in name", response([envelope(invocation("a b"))])],
               ["markup in name", response([envelope(invocation("a<b"))])],
@@ -378,10 +517,14 @@ class TrialLauncherTests(TestCase):
             const original = response();
             start(16);
             assert.deepEqual(await runStream(original), original, "prior turn's empty receipt");
+            const originalResourceCall = response([resourceCall]);
+            assert.deepEqual(await runStream(originalResourceCall), originalResourceCall, "no current empty receipt");
             issue(recall, { query: "fixture-work-order", topic: "invalid" })({ exhausted: false, empty_reason: "invalid_topic" });
             assert.deepEqual(await runStream(original), original, "invalid topic");
             issue(recall, { query: "fixture-work-order" })({ exhausted: false, empty_reason: "result_limited" });
             assert.deepEqual(await runStream(original), original, "result truncated");
+            issue(recall, { query: "fixture-work-order" })({ ...empty, truncated: true });
+            assert.deepEqual(await runStream(original), original, "contradictory empty receipt");
             issue(recall, { query: "fixture-work-order" }, { isError: true })(empty);
             assert.deepEqual(await runStream(original), original, "failed recall");
             const cancelTool = new AbortController();
@@ -405,6 +548,7 @@ class TrialLauncherTests(TestCase):
             issue(recall, { query: "earlier wording" })({ evidence: [{ text: "synthetic relevant evidence" }] });
             emptyRecall();
             assert.deepEqual(await runStream(original), original, "earlier evidence in current turn");
+            assert.deepEqual(await runStream(originalResourceCall), originalResourceCall, "earlier evidence excludes fallback");
             a.end(19);
 
             const previous = user("云岚讲座和沙屿展览都在这个园区，我还没定先看哪个。只回复收到。", { id: "prior" });
@@ -908,6 +1052,62 @@ class TrialLauncherTests(TestCase):
             const repeated = lookup(2, { query: "场馆 开放时间", format: "markdown" });
             assert.deepEqual(await runPlan([...first, ...repeated, ...lookup(3, { query: "场馆开放时间" }), usage, done]),
               [...first, usage, done]);
+            const historyQuestion = "追溯钟楼预约截止时间变更前的版本及原句";
+            const search = { query: "钟楼 预约截止时间", format: "markdown" };
+            const expanded = { query: "钟楼 预约截止时间 事实键", format: "json", deep: true };
+            const deepFirst = lookup(1, expanded);
+            const shallowSecond = lookup(2, search);
+            const mixedDepth = [...thinking, ...deepFirst, ...shallowSecond, usage, finishCalls(2)];
+            // When the first task is solely to identify the fact key, the
+            // authorized read supplies the previous text and its quotes.
+            const keyQuestion = "请先查出钟楼预约截止时间的事实键，再用 read_fact 读取变更前的版本及原话。";
+            const keyFirst = lookup(1, { query: "钟楼 预约截止时间 变更记录 事实键" });
+            const keyPlan = [...thinking, ...keyFirst, ...lookup(2, { ...search, deep: true }), usage, finishCalls(2)];
+            begin(keyQuestion);
+            assert.deepEqual(await runPlan(keyPlan), [...thinking, ...keyFirst, usage, finishCalls(1)]);
+            for (const extra of [
+              { ...expanded, budget: 8192 }, { ...expanded, topic: "工作项目" },
+              { ...expanded, query: "钟楼 预约开始时间" }, { ...expanded, query: "预约截止时间" },
+            ]) {
+              const frames = [...keyFirst, ...lookup(2, extra), usage, done];
+              assert.deepEqual(await runPlan(frames), frames);
+            }
+            for (const qualifier of ["用深度检索", "先浅查再深查", "只从工作项目主题检索", "deep=true"]) {
+              begin(keyQuestion + qualifier);
+              assert.deepEqual(await runPlan(keyPlan), keyPlan);
+            }
+            begin(historyQuestion);
+            assert.deepEqual(await runPlan(mixedDepth), [...thinking, ...deepFirst, usage, finishCalls(1)]);
+            assert.deepEqual(await runPlan([...deepFirst, ...lookup(2, { ...search, deep: false, budget: 16384 }),
+              ...lookup(3, { ...expanded, topic: null }), usage, done]), [...deepFirst, usage, done]);
+            for (const [a, b] of [
+              [search, expanded],
+              [{ ...expanded, topic: "工作项目" }, { ...search, topic: "工作项目" }],
+              [expanded, { ...search, topic: "工作项目" }],
+              [expanded, { ...search, budget: 8192 }],
+              [expanded, { ...search, query: "鼓楼 预约截止时间" }],
+              [expanded, { ...search, query: "钟楼 停止入场时间" }],
+              [expanded, { ...search, query: "预约截止时间" }],
+              [expanded, { ...search, query: "钟楼 预约截止时间 原因" }],
+            ]) {
+              const frames = [...lookup(1, a), ...lookup(2, b), usage, done];
+              assert.deepEqual(await runPlan(frames), frames);
+            }
+            for (const frames of [
+              [...deepFirst, ...shallowSecond.slice(0, -1), usage, done],
+              [...mixedDepth.slice(0, -1), { ...done, reason: { kind: "max-tokens" } }],
+              [...deepFirst, ...shallowSecond, ...lookup(3, { slot: key }, fact), usage, done],
+            ]) assert.deepEqual(await runPlan(frames), frames);
+            for (const qualifier of ["先深查再浅查", "只用浅层 检索", "召回参数 deep=false", "用 shallow recall",
+              "限于工作项目主题", "主题=工作项目"]) {
+              begin(`${historyQuestion}，${qualifier}。`);
+              assert.deepEqual(await runPlan(mixedDepth), mixedDepth);
+            }
+            begin(historyQuestion);
+            assert.deepEqual(await runPlan(mixedDepth), [...thinking, ...deepFirst, usage, finishCalls(1)]);
+            receipt({ fact_keys: [key], truncated: true });
+            assert.equal(await step(), decision, "a truncated deep receipt cannot authorize a history read");
+            begin();
             const bare = frames => [frames[0], frames.at(-1)];
             assert.deepEqual(await runPlan([...bare(first), ...bare(repeated), done]), [...bare(first), done]);
             assert.deepEqual(await runPlan([...first, usage, done]), [...first, usage, done]);

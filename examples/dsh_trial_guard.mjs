@@ -32,7 +32,7 @@ function permissions(state) {
   if (hostHistory(state)) return state.hostCall ? [fact] : [];
   const names = state.browsing ? [...browseTools] : [];
   if (!state.stopped) names.push(recall);
-  if (state.keys.size) names.push(fact);
+  if (state.keys.size && !state.current) names.push(fact);
   return names;
 }
 
@@ -70,6 +70,79 @@ function historyRequest(text) {
   const after = request.slice(history.index).replace(/[和与及]\s*(?:当时的?)?(?:原话|原句|原文|引文|事实键)/gu, "");
   if (/[和与及]/u.test(before + after)) return;
   return { question: text, quotes: request === text && requestsQuotes(text) };
+}
+
+// Only a direct single lookup of a present value can close on a positive
+// receipt. History, provenance, quoted requests and other tasks keep their
+// existing tool flow. The user's operand must also be in the returned item.
+function currentLookup(text) {
+  if (historyMarker.test(text)
+    || /历史|过去|原来|曾经|当时|截至|昨天|上次|旧|变更|对比|比较|追溯|先前|当初|最初|历次/u.test(text)
+    || /来源|依据|证据|原[话句文]|引文|引用|事实键|read_fact|include_quotes|known_at|valid_at/iu.test(text)
+    || /[和与及或]|分别|各自|另外|同时|顺便|再查|[“”「」『』"']/u.test(text)) return;
+  const [question, ...tail] = text.split(/[，,。！？!?]/u).map(part => part.trim()).filter(Boolean);
+  const command = /^(?:请)?(?:帮我)?(?:查询|查找|查一下|查|找一下|核对)\s*(.+)$/u.exec(question ?? "");
+  if (!command || /不|别|勿|假如|举例|示例|假设|翻译|多个|多条|\d{4}[-年]/u.test(command[1])) return;
+  const followup = /^(?:现在|目前|当前)(?:用|是)哪(?:一)?个$/u;
+  const formatting = /^(?:只(?:给|报|回|说)\S{1,10}|(?:没|若无|如无).{0,10}(?:就说|请说|则说).{1,10})$/u;
+  if (!tail.every(part => followup.test(part) || formatting.test(part))) return;
+  const present = /现在|目前|当前|现行|现用|最新/u;
+  if (!present.test(command[1]) && !tail.some(part => followup.test(part))) return;
+  const operand = command[1].replace(/^我(?:给|为)/u, "").replace(present, " ");
+  const parts = operand.split(/(?:确认|有效|使用|选|定)?的|\s+/u).filter(Boolean);
+  if (parts.length && parts.every(part => part.length >= 2)) {
+    return { question: text, parts, formatting: tail.filter(part => !followup.test(part)) };
+  }
+}
+
+function matchesCurrent(parts, receipt) {
+  const item = receipt.current_item;
+  if (receipt.truncated || receipt.empty_reason || receipt.exhausted || typeof item?.text !== "string") return false;
+  const keys = receipt.fact_keys ?? [];
+  if (!Array.isArray(keys) || !(item.kind === "user" && !keys.length
+    || item.kind === "fact" && keys.length === 1 && typeof keys[0] === "string" && factKey.test(keys[0]))) return false;
+  let offset = 0;
+  for (const part of parts) {
+    const start = item.text.indexOf(part, offset);
+    if (start === -1) return false;
+    offset = start + part.length;
+  }
+  return true;
+}
+
+function currentAnswer(lookup, item) {
+  const [subject, field] = lookup.parts;
+  // Require a whole affirmative statement about the exact subject and field.
+  // The looser ordered match remains sufficient to stop searching, not to answer.
+  if (lookup.parts.length !== 2 || !/^[\p{sc=Han}]{2,32}$/u.test(subject) || !/^[\p{sc=Han}]{2,16}$/u.test(field)
+    || uncertainNumber.test(subject + field) || !item.text.startsWith(subject)) return;
+  const statement = item.text.slice(subject.length).replace(/^(?:的|(?:澄清并|已)?确认)/u, "");
+  if (!statement.startsWith(field)) return;
+  const value = /^(?:改为|改在|是|为|在|用) *(\S+(?: \S+)?)$/u.exec(statement.slice(field.length))?.[1]
+    ?.replace(/[。.]$/u, "");
+  if (!value || value.length > 32 || /[\p{C}。]/u.test(value)) return;
+  const [place, code] = value.split(" ");
+  const identifier = /^(?=[A-Z0-9_-]*\d)_?[A-Z0-9]+(?:[-_][A-Z0-9]+)*$/u;
+  const location = /(?:地点|位置|入口|出口|点)$/u.exec(field)?.[0];
+  const label = /(?:编号|号码|代号|代码|后缀)$/u.exec(field)?.[0];
+  if (label) {
+    if (!identifier.test(value)) return;
+  } else {
+    // A short venue label and a locator can be copied as a unit. Never
+    // strip qualifiers or try to infer a confirmed place from longer prose.
+    if (!location || !code || !identifier.test(code)
+      || !/^\p{sc=Han}[门院楼层室廊厅台馆区亭园场座站口桥堂]$/u.test(place)
+      || uncertainNumber.test(place) || /^[非待暂改换选请去到往进出开关]/u.test(place)) return;
+  }
+
+  if (lookup.formatting.length > 1) return;
+  const format = lookup.formatting[0];
+  if (format) {
+    const only = /^只(?:给|报|回|说)(.+)$/u.exec(format)?.[1];
+    if (only !== field && !(only && (label === only || location === only || (location && only === "地点")))
+      && !/^(?:没(?:有)?确认的就说|若无确认(?:的)?(?:就说|请说|则说)|如无确认(?:的)?(?:就说|请说|则说))未确认$/u.test(format)) return;
+  }
+  return value;
 }
 
 function queryId(args) {
@@ -114,12 +187,21 @@ function historyScope(call, question) {
     if (marker?.index !== 0 || !/^(?:的?(?:版本|记录))?(?:[和与及](?:当时的?)?(?:原话|原句|原文|引文))?$/u
       .test(rest.slice(marker[0].length))) return;
   }
-  return JSON.stringify([args.topic ?? null, args.deep === true, args.budget ?? 16384, target]);
+  const topic = args.topic ?? null;
+  return { key: JSON.stringify([topic, args.budget ?? 16384, target]), topic,
+    deep: args.deep === true, keyOnly: rest === "事实键" };
 }
 
 function firstLookupOnly(frames, types, model, question) {
   const finish = frames.at(-1);
   if (finish?.type !== "finish" || finish.reason?.kind !== "tool-calls") return;
+  // Unscoped deep recall adds original evidence after the memory results.
+  // For an explicit key lookup the host gets history and quotes from
+  // read_fact, so even a shallow first call can serve that one purpose.
+  // Topic deep recall can change the candidates themselves.
+  const explicitDepth = /\b(?:deep|shallow)\b|(?:[深浅](?:度|层|入)?|简单|粗略)\s*(?:查|搜|检索|召回)/iu;
+  const explicitTopic = /\btopic\b|主题\s*[:：=]|(?:指定|限定)主题|(?:在|从|限于|仅限)[^，,。！？!?]*主题/iu;
+  const implicitScope = !explicitDepth.test(question) && !explicitTopic.test(question);
   const ids = new Set();
   let i = 0, scope, keep;
   while (frames[i]?.type === "block-start") {
@@ -131,14 +213,17 @@ function firstLookupOnly(frames, types, model, question) {
     const end = frames[i++];
     if (end?.type !== "block-end" || end.index !== index) return;
     const call = end.block;
-    const key = historyScope(call, question);
-    if (!key || (scope && key !== scope) || typeof call.id !== "string" || !call.id.trim() || ids.has(call.id)) return;
+    const lookup = historyScope(call, question);
+    if (!lookup || typeof call.id !== "string" || !call.id.trim() || ids.has(call.id)) return;
+    if (scope && lookup.key !== scope.key) return;
+    if (scope && lookup.deep !== scope.deep
+      && !(implicitScope && scope.topic === null && (scope.deep || scope.keyOnly))) return;
     if (deltas.some(d => d.index !== index || d.id !== call.id || (d.name !== undefined && d.name !== recall)
       || typeof d.argumentsDelta !== "string")) return;
     const raw = deltas.map(d => d.argumentsDelta).join("");
     if (raw && raw !== call.arguments) return;
     ids.add(call.id);
-    scope = key;
+    scope ??= lookup;
     keep ??= i;
   }
   if (ids.size < 2 || frames.slice(i, -1).some(frame => frame.type !== "usage")) return;
@@ -199,21 +284,22 @@ async function* historyLookups(stream, current, model, question) {
 
 // After the last tool is removed, DeepSeek may return a literal call as text.
 // Recognize only a standalone envelope. Never use its arguments as evidence.
-function isCallText(text, { verified = false, names = memoryTools } = {}) {
+function isCallText(text, { verified = false, memoryNamespace = false, names = memoryTools } = {}) {
   const normalized = text.trim().replaceAll("｜", "|");
   const start = "<||DSML|| calls>";
   const end = "</||DSML|| calls>";
   if (!normalized.startsWith(start) || !normalized.endsWith(end)) return false;
   const calls = normalized.slice(start.length, -end.length).split("</||DSML|| invoke>");
   if (calls.pop().trim() || !calls.length) return false;
-  // A single literal invocation can name a tool that never existed. Only
-  // replace it when we already have the answer. Empty searches and batches
-  // still require every operation to be a recognized memory tool.
-  const single = verified && calls.length === 1;
+  // Only the armed namespace can contain unknown operations in a batch.
+  const single = calls.length === 1;
   return calls.every(call => {
     const tag = call.trim();
     const opening = /^<\|\|DSML\|\| invoke name="([^\s"<>\p{Cc}]+)">/u.exec(tag);
-    if (!opening || (!single && !names.includes(opening[1]))) return false;
+    if (!opening) return false;
+    const name = opening[1];
+    if (!(single && verified) && !names.includes(name)
+      && !(memoryNamespace && /^mcp__evernook__[A-Za-z0-9_-]+$/u.test(name))) return false;
     const fields = tag.slice(opening[0].length).split("</||DSML|| parameter>");
     return !fields.pop().trim() && fields.every(field =>
       /^\s*<\|\|DSML\|\| parameter name="[^"<>]+"(?: string="(?:true|false)")?>[^<]*$/u.test(field));
@@ -248,6 +334,19 @@ function userText(message) {
 
 function isUser(message) {
   return message?.role === "user" && message.source?.kind === "user";
+}
+
+function hasCurrentReply(messages, messageId, question, reply) {
+  if (messageId == null || !Array.isArray(messages)) return false;
+  const index = messages.findLastIndex(isUser);
+  if (messages[index]?.id !== messageId || userText(messages[index]) !== question) return false;
+  const [proposal, result] = messages.slice(index + 1)
+    .filter(message => message.role === "assistant" || message.role === "tool").slice(-2);
+  const calls = proposal?.content?.filter(block => block.type === "tool-call");
+  return proposal?.role === "assistant" && proposal.source?.kind === "model" && calls?.length === 1
+    && calls[0].name === recall && calls[0].id === reply.callId && result?.role === "tool"
+    && result.source?.kind === "tool" && result.source.callId === reply.callId && result.toolCallId === reply.callId
+    && result.isError === false && plainText(result) === reply.body;
 }
 
 const numberField = String.raw`[\p{sc=Han}]{0,12}?(?:编号|号码|代号|代码|号)`;
@@ -503,6 +602,7 @@ export function apply(ctx) {
     }
     restrict(agent, {
       ...request(turn, browsing, multiple), history, numberEvidence, independentDesign: design,
+      current: direct && !multiple && currentLookup(text),
       clarification, unsavedPrior, seenUser: true, messageId: message.id,
     });
   });
@@ -519,7 +619,7 @@ export function apply(ctx) {
     if (token && (name === recall || name === topic)) state.pending.add(token);
     return undefined;
   });
-  ctx.on("tools/result", ({ agent, name, token, arguments: args, signal }, result) => {
+  ctx.on("tools/result", ({ agent, name, token, arguments: args, signal, callId }, result) => {
     const state = states.get(agent)?.state;
     if (!state?.pending.delete(token)) return;
     // Only the MCP server's structured fields are authoritative, never text or quotes.
@@ -531,7 +631,8 @@ export function apply(ctx) {
       if (state.pending.size || state.keys.size) state.history = undefined;
       return;
     }
-    const empty = receipt?.exhausted === true && receipt.empty_reason === "no_visible_results";
+    const empty = receipt.exhausted === true && receipt.empty_reason === "no_visible_results" && !receipt.truncated;
+    const hadOtherResult = state.otherResult;
     if (!empty && receipt?.empty_reason !== "invalid_topic") state.otherResult = true;
     const priorHistory = state.history;
     if (receipt.truncated || receipt.empty_reason === "result_limited") state.history = undefined;
@@ -545,6 +646,15 @@ export function apply(ctx) {
       state.empty.add(queryId(args));
       // Scoped shallow search can still be deepened. Browsing can move to another topic.
       if (!state.browsing && !state.multiple && args.topic == null) state.stopped = true;
+    }
+    if (state.current && name === recall && args.topic == null && !state.batch && !state.pending.size
+      && matchesCurrent(state.current.parts, receipt)) {
+      state.stopped = true;
+      const body = plainText(result);
+      if (!hadOtherResult && typeof callId === "string" && callId.trim() && body?.includes(receipt.current_item.text)) {
+        const answer = currentAnswer(state.current, receipt.current_item);
+        if (answer) state.currentReply = { callId, body, answer };
+      }
     }
     if (state.stopped || state.keys.size !== previousSize || state.history !== priorHistory || hostHistory(state)) {
       restrict(agent, state);
@@ -633,8 +743,15 @@ export function apply(ctx) {
         && message.source?.kind === "evernook-history" && message.source.callId === reply.callId)) {
         return filterAnswer(next(), active, text => isCallText(text, { verified: true }) ? reply.answer : undefined, true);
       }
+      const currentReply = state.currentReply;
+      if (state.stopped && currentReply) {
+        const current = () => active() && state.currentReply === currentReply
+          && hasCurrentReply(options.messages, state.messageId, state.current.question, currentReply);
+        if (current()) return filterAnswer(next(), current, text =>
+          isCallText(text, { memoryNamespace: true }) ? currentReply.answer : undefined, true);
+      }
       if (state.stopped && !state.otherResult && !state.keys.size) {
-        return filterAnswer(next(), active, text => isCallText(text) ? "没找到。" : undefined, true);
+        return filterAnswer(next(), active, text => isCallText(text, { memoryNamespace: true }) ? "没找到。" : undefined, true);
       }
     }
     if (state.unsavedPrior && !state.otherResult && !state.keys.size && Array.isArray(options.messages)) {

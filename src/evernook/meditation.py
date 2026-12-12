@@ -18,6 +18,7 @@ from . import consolidation, dream_schedule, runs
 from .topics import TOPICS
 
 IDLE = timedelta(minutes=3)
+FACT_REVISIONS = ("change", "correct", "dispute", "retract")
 DIAGNOSTICS = {"job_outcomes": """CREATE TABLE IF NOT EXISTS job_outcomes(
     id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
     state TEXT NOT NULL, at TEXT NOT NULL, cutoff TEXT NOT NULL,
@@ -295,27 +296,38 @@ class Meditation:
                         if daily:
                             partitions[privacy] = "no_visible_sources"
                         continue
-                    heads = db.execute("""SELECT * FROM memories m WHERE kind='fact' AND state='active'
+                    heads = db.execute("""SELECT m.id,m.slot FROM memories m WHERE kind='fact' AND state='active'
                         AND privacy=? AND seq=(SELECT max(seq) FROM memories WHERE kind=m.kind
                         AND slot=m.slot AND state='active')
                         AND seq>coalesce((SELECT cutoff FROM memory_blocks WHERE kind=m.kind AND slot=m.slot),0)
-                        ORDER BY decided DESC LIMIT 12""", (int(privacy),)).fetchall()
+                        ORDER BY decided DESC,seq DESC""", (int(privacy),))
                     eligible_heads = []
                     for head in heads:
                         effective = self.memory._fact(db, head["slot"], now, now, int(privacy))
                         if (effective is not None and effective["privacy"] == int(privacy)
-                                and effective["action"] not in {"dispute", "retract"}):
+                                and effective["action"] != "retract"
+                                and (effective["action"] != "dispute" or effective["id"] == head["id"])):
                             eligible_heads.append(effective)
+                            if len(eligible_heads) == 12:
+                                break
                     active_rows = [row for row in self.memory._current(db, "active", now, int(privacy))
                                    if row["privacy"] == int(privacy)][:12]
                     dependencies: set[str] = set()
                     context_ids = []
                     facts, active = [], []
+                    fact_ids: set[str] = set()
+                    revision_anchors: set[str] = set()
                     history = []
                     anchor_offsets: dict[str, int] = {}
                     citation_spans: dict[tuple[str, str], tuple[int, int]] = {}
                     historical = consolidation.history_candidates(db, privacy, job["cutoff"], now) if daily else []
                     for row in [*eligible_heads, *active_rows, *historical]:
+                        if row["kind"] == "fact" and row["action"] == "dispute":
+                            # The slot and version address a clarification without supplying the disputed value.
+                            facts.append({"id": row["id"], "slot": row["slot"], "status": "disputed", "text": ""})
+                            revision_anchors.add(row["id"])
+                            context_ids.append(row["id"])
+                            continue
                         linked = {item[0] for item in db.execute(
                             "SELECT evidence FROM refs WHERE memory=? UNION SELECT evidence FROM memory_basis WHERE memory=?",
                             (row["id"], row["id"]))}
@@ -327,6 +339,7 @@ class Meditation:
                         context_ids.append(row["id"])
                         if row["kind"] == "fact":
                             facts.append({"id": row["id"], "slot": row["slot"], "text": row["body"]})
+                            fact_ids.add(row["id"])
                         elif row["kind"] == "active":
                             active.append({"slot": row["slot"].removeprefix(f"{privacy.name.lower()}:"),
                                            "text": row["body"]})
@@ -387,8 +400,8 @@ class Meditation:
                 if job["kind"] == "micro":
                     processed_windows.update({row["id"]: (int(row["offset"]), len(row["text"])) for row in batch_inputs})
                 basis = frozenset(dependencies | {row["id"] for row in batch_inputs})
-                converted = self._convert(job, privacy, batch_inputs, output, provider.remote,
-                                          {fact["id"] for fact in facts}, {row["id"] for row in history},
+                converted = self._convert(job, privacy, batch_inputs, output, provider.remote, fact_ids,
+                                          revision_anchors, {row["id"] for row in history},
                                           conversion_rejected)
                 drafts.extend((draft, merge, basis, privacy) for draft, merge in converted)
         except MemoryFailure as failure:
@@ -423,6 +436,7 @@ class Meditation:
             validation_rejected: Counter[str] = Counter()
             page_sources = [f"{key}@{offset}" if offset else key for key, (offset, _) in processed_windows.items()]
             batch_key = _key("page", *page_sources) if job["kind"] == "micro" else job["cutoff"]
+            commit_now = timestamp()
             for index, (draft, merge, basis, privacy) in enumerate(drafts):
                 try:
                     # A resumed partition can start at index zero in a later attempt.
@@ -431,6 +445,10 @@ class Meditation:
                     if merge:
                         consolidation.publish_merge(db, self.memory, draft, memory_id, basis, merge, privacy)
                     else:
+                        if draft.kind == "fact" and draft.action in FACT_REVISIONS:
+                            target = self.memory._fact(db, draft.slot, commit_now, commit_now, int(privacy))
+                            if target is None or target["id"] != draft.target or target["privacy"] != int(privacy):
+                                raise MemoryFailure("fact_revision_conflict")
                         self.memory._propose(db, draft, materialize=True, draft_id=memory_id, basis=basis)
                     outputs.append(memory_id)
                 except MemoryFailure as failure:
@@ -497,7 +515,8 @@ class Meditation:
     @staticmethod
     def _convert(job: sqlite3.Row, privacy: Privacy, rows: list[dict[str, str]],
                  output: list[dict[str, Any]], remote: bool, fact_ids: set[str],
-                 history_ids: set[str], rejected: Counter[str]) -> list[tuple[Draft, consolidation.Merge | None]]:
+                 revision_anchors: set[str], history_ids: set[str],
+                 rejected: Counter[str]) -> list[tuple[Draft, consolidation.Merge | None]]:
         source = {row["id"]: row for row in rows}
         result = []
         slots = set()
@@ -543,21 +562,28 @@ class Meditation:
                     original = row["text"][offset:offset + SOURCE_WINDOW] if "offset" in row else row["text"]
                     start, end = _quote_bounds(original, quote, source_preview(row, remote))
                     refs.append(EvidenceRef(row["id"], offset + start, offset + end, original[start:end]))
+                action, target = item.get("action", "assert"), item.get("target")
+                revision = kind == "fact" and action in FACT_REVISIONS
+                if revision:
+                    targets = fact_ids | revision_anchors if action in ("change", "correct") else fact_ids
+                    if not isinstance(target, str) or target not in targets:
+                        raise MemoryFailure("fact_revision_conflict")
                 versions = item.get("fact_versions", [])
-                if (not isinstance(versions, list) or len(versions) > 12
-                        or any(not isinstance(version, str) or version not in fact_ids for version in versions)):
+                if not isinstance(versions, list) or len(versions) > 12:
                     raise MemoryFailure("invalid_fact_dependency")
                 # Some providers repeat a revision's target as its sole dependency.
                 # The ledger tracks that relationship through target on fact revisions.
-                if (kind == "fact" and item.get("action") in ("change", "correct", "dispute", "retract")
-                        and versions == [item.get("target")]):
+                if revision and versions == [target]:
                     versions = []
+                if any(not isinstance(version, str) or version not in fact_ids for version in versions):
+                    raise MemoryFailure("invalid_fact_dependency")
                 body = bounded_text(item["text"], 4096)
                 if job["kind"] == "dream" and kind in {"insight", "experience"}:
                     body = consolidation.anchor_dates(body, tuple(refs), source)
-                draft = Draft(kind, slot, body, tuple(refs), item.get("action", "assert"),
-                              item.get("target"), item.get("valid_at"), item.get("expires_at"), tuple(versions),
-                              review_required=kind in ACTION_KINDS and bool(fact_ids) and "fact_versions" not in item,
+                draft = Draft(kind, slot, body, tuple(refs), action, target,
+                              item.get("valid_at"), item.get("expires_at"), tuple(versions),
+                              review_required=(kind in ACTION_KINDS and bool(fact_ids or revision_anchors)
+                                               and "fact_versions" not in item),
                               topic=topic)
                 if kind == "user" and isinstance(draft.text, str):
                     draft = replace(draft, text=draft.text.strip())

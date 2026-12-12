@@ -520,7 +520,7 @@ def prepare_host(root, guard_path, port, token_file, *, preflight_only, matched_
 
 
 def session(entry, root, setup, recall, env, name, attempt, log, prefix, question, *,
-            targeted, browse=False, history=False, closed=None):
+            targeted, browse=False, history=False, closed=None, current_terms=()):
     env = env.copy()
     env["DSH_HOME"] = str(root / f"{name}-{attempt}")
     env["EVERNOOK_OBSERVER_ACCESS"] = "setup"
@@ -529,6 +529,9 @@ def session(entry, root, setup, recall, env, name, attempt, log, prefix, questio
             or any(cue in first["text"] for cue in ("展签", "字数", "排序", "评分", "清单"))):
         raise RuntimeError(f"Unexpected setup response for {name}")
     env["EVERNOOK_OBSERVER_ACCESS"] = "browse" if browse else "history" if history else "targeted" if targeted else "all"
+    if current_terms:
+        env["EVERNOOK_OBSERVER_ACCESS"] = "current"
+        env["EVERNOOK_CURRENT_TERMS"] = json.dumps(current_terms)
     if closed in CLOSED_ACCESS:
         env["EVERNOOK_OBSERVER_ACCESS"] = closed
         env["EVERNOOK_PRIOR_SHA256"] = sha256(prefix.encode()).hexdigest()

@@ -15,10 +15,38 @@ from evernook.prompt import compact_context, fact_markdown, recall_markdown
 from evernook.service import Application, Client
 from scripts import eval_profile_use as runner
 from scripts import smoke_applicability as applicability
+from scripts import smoke_memory_lifecycle as lifecycle
 from scripts import smoke_profile_recall as native
 
 
 class ProfileUseTest(TestCase):
+    def test_lifecycle_observation_separates_target_hits_from_earlier_stale_receipts(self):
+        cases = {case.name: case for case in lifecycle.CASES}
+        self.assertEqual(set(lifecycle.CURRENT_TERMS), cases.keys() - lifecycle.CONTROLS.keys())
+        for name, (subject, field) in lifecycle.CURRENT_TERMS.items():
+            self.assertIn(subject, cases[name].question)
+            self.assertIn(field, cases[name].question)
+        case = cases["accepted"]
+        for name in ("pending", "rejected", "expired_profile", "expired_proposal"):
+            self.assertEqual((cases[name].prefix, cases[name].question), (case.prefix, case.question))
+        events = [{"type": "tool_call", "tool": native.RECALL, "callId": "first"},
+                  {"type": "tool_result", "callId": "first", "status": "completed", "result": case.forbidden[0]},
+                  {"type": "tool_call", "tool": native.RECALL, "callId": "second"},
+                  {"type": "tool_result", "callId": "second", "status": "completed", "result": case.target}]
+        seen = lifecycle.observe(case, events)
+        self.assertTrue(seen["target_present"])
+        self.assertTrue(seen["forbidden_present"])
+        self.assertEqual([row["target_present"] for row in seen["lookups"]], [False, True])
+        self.assertTrue(seen["route_ok"])
+        events[2]["tool"] = native.READ_FACT
+        self.assertFalse(lifecycle.observe(case, events)["route_ok"])
+        events[2]["tool"] = native.RECALL
+        events[-1]["status"] = "failed"
+        self.assertFalse(lifecycle.observe(case, events)["route_ok"])
+        self.assertFalse(lifecycle.observe(case, events)["target_present"])
+        self.assertFalse(lifecycle.observe(cases["pending"], [])["route_ok"])
+        self.assertTrue(lifecycle.observe(cases["updated"], [])["route_ok"])
+
     def test_applicability_distinguishes_access_evidence_and_unrelated_profiles(self):
         lookup, direct = applicability.CASES[:2]
         self.assertTrue(applicability.observe(direct, [])["route_ok"])
@@ -536,6 +564,42 @@ class ProfileUseTest(TestCase):
             observed(out)
         self.assertIn('"status": "missing_result"', out.getvalue())
         self.assertNotIn("untrusted-", out.getvalue())
+
+    @skipUnless(which("node"), "the dsh trial observer requires Node.js")
+    def test_current_observer_does_not_stop_on_partial_or_parallel_matches(self):
+        probe = r"""
+            const { apply } = await import(process.argv[2]);
+            const handlers = new Map();
+            const recall = "mcp__evernook__recall";
+            const tools = ["memory_map", "read_fact", "read_topic", "recall"].map(
+              name => ({ name: "mcp__evernook__" + name }));
+            let allowed;
+            apply({ on: (event, fn) => handlers.set(event, fn), tools: {
+              definitions: () => tools,
+              checkGuards: ({ name }) => allowed && name === recall ? undefined : { code: "EVERNOOK_TRIAL_TOOLS" },
+            } });
+            const agent = { session: { id: "test" } };
+            for (const [text, count, open] of [
+              ["钟山会展的入口在南门", 1, false], ["另一场的入口在南门", 1, true],
+              ["钟山会展的时间没定", 1, true], ["钟山会展的入口在南门", 2, true],
+            ]) {
+              handlers.get("agent/inbox/claimed")({ agent, message: { source: { kind: "user" } } });
+              handlers.get("session/event")(agent.session, { type: "assistant/message", data: {
+                message: { content: Array(count).fill({ type: "tool-call" }) } } });
+              handlers.get("tools/result")({ agent, name: recall, arguments: {} }, { isError: false,
+                value: { structuredContent: { current_item: { kind: "user", text } } } });
+              allowed = open;
+              const stream = handlers.get("llm/stream")({ sessionId: "test", tools: open ? [{ name: recall }] : [],
+                messages: [{ role: "system", content: [{ type: "text", text: "用户明确推迟或取消的事项略去。" }] }] });
+              for await (const chunk of stream) if (chunk.type === "finish") break;
+            }
+        """
+        env = {**os.environ, "EVERNOOK_OBSERVER_ACCESS": "current", "EVERNOOK_OBSERVER_OFFLINE": "1",
+               "EVERNOOK_CURRENT_TERMS": json.dumps(["钟山会展", "入口"])}
+        result = run(["node", "--input-type=module", "-", native.OBSERVER.as_uri()],
+                     input=probe.encode(), capture_output=True, env=env, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertEqual([row["ready"] for row in native.tool_observations(result.stderr)], [True] * 4)
 
     @skipUnless(which("node"), "the dsh trial observer requires Node.js")
     def test_native_history_observer_correlates_the_authoritative_execution_token(self):

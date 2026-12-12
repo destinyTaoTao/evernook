@@ -152,6 +152,7 @@ function observeHistory(ctx, agents) {
 
 export function apply(ctx) {
   const mode = process.env.EVERNOOK_OBSERVER_ACCESS;
+  const terms = mode === "current" ? JSON.parse(process.env.EVERNOOK_CURRENT_TERMS) : [];
   const closed = mode === "direct" || mode === "clarify" || mode === "number";
   const offline = process.env.EVERNOOK_OBSERVER_OFFLINE === "1";
   const agents = new Map();
@@ -160,15 +161,31 @@ export function apply(ctx) {
   });
   ctx.on("agent/disposed", ({ agent }) => agents.delete(agent.session.id));
   if (mode === "history") observeHistory(ctx, agents);
+  if (mode === "current") ctx.on("session/event", (session, { type, data }) => {
+    const state = agents.get(session.id);
+    if (state?.agent.session !== session || type !== "assistant/message" || data.interrupted) return;
+    state.single = data.message.content.filter(block => block.type === "tool-call").length === 1;
+  });
   // Independent expectation for the single-target probes. No parsed model text.
-  ctx.on("tools/result", ({ agent, name, arguments: args }, result) => {
+  ctx.on("tools/result", ({ agent, name, arguments: args, signal }, result) => {
     const state = agents.get(agent?.session.id);
     const receipt = result.value?.structuredContent;
-    if (!state || result.isError || !receipt) return;
+    if (!state || signal?.aborted || result.isError !== false || !receipt) return;
     if (mode !== "history" && (name === recall || name === prefix + "read_topic")) {
       if (receipt.fact_keys?.length) state.key = receipt.fact_keys[0];
     }
-    if ((mode === "targeted" || mode === "history") && name === recall && args.topic == null &&
+    if (mode === "current" && state.single && name === recall && args.topic == null &&
+        !receipt.truncated && !receipt.empty_reason && !receipt.exhausted) {
+      const item = receipt.current_item;
+      const keys = receipt.fact_keys ?? [];
+      const valid = item?.kind === "fact" ? keys.length === 1 && factKey.test(keys[0]) :
+        item?.kind === "user" && !keys.length;
+      if (valid && typeof item.text === "string" && terms.length === 2) {
+        const subject = item.text.indexOf(terms[0]);
+        if (subject >= 0 && item.text.includes(terms[1], subject + terms[0].length)) state.stopped = true;
+      }
+    }
+    if (["targeted", "history", "current"].includes(mode) && name === recall && args.topic == null &&
         receipt.exhausted === true && receipt.empty_reason === "no_visible_results") state.stopped = true;
   });
   ctx.on("llm/stream", async function* (options, next) {
@@ -180,7 +197,7 @@ export function apply(ctx) {
     const declared = evernookNames(options.tools ?? []);
     const { agent, key, stopped, host, active } = agents.get(options.sessionId) ?? {};
     const expected = mode === "setup" || closed ? [] : mode === "all" ? allowed : allowed.filter(name => {
-      if (name === fact) return !!key && mode !== "history";
+      if (name === fact) return !!key && mode !== "history" && mode !== "current";
       if (name === recall) return !stopped && !(mode === "history" && key);
       return mode === "browse";
     });

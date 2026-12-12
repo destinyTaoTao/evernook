@@ -32,17 +32,17 @@ def install(db: sqlite3.Connection) -> None:
 
 def _current(db: sqlite3.Connection, *, exclude: str | None = None) -> str:
     from . import catalog
-    from .memory import _explicit_action
-    db.create_function("catalog_explicit_action", 1, _explicit_action, deterministic=True)
     where = [catalog._SOURCE_VISIBLE, catalog._ACTION_VISIBLE, f"({catalog._STATUS})='current'"]
+    inclusion = "1"
     if exclude is not None:
-        where.append("""m.approval IS NOT ?3 AND NOT EXISTS (
+        inclusion = """m.approval IS NOT ?3 AND NOT EXISTS (
             SELECT 1 FROM refs WHERE memory=m.id AND evidence=?3
             UNION ALL SELECT 1 FROM memory_basis WHERE memory=m.id AND evidence=?3
             UNION ALL SELECT 1 FROM deps d JOIN refs r ON r.memory=d.fact WHERE d.item=m.id AND r.evidence=?3
             UNION ALL SELECT 1 FROM deps d JOIN memory_basis b ON b.memory=d.fact WHERE d.item=m.id AND b.evidence=?3
-            UNION ALL SELECT 1 FROM deps d JOIN memories f ON f.id=d.fact WHERE d.item=m.id AND f.approval=?3)""")
-    return catalog._catalog_ctes(db) + """, current_topics AS (
+            UNION ALL SELECT 1 FROM deps d JOIN memories f ON f.id=d.fact WHERE d.item=m.id AND f.approval=?3)"""
+        where.append(inclusion)
+    return catalog._catalog_ctes(db, inclusion=inclusion) + """, current_topics AS (
         SELECT m.*,t.topic FROM memory_topics t JOIN memories m ON m.id=t.memory
         WHERE m.state='active' AND """ + " AND ".join(where) + ") "
 
@@ -90,8 +90,22 @@ def items(db: sqlite3.Connection, ceiling: int, now: str, topic: str, *, query: 
     # Rank within the topic before the caller caps its candidates. Recency breaks ties.
     hits = []
     if expression:
+        from .catalog import _SOURCE_VISIBLE
+        from .memory import FACT_ALIAS
         hits.append("""SELECT s.id, row_number() OVER (ORDER BY f.rank,s.seq DESC) AS pos
                        FROM memory_search f JOIN scoped s ON s.id=f.id WHERE memory_search MATCH ?""")
+        values.append(expression)
+        # Old wording may locate a short correction. Both versions must be
+        # readable within this topic, and only the effective ID enters ranking.
+        omitted = "" if exclude is None else """AND m.approval IS NOT ?3 AND NOT EXISTS (
+            SELECT 1 FROM refs WHERE memory=m.id AND evidence=?3
+            UNION ALL SELECT 1 FROM memory_basis WHERE memory=m.id AND evidence=?3)"""
+        hits.append(f"""SELECT s.id, row_number() OVER (ORDER BY f.rank,s.seq DESC)
+            FROM memory_search f JOIN memories m ON m.id=f.id
+            JOIN scoped s ON s.kind='fact' AND s.slot=m.slot AND s.id<>m.id
+            JOIN memory_topics t ON t.memory=m.id AND t.topic=s.topic
+            WHERE memory_search MATCH ? AND m.kind='fact' AND m.state='active'
+            AND {FACT_ALIAS.format(now="?2")} AND {_SOURCE_VISIBLE} {omitted}""")
         values.append(expression)
         if deep:
             hits.append("""SELECT s.id, row_number() OVER (ORDER BY f.rank,s.seq DESC)

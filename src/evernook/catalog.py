@@ -3,12 +3,12 @@
 import base64
 import binascii
 from collections.abc import Callable, Iterator
-from functools import lru_cache
 import json
 import sqlite3
 from typing import Any
 
-from .memory import ACTION_KINDS, KINDS, Memory, _explicit_action
+from .citations import CONTROLS, catalog_supports
+from .memory import ACTION_KINDS, KINDS, USER_CONFLICT, Memory, _explicit_action
 from .memory import NO_RECEIPTS as NO_RECEIPTS
 from .models import MemoryFailure, encode, timestamp
 
@@ -108,28 +108,15 @@ def _memory_item(row: sqlite3.Row, state: str, *, full: bool = False) -> dict[st
 
 
 def _classifier(db: sqlite3.Connection, ceiling: int) -> Callable[[sqlite3.Row], str]:
-    now = timestamp()
-
-    @lru_cache(maxsize=2048)
-    def current_id(kind: str, slot: str) -> str | None:
-        if kind == "fact":
-            head = Memory._fact(db, slot, now, now, ceiling)
-        else:
-            head = Memory._head(db, kind, slot)
-        return str(head["id"]) if head is not None else None
+    current = Memory._current_lookup(db, timestamp(), ceiling, None)
 
     def classify(row: sqlite3.Row) -> str:
         if row["state"] == "archived":
             return "historical"
         if row["state"] != "active":
             return str(row["state"])
-        if (row["action"] in {"dispute", "retract", "close"} or not row["body"]
-                or row["expires"] is not None and row["expires"] <= now
-                or row["kind"] == "user" and row["valid"] > now
-                or current_id(row["kind"], row["slot"]) != row["id"]
-                or not Memory._uncontested(db, row, ceiling)):
-            return "historical"
-        return "current"
+        head = current(row["kind"], row["slot"])
+        return "current" if head is not None and head["id"] == row["id"] else "historical"
 
     return classify
 
@@ -220,18 +207,16 @@ _SOURCE_VISIBLE = """m.privacy<=?1 AND NOT EXISTS (
         WHERE b.memory=m.id AND (e.hidden=1 OR e.privacy>?1))
     AND NOT EXISTS (SELECT 1 FROM evidence e WHERE e.id=m.approval AND (e.hidden=1 OR e.privacy>?1))"""
 
-_STATUS = """CASE WHEN m.state='archived' THEN 'historical' WHEN m.state!='active' THEN m.state
-    WHEN m.body='' OR m.action IN ('close','retract','dispute') OR m.expires<=?2 THEN 'historical'
+_VERSION = f"""CASE WHEN m.state='archived' THEN 'historical' WHEN m.state!='active' THEN m.state
+    WHEN m.body='' OR m.action IN ('close','retract','dispute') OR m.valid>?2 OR m.expires<=?2 THEN 'historical'
     WHEN m.kind='fact' THEN CASE WHEN m.id IN (SELECT id FROM effective) THEN 'current' ELSE 'historical' END
-    WHEN m.kind='user' AND m.valid>?2 THEN 'historical'
     WHEN m.seq<=coalesce((SELECT cutoff FROM memory_blocks WHERE kind=m.kind AND slot=m.slot),0)
       OR m.seq<>(SELECT max(h.seq) FROM memories h WHERE h.kind=m.kind AND h.slot=m.slot AND h.state='active')
-      OR (m.kind='user' AND EXISTS (SELECT 1 FROM memories p WHERE p.kind='user' AND p.slot=m.slot
-          AND p.state='pending' AND p.base=m.id AND p.body<>m.body AND p.privacy<=?1
-          AND NOT EXISTS (SELECT 1 FROM refs r JOIN evidence e ON e.id=r.evidence WHERE r.memory=p.id AND e.hidden=1)
-          AND NOT EXISTS (SELECT 1 FROM memory_basis b JOIN evidence e ON e.id=b.evidence
-                          WHERE b.memory=p.id AND e.hidden=1)))
+      OR (m.kind='user' AND EXISTS ({USER_CONFLICT.format(ceiling="?1", now="?2")}))
     THEN 'historical' ELSE 'current' END"""
+
+_STATUS = f"""CASE WHEN m.state='active' AND m.kind IN ('episode','experience','insight')
+    AND m.id IN (SELECT memory FROM unsupported) THEN 'historical' ELSE ({_VERSION}) END"""
 
 # Legacy reads infer the same fact dependencies as Memory's citation-overlap migration.
 _LEGACY_DEPENDENCIES = """SELECT DISTINCT ar.memory AS item,f.id AS fact
@@ -241,11 +226,13 @@ _LEGACY_DEPENDENCIES = """SELECT DISTINCT ar.memory AS item,f.id AS fact
     AND f.kind='fact' AND f.state='active' AND f.privacy<=a.privacy"""
 
 
-def _catalog_ctes(db: sqlite3.Connection) -> str:
+def _catalog_ctes(db: sqlite3.Connection, *, inclusion: str = "1") -> str:
+    db.create_function("catalog_explicit_action", 1, _explicit_action, deterministic=True)
+    db.create_function("catalog_supports", 4, catalog_supports, deterministic=True)
     deps = ("SELECT item,fact FROM action_facts" if
             db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='action_facts'").fetchone()
             else _LEGACY_DEPENDENCIES)
-    # Keep only version metadata in the temporal fact set. Source checks apply to its winner.
+    # Rank before source checks. Resolve shared citations once per source, before counts and paging.
     return f"""WITH candidates AS (
         SELECT f.id,f.slot,f.action,f.valid,f.decided,f.seq,f.target FROM memories f
         WHERE f.kind='fact' AND f.state='active' AND f.decided<=?2 AND f.seq>coalesce((
@@ -255,8 +242,25 @@ def _catalog_ctes(db: sqlite3.Connection) -> str:
           SELECT target FROM candidates WHERE action='correct' AND target IS NOT NULL)),
       effective AS (SELECT id FROM ranked WHERE rank=1),
       usable AS (SELECT m.id FROM memories m JOIN effective f ON f.id=m.id
-        WHERE m.action NOT IN ('retract','dispute') AND {_SOURCE_VISIBLE}),
-      deps AS ({deps})"""
+        WHERE m.action NOT IN ('retract','dispute') AND (m.expires IS NULL OR m.expires>?2) AND {_SOURCE_VISIBLE}),
+      deps AS ({deps}),
+      controls AS (
+        SELECT r.evidence,json_group_array(json_array(r.start,r.end,
+            CASE WHEN ({_VERSION})='current' AND {_SOURCE_VISIBLE} AND {_ACTION_VISIBLE} AND ({inclusion})
+                 THEN 1 ELSE 0 END,
+            CASE WHEN m.kind IN ('fact','user') AND m.base IS NOT NULL THEN m.body END)) AS spans
+        FROM memories m CROSS JOIN refs r ON r.memory=m.id
+        WHERE m.privacy<=?1 AND {CONTROLS} AND EXISTS (
+            SELECT 1 FROM refs linked JOIN memories s ON s.id=linked.memory
+            WHERE linked.evidence=r.evidence AND s.kind IN ('episode','experience','insight')
+              AND s.state='active' AND s.privacy<=?1)
+        GROUP BY r.evidence),
+      unsupported AS (
+        SELECT r.memory FROM controls c JOIN evidence e ON e.id=c.evidence
+        JOIN refs r ON r.evidence=c.evidence JOIN memories s ON s.id=r.memory
+        WHERE s.kind IN ('episode','experience','insight') AND s.state='active'
+          AND s.privacy<=?1 AND e.privacy<=?1 AND e.hidden=0
+          AND NOT catalog_supports(e.body,c.spans,r.start,r.end))"""
 
 
 _ACTION_VISIBLE = """(m.kind NOT IN ('active','care') OR (
@@ -305,7 +309,6 @@ def _memories(db: sqlite3.Connection, ceiling: int, resource: str, args: dict[st
     if resource == "fact_versions":
         conditions.extend(["m.kind='fact'", "m.slot=?"])
         params.append(args["slot"])
-    db.create_function("catalog_explicit_action", 1, _explicit_action, deterministic=True)
     ctes = _catalog_ctes(db)
     scope = " FROM memories m WHERE " + " AND ".join(conditions)
     if state in {"current", "historical"}:

@@ -1,13 +1,35 @@
 """Read-only stdio MCP. All four tools request egress-safe data."""
 
 import json
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
+from .lexical import normalize, query_grams
 from .memory import DEFAULT_BUDGET, MAX_RECALL_BUDGET, MIN_RECALL_BUDGET
 from .models import MemoryFailure
 from .prompt import (compact_context, fact_key, is_fact_key, map_markdown, render_fact_markdown,
                      render_recall_markdown, topic_markdown)
 from .service import Client
+
+
+def _current_item(bundle: dict[str, Any], keys: list[str], query: str, rendered: str) -> dict[str, str] | None:
+    """A visible singleton can narrow the host's tool budget. It never grants read access."""
+    if bundle["truncated"] or any(bundle[layer] for layer in ("soul", "active", "care")):
+        return None
+    rows = bundle["memories"] + bundle["user"]
+    if len(rows) != 1:
+        return None
+    row = rows[0]
+    if bundle["memories"] and (not keys or keys != [fact_key(row)]):
+        return None
+    sources = {ref["id"] for ref in row["sources"]}
+    if not sources or any(ref.get("pinned") or ref["id"] not in sources for ref in bundle["evidence"]):
+        return None
+    # Don't include unrendered data or turn an alias-only match into a reason to stop.
+    text = row["text"]
+    body = normalize(text)
+    if text not in rendered or not any(term in body for term in query_grams(query)):
+        return None
+    return {"kind": "fact" if keys else "user", "text": text}
 
 
 def serve_stdio(port: int, token: str, *, compact: bool = False, matched_profiles: bool = False) -> None:
@@ -67,6 +89,9 @@ def serve_stdio(port: int, token: str, *, compact: bool = False, matched_profile
             reply = presentation
         if keys:
             reply["fact_keys"] = keys
+        if compact and matched_profiles and topic is None and not reply.get("truncated"):
+            if item := _current_item(bundle, keys, query, rendered):
+                reply["current_item"] = item
         return CallToolResult(content=[TextContent(type="text", text=rendered)], structured_content=reply)
 
     @server.tool(annotations=read_only, structured_output=False)

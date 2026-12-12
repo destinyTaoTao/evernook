@@ -90,6 +90,11 @@ def _clock(db: sqlite3.Connection, ceiling: int, key: bytes) -> str:
     now = timestamp()
     latest = ""
     for field in ("valid", "expires"):
+        # A pending alternative can suspend or release a preference without a decision.
+        pending = db.execute(f"""SELECT max({field}) FROM memories
+            WHERE kind='user' AND state='pending' AND base IS NOT NULL
+            AND privacy<=? AND {field}>known AND {field}<=?""", (ceiling, now)).fetchone()
+        latest = max(latest, pending[0] or "")
         for tier in (0, 1):
             shadow = ("""AND m.kind='fact' AND EXISTS (SELECT 1 FROM memories p WHERE p.kind=m.kind
                 AND p.slot=m.slot AND p.state='active' AND p.privacy=0)""" if tier > ceiling else "")

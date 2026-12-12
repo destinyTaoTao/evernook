@@ -56,6 +56,117 @@ class MemoryTests(TestCase):
         after = self.memory.context(self.reader, "蓝色纸样盒唯一编号", egress=True)
         self.assertNotIn(original.id, {row["id"] for row in after["evidence"]})
 
+    def test_current_recall_resolves_old_wording_without_granting_the_old_key(self):
+        old = self.evidence("远岚剧团的服装领取点为青台 X13。")
+        first = self.accept(Draft("fact", "stage", old.quote, (old,)))
+        self.accept(Draft("episode", "prior-notes", old.quote, (old,)))
+        new = self.evidence("改为白阁 P62。")
+        current = self.accept(Draft("fact", "stage", new.quote, (new,), action="correct", target=first))
+        query = "远岚剧团 服装领取点"
+        for excluded in (None, old.id, new.id):
+            bundle = self.memory.context(self.reader, query, egress=True, deep=True,
+                                         exclude_evidence=excluded, vector_ids=(first,))
+            self.assertEqual([m["fact_key"] for m in bundle["memories"]],
+                             [] if excluded else ["fact:" + current])
+            self.assertNotIn("X13", encode(bundle))
+            self.assertNotIn(first, encode(bundle))
+        scoped = self.memory.context(self.reader, query, egress=True, topic="事实资料", deep=True)
+        self.assertEqual([m["id"] for m in scoped["memories"]], [current])
+        self.assertNotIn("X13", encode(scoped))
+        self.assertEqual(self.memory.context(self.reader, query, egress=True, topic="共同经历")["memories"], [])
+        self.assertEqual(self.memory.context(self.reader, query, egress=True, topic="事实资料",
+                                             exclude_evidence=old.id)["memories"], [])
+        self.ledger.hide(new.id)
+        self.assertFalse(self.memory.context(self.reader, query, egress=True)["memories"])
+        self.assertNotIn("X13", encode(self.memory.context(self.reader, query, egress=True)))
+        self.assertEqual(self.ledger.read(self.reader, old.id)["text"], old.quote)
+
+    def test_current_recall_keeps_verified_subspans_and_omits_comparisons_from_revision_sources(self):
+        first_part = "北辰赛场的取件柜编号是 NX12。"
+        tag = "展台标签为 AY26。"
+        source = self.evidence(first_part + tag)
+        old = self.accept(Draft("fact", "cabinet", first_part, (source,)))
+        other = EvidenceRef(source.id, len(first_part), len(source.quote), tag)
+        self.accept(Draft("fact", "tag", "已登记标签", (other,)))
+        self.accept(Draft("episode", "tag-notes", tag, (other,)))
+        correction = self.evidence("北辰赛场的取件柜编号从 NX12 改成 BT53。另有一张独立票据 PJ73。")
+        start = correction.quote.index("BT53")
+        new = EvidenceRef(correction.id, start, start + 4, "BT53")
+        self.accept(Draft("fact", "cabinet", "北辰赛场的取件柜编号是 BT53。", (new,), action="change", target=old))
+        result = self.memory.context(self.reader, "北辰赛场 取件柜编号", egress=True, deep=True)
+        self.assertNotIn("NX12", encode(result))
+        self.assertIn("BT53", encode(result))
+        self.assertIn("PJ73", encode(self.memory.context(self.reader, "独立票据", egress=True)))
+        independent = self.memory.context(self.reader, "展台标签", egress=True, deep=True)
+        hit, = independent["evidence"]
+        self.assertEqual((hit["text"], hit["start"], hit["end"]), (tag, other.start, other.end))
+        self.assertIn(tag, [item["text"] for item in independent["memories"]])
+        self.assertEqual(self.ledger.read(self.reader, correction.id)["text"], correction.quote)
+
+    def test_current_recall_never_uses_an_alias_to_grant_a_private_or_receipt_backed_fact(self):
+        local = self.ledger.pair("device", {"recall", "private"})
+        for slot in ("private", "receipt"):
+            origin = self.evidence(f"南星剧院的登记地点 {slot} 为东台 V21。")
+            first = self.accept(Draft("fact", slot, origin.quote, (origin,)))
+            if slot == "private":
+                text = "改为南台 N62。"
+                key = self.ledger.capture(self.writer, Event("s", slot, "user", text, privacy=Privacy.PRIVATE))
+            else:
+                with self.ledger.transaction() as db:
+                    key, text = db.execute("""SELECT e.id,e.body FROM memories m JOIN evidence e ON m.approval=e.id
+                                           WHERE m.id=?""", (first,)).fetchone()
+            update = self.memory.propose(Draft("fact", slot, "替换值", (EvidenceRef(key, 0, len(text), text),),
+                                               action="correct", target=first))
+            self.memory.owner_decide(update, accept=True)
+        for topic in (None, "事实资料"):
+            bundle = self.memory.context(local, "南星剧院 登记地点", topic=topic, egress=True, deep=True)
+            self.assertFalse(bundle["memories"] or bundle["evidence"])
+
+    def test_current_recall_preserves_independent_spans_and_explicit_pins(self):
+        premise = "枣林茶会集合处是石亭 L56。"
+        ticket = "枣林茶会的票根编号 ZC-825。"
+        source = self.evidence(premise + ticket)
+        first = self.accept(Draft("fact", "meeting", premise, (EvidenceRef(source.id, 0, len(premise), premise),)))
+        changed = self.evidence("茶会地点尚未确定。")
+        self.accept(Draft("fact", "meeting", changed.quote, (changed,), action="dispute", target=first))
+        for budget in (1024, 4096):
+            bundle = self.memory.context(self.reader, "枣林茶会 票根编号", egress=True, deep=True, budget=budget)
+            self.assertNotIn("L56", encode(bundle))
+            self.assertLessEqual(len(encode(bundle).encode()), budget)
+            hit, = bundle["evidence"]
+            self.assertEqual((hit["id"], hit["text"], hit["start"], hit["end"]),
+                             (source.id, ticket, len(premise), len(source.quote)))
+        self.assertEqual(self.memory.context(self.reader, "石亭", egress=True)["evidence"], [])
+        self.ledger.pin(self.writer, source.id)
+        pinned, = self.memory.context(self.reader, "石亭", egress=True)["evidence"]
+        self.assertTrue(pinned["pinned"])
+        self.assertEqual(pinned["text"], source.quote)
+
+    def test_current_recall_caps_live_slots_and_sources_after_retiring_versions(self):
+        independent = self.evidence("溪谷合唱团 衣柜号为 V435。")
+        keep = self.accept(Draft("fact", "locker", independent.quote, (independent,)))
+        previous = None
+        for number in range(35):
+            ref = self.evidence(f"溪谷合唱团衣柜号 X{number:03d}。")
+            previous = self.accept(Draft("fact", "retired", ref.quote, (ref,), target=previous,
+                                         action="change" if previous else "assert"))
+        self.accept(Draft("fact", "retired", "作废", (self.evidence("作废"),), target=previous, action="retract"))
+        bundle = self.memory.context(self.reader, "溪谷合唱团衣柜号", deep=True, egress=True)
+        self.assertEqual([i["id"] for i in bundle["memories"]], [keep])
+        self.assertEqual([i["id"] for i in bundle["evidence"]], [independent.id])
+
+    def test_current_recall_keeps_competing_values_out_of_automatic_originals(self):
+        old, new = self.evidence("松溪图集归档后缀用 _R7。"), self.evidence("松溪图集归档后缀用 _P2。")
+        self.accept(Draft("user", "album", old.quote, (old,)))
+        pending = self.memory.propose(Draft("user", "album", new.quote, (new,)))
+        for matched in (True, False):
+            bundle = self.memory.context(self.reader, "松溪图集 归档后缀", matched_profiles=matched, egress=True)
+            self.assertFalse(bundle["user"] or bundle["evidence"])
+        self.memory.owner_decide(pending, accept=False)
+        bundle = self.memory.context(self.reader, "松溪图集 归档后缀", egress=True)
+        self.assertEqual([i["text"] for i in bundle["user"]], [old.quote])
+        self.assertEqual([i["id"] for i in bundle["evidence"]], [old.id])
+
     def test_over_budget_original_returns_traceable_query_excerpt(self):
         label = "青瓷纸样盒的编号是 EVC-721。"
         body = "这部分记录灯光调试。" * 300 + label + "已签收。" * 100
