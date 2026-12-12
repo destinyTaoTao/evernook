@@ -37,3 +37,27 @@ GitHub 活跃度为 12-05 查询快照。各项日期为默认分支最近提交
 在 `8636e0d` 的源码环境，用 Python 3.14 运行 `./.venv/Scripts/python.exe scripts/eval_situated.py`。脚本用独立临时合成账本，逐行输出 `arm` 和 `exact_original`。无模型基线中，普通召回有 3/9 条目标原话进入最终输入，人工补入目标原话的 oracle 为 9/9。九例中包含应该克制的提问和本轮明确改要求的提问，这两个场景都可能适合省略旧记忆。命中计数用于定位输入缺口，产品指标应看回答是否适时采用记忆。 [评测脚本](../scripts/eval_situated.py) · [试用记录](trial.md#自然对话怎样使用记忆2026-12-02-源码实验)
 
 2026-12-05 已用真实 dsh 在隔离账本上完成跨宿主对照。自然排列、转题广播和本轮改口分别核对了模型收到的内容、实际工具调用和最终答案。原生宿主有一次读到了偏好并排对顺序，仍自行添加核对流程。扩大检索范围不能单独解决这个交付问题。真实长期使用的收益仍待验证。[三种场景的结果与复测命令](trial.md#真实-dsh-怎样使用已确认的偏好)
+
+## 对标报告核验（2026-12-13）
+
+以 EverNook `ca07a88` 为核验基点。外部资料能验证各系统如何工作。要判断哪种做法适合这个本机账本，仍需用相同证据、宿主和预算做对照。
+
+- **Mem0。** 2025 论文先检索相似旧记忆，再由模型选择新增、更新、删除或跳过。开源版 v3 的自动提取已改为单次模型调用、只新增，旧记忆用作去重上下文，原有外部图存储也已移除。EverNook 可借鉴写入前找旧事实的思路，先用同主题不同实体、同一事实多次改口和超出最近 12 条窗口的样例，核对能否找对事实槽并保留版本及引文。[论文 §2.1](https://arxiv.org/html/2504.19413v1) · [开源版迁移说明](https://docs.mem0.ai/migration/oss-v2-to-v3) · [写入源码](https://github.com/mem0ai/mem0/blob/cae3d8cda89437863e047a311688d7f44cceef60/mem0/memory/main.py#L881-L1084)
+- **Hermes。** 会话开始时冻结进入系统提示的 `MEMORY.md` 和 `USER.md`，会话中写盘的变更到下次会话才体现在该前缀。Curator 的 14/30 天是技能未使用后标记陈旧、可恢复归档的可配置默认值，默认管理助手创建的技能。EverNook 若试快照，应先确定宿主将记忆放在消息的什么位置，实测缓存读取量，并验证会话中撤回来源后下次请求的可见性。技能闲置天数不能说明一段个人经历已失效。[会话记忆](https://hermesagent.com/docs/user-guide/features/memory) · [Curator](https://hermesagent.com/docs/user-guide/features/curator)
+- **Claude。** 官方发布包 2.1.84 的 `package/cli.js` 确有 Orient、Gather recent signal、Consolidate、Prune and index 四阶段提示。Claude Code 的 auto memory 可积累纠正和偏好，官方文档说明启动时最多读取索引前 200 行，另有大小限制。2.1.84 的实现按字符串长度截断，不能将文档中的 25 KB 直接当成中文的 UTF-8 字节预算。Claude API 的 Memory Tool 则由客户端执行文件操作并负责存储。三者分别能说明如何整理、加载和操作记忆。EverNook 是否放宽事实审批，仍需测量提案数量、误采纳和纠错成本。[版本发布包](https://registry.npmjs.org/@anthropic-ai/claude-code/-/claude-code-2.1.84.tgz) · [Claude Code 记忆](https://code.claude.com/docs/en/memory) · [API Memory Tool](https://platform.claude.com/docs/en/agents-and-tools/tool-use/memory-tool)
+- **Letta 与 Graphiti。** Letta SDK 的常驻记忆块可按字符限长，后台 dreaming 可整理近期对话。若试预合成摘要，先测来源撤回、事实更正后各宿主能否同步失效。Zep 的双时间图有论文依据。Graphiti 将全文、向量、图遍历及重排做成多套配置，RRF 与 MMR 各有配方。可固定候选与字节预算，分别比较当前排序、RRF 和多样性重排带来的正确引文与误召变化。[Letta 记忆块](https://docs.letta.com/v1-sdk/memory/memory-blocks) · [Dreaming](https://docs.letta.com/configuration/memory) · [Zep 论文](https://arxiv.org/html/2501.13956v1) · [Graphiti 检索配置](https://help.getzep.com/v2/graphiti/working-with-data/searching)
+- **GAPMem、Honcho 与跨消息关联。** GAPMem 的适用场景、排除条件、冲突关系只在三个 CUPID 案例上探索。Honcho 区分显式陈述与推理所得。可先用同一偏好的适用、例外及当轮改口构造对照，观察助手能否克制。HippoRAG 2 结合段落、图与 Personalized PageRank。A-MEM 由模型给笔记建链接并更新上下文。两篇都不能证明相邻消息有回复关系。已有短答漏召和转题反例，优先验证宿主能否提供可靠的回复标识，再考虑图扩展。[GAPMem v2](https://arxiv.org/abs/2612.05422v2) · [Honcho 的推理分层](https://honcho.dev/blog/blog/neuromancer-xr) · [HippoRAG 2](https://arxiv.org/abs/2502.14802) · [A-MEM](https://arxiv.org/abs/2502.12110)
+
+LongMemEval 的知识更新、跨会话推理和无据克制可用于设计留出题。应分别记录原话入包、回答正确并引用依据、该省略时是否省略。本次未做同条件竞品或容量压测，无法据此给出行业排名、十万条亚百毫秒或缓存命中率结论。[LongMemEval](https://arxiv.org/abs/2410.10813) · [本项目已有实测](current-architecture.md)
+
+### 对照本地代码后的决定
+
+[既有本机测试](current-architecture.md)用 10,000 条合成原话及 2,000 条情景摘要，经加密 RPC 串行执行 100 次词法查询，p95 为 65.82 ms。另一次[密集修订测试](https://github.com/destinyTaoTao/evernook/issues/329#issuecomment-7655222678)在 2,500 个修订事项上直接调用本机上下文，主线两次 p95 都超过 200 ms。数据形态和调用路径都不同。前者无法保证十万条的延迟，后者也不能代表日常使用。用 `ca07a88` 做的[真实 dsh 固定对照](https://github.com/destinyTaoTao/evernook/issues/329#issuecomment-7653817418)应召回 22/22，答案正确 31/32，仍交付了 1 次 DSML，未过零次门槛。检索、宿主交付和后台更新须分别验证。
+
+| 建议 | 核验与取舍 |
+| --- | --- |
+| 写入前查旧事实 | [原版本选择](https://github.com/destinyTaoTao/evernook/blob/ca07a88f632984a532373f1feffc15ee8896a322/src/evernook/meditation.py#L299-L331)在各分区按最近决定选至多 12 项，其中争议版本只提供 ID、槽位或其别名、争议状态和空正文。[后续修复](https://github.com/destinyTaoTao/evernook/blob/c1296b40773f1f61ed49da757e10d70e81a3fc2e/src/evernook/consolidation.py#L74-L81)先选生效版本再分区，争议版本须仍可修订才能入选。其他现值可以作为背景，进入修订目标还需通过[写入资格检查](https://github.com/destinyTaoTao/evernook/blob/c1296b40773f1f61ed49da757e10d70e81a3fc2e/src/evernook/meditation.py#L324-L335)。漏掉旧项会让模型无法指向该版本，不能断言必然写出重复事实。优先在原来的 12 项内按用户本轮原话补选，保留近期多数位置。用实际请求、待审提案和批准后的版本链验证。[#332](https://github.com/destinyTaoTao/evernook/issues/332) |
+| 扩大自动接纳和观察页审批 | [自动采纳画像](../src/evernook/memory.py)仅限少量整句偏好。后台也可自动保存情景、洞见及符合条件的事项和关怀。事实与经验须确认。可信交互端可用独立的 `confirm` 或 `private_confirm` 凭据，通过 [`proposal.decide`](hosts.md#用户确认) 提交绑定提案的用户确认回执。先统计积压、误采纳与撤回成本。保持 [现行确认要求](requirements.md)，观察页及 MCP 继续只读。宽松匹配可以用于发现候选，不能据此判定用户已同意。 |
+| 本机向量成为标准配置 | [ANN](../src/evernook/vector.py)覆盖四种派生记忆，每分区最多取 12 个标识，不传相似度。画像和原话未纳入。[候选融合](../src/evernook/memory.py)会合并词法与向量重合的 ID，并按时效和热度调整排序，尚无相似度门槛或语义去重。保留可选模型，先用固定样本比较同义提问、精确编号、无关查询和隐私过滤后的收益。 |
+| 回复关联与冻结前缀 | [dsh 同步](../src/evernook/dsh_sync.py)把用户消息和随后完成的助手答复归为一轮。助手追问后的用户短答通常落在下一轮。只靠同轮编号或相邻次序无法区分回复与转题。按需 MCP 返回的资料也未必位于系统前缀。先测实际漏召和缓存读量，再决定是否改捕获契约。 |
+| 优先扩展宿主 | 先以 [#329](https://github.com/destinyTaoTao/evernook/issues/329) 的实际回执验证读侧，另测后台更新。大批修订下的成本由 [#331](https://github.com/destinyTaoTao/evernook/issues/331) 单独测量。桌宠展示不代表已授权主动打扰。宿主写入、主动关怀和更宽审批都需要独立的权限与误用评估。 |
