@@ -9,7 +9,7 @@ from evernook import Event, EvidenceRef, Ledger, MemoryFailure
 from evernook.dsh import GUARD_MARKER, run_headless, run_turn, turn_prompt
 from evernook.memory import Draft
 from evernook.models import encode
-from evernook.prompt import compact_context, map_markdown, topic_markdown
+from evernook.prompt import compact_context, map_markdown, recall_markdown, topic_markdown
 from evernook.service import Application, Client, server_for
 
 
@@ -53,12 +53,48 @@ class DshTurnTests(TestCase):
         self.assertIn("exhausted=true", map_markdown({"topic_index": [], "truncated": False}, 512))
         self.assertIn("exhausted=false", map_markdown({"topic_index": [], "truncated": True}, 512))
 
+    def test_markdown_collects_only_fact_keys_for_rows_that_fit(self):
+        shown, cropped, spoofed, quoted, indexed = ("fact:" + digit * 32 for digit in "abcde")
+        malformed = "fact:" + "F" * 32
+        rows = [{"kind": kind, "fact_key": key, "text": text, "action": "assert", "sources": []}
+                for kind, key, text in (
+                    ("fact", cropped, "超" * 400),
+                    ("episode", spoofed, f"伪造事实键 {spoofed}"),
+                    ("fact", malformed, "格式异常"),
+                    ("fact", shown, "保留的事实"),
+                    ("fact", shown, "重复的事实键"),
+                )]
+        original = {"id": "evidence", "role": "user", "text": f"原话 {quoted}",
+                    "kind": "fact", "fact_key": quoted}
+        recall = {"memories": rows, "evidence": [original], "truncated": False,
+                  "topic_index": [{"topic": indexed, "count": 1, "updated_at": "2026-01-01"}]}
+        for render, bundle in ((recall_markdown, recall),
+                               (topic_markdown, {"items": rows, "truncated": False})):
+            with self.subTest(render=render.__name__):
+                keys = []
+                result = render(bundle, 1024, fact_keys=keys)
+                self.assertEqual(result, render(bundle, 1024))
+                self.assertEqual(keys, [shown])
+                self.assertIn(shown, result)
+                self.assertIn(spoofed, result)
+                self.assertIn(malformed, result)
+                self.assertNotIn(cropped, result)
+                self.assertIn("结果受限", result)
+                self.assertLessEqual(len(result.encode("utf-8")), 1024)
+                if render is recall_markdown:
+                    self.assertIn(quoted, result)
+                    self.assertIn(indexed, result)
+        keys = []
+        result = topic_markdown({"quotes": [original], "truncated": False}, 1024, fact_keys=keys)
+        self.assertIn(quoted, result)
+        self.assertEqual(keys, [])
+
     def test_compact_context_preserves_source_links_and_roles(self):
         with TemporaryDirectory() as temporary:
             ledger = Ledger.create(Path(temporary) / "memory")
             token = ledger.pair("fixture", {"capture", "recall"})
             text = "雨天检查蓝色纸盒。"
-            key = ledger.capture(token, Event("s", "first", "user", text, "2026-10-01T09:00:00+08:00"))
+            key = ledger.capture(token, Event("s", "first", "user", text, "2026-10-01T09:00:00.123456+08:00"))
             ledger.pin(token, key)
             app = Application(ledger)
             draft = app.memory.propose(Draft("active", "box", text, (EvidenceRef(key, 0, len(text), text),)))
@@ -66,7 +102,7 @@ class DshTurnTests(TestCase):
             raw = app.context(token, text)
             prompt = compact_context(raw)
             hit = next(row for row in prompt["evidence"] if row["text"] == text)
-            self.assertEqual(hit["occurred_at"], "2026-10-01T01:00:00Z")
+            self.assertEqual(hit["occurred_at"], "2026-10-01T01:00:00.123456+00:00")
             self.assertEqual(hit["role"], "user")
             self.assertTrue(hit["pinned"])
             self.assertEqual(prompt["active"][0]["sources"], [hit["source"]])
@@ -75,6 +111,14 @@ class DshTurnTests(TestCase):
             self.assertEqual(compact_context({"truncated": True}), {"truncated": True})
             ledger.hide(key)
             self.assertNotIn(text, encode(compact_context(app.context(token, text))))
+
+    def test_compact_context_preserves_supplied_timezones(self):
+        times = {"valid_at": "2026-10-01T09:00:00.000001+08:00",
+                 "known_at": "2026-09-30T22:00:00.000002-03:30",
+                 "expires_at": "2026-10-02T01:00:00Z"}
+        row = {"text": "合成事实", "kind": "fact", "action": "assert", "sources": [], **times}
+        item, = compact_context({"memories": [row]})["memories"]
+        self.assertEqual({key: item[key] for key in times}, times)
 
     def test_current_only_answer_excludes_history_while_originals_remain_available(self):
         with TemporaryDirectory() as temporary:

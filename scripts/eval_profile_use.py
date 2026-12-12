@@ -116,15 +116,20 @@ def seed(root: Path) -> tuple[str, str]:
 def seed_preference(app: Application, port: int) -> tuple[str, str]:
     writer = Client(port, app.ledger.pair("fixture-original-host", {"capture"}))
     approver = Client(port, app.ledger.pair("fixture-approver", {"confirm"}))
-    receipt = writer.call("capture", session="setup", source="preference", role="user", text=ORIGINAL)
-    writer.call("session.end", session="setup")
+    return confirm_preference(app, writer, approver, "exhibit-label-order", ORIGINAL, PROFILE)
+
+
+def confirm_preference(app: Application, writer: Client, approver: Client, slot: str,
+                       original: str, profile: str) -> tuple[str, str]:
+    receipt = writer.call("capture", session=slot, source="preference", role="user", text=original)
+    writer.call("session.end", session=slot)
     source = receipt["id"]
     memory = app.memory.propose(Draft(
-        "user", "exhibit-label-order", PROFILE, (EvidenceRef(source, 0, len(ORIGINAL), ORIGINAL),),
+        "user", slot, profile, (EvidenceRef(source, 0, len(original), original),),
         review_required=True,
     ))
     approval = writer.call(
-        "capture", session="review", source="decision", role="user", text="确认采纳这条画像。",
+        "capture", session="review", source=slot, role="user", text="确认采纳这条画像。",
         proposal=memory, approve=True,
     )
     approver.call("proposal.decide", memory_id=memory, approval_id=approval["id"])

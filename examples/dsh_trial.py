@@ -79,7 +79,8 @@ def chat(root: Path, port: int, entry: Path, *, no_open: bool) -> int:
         {"id": "trial-text-tools", "name": guard.as_posix()},
         {"id": "evernook-recall", "name": "@deepseek-ai/dsh-mcp-client",
          "config": {"serverName": "evernook", "transport": "stdio", "command": str(exe),
-                    "args": ["mcp", "--compact", "--port", str(port), "--token-file", str(read_token)]}},
+                    "args": ["mcp", "--compact", "--matched-profiles", "--port", str(port),
+                             "--token-file", str(read_token)]}},
     ]}]), encoding="utf-8")
     env = {k: os.environ[k] for k in (
         "PATH", "SystemRoot", "WINDIR", "ComSpec", "PATHEXT", "TEMP", "TMP", "APPDATA",

@@ -1,10 +1,12 @@
 """Billable native dsh profile-recall check with isolated, synthetic two-turn sessions."""
 
 import argparse
+from collections import defaultdict
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 from subprocess import TimeoutExpired, run as run_process
 import sys
 from tempfile import TemporaryDirectory
@@ -25,7 +27,19 @@ REPO = Path(__file__).resolve().parents[1]
 GUARD = REPO / "examples" / "dsh_trial_guard.mjs"
 OBSERVER = Path(__file__).resolve().with_name("dsh_profile_observer.mjs")
 OBSERVATION = b"EVERNOOK_NATIVE_OBSERVATION "
-TOOLS = {"mcp__evernook__" + name for name in ("memory_map", "read_topic", "read_fact", "recall")}
+HISTORY_OBSERVATION = b"EVERNOOK_NATIVE_HISTORY "
+RAW_ANSWER_SHA256 = b"EVERNOOK_NATIVE_RAW_ANSWER_SHA256 "
+HISTORY_CALL_ID = re.compile(r"evernook-history-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+HISTORY_STATUSES = {"dispatched", "completed", "invalid_dispatch", "rejected", "unmatched_result", "error", "empty_result"}
+FACT_KEY = re.compile(r"fact:[0-9a-f]{32}")
+TOOL_PREFIX = "mcp__evernook__"
+RECALL = TOOL_PREFIX + "recall"
+READ_FACT = TOOL_PREFIX + "read_fact"
+TOOL_NAMES = {"memory_map", "read_topic", "read_fact", "recall"}
+TOOLS = {TOOL_PREFIX + name for name in TOOL_NAMES}
+TOOL_RESULT_STATUSES = {"completed", "error"}
+TOOL_ERROR_CODES = {"EVERNOOK_TRIAL_TOOLS", "UNKNOWN_TOOL", "ABORTED", "ABORTED_BEFORE_DISPATCH",
+                    "INVALID_TOOL_OUTPUT", "TOOL_EXECUTOR_UNAVAILABLE"}
 EVENT_FIELDS = {
     "tool_call": ("callId", "tool", "input"),
     "tool_result": ("callId", "status", "result"),
@@ -126,33 +140,133 @@ def project_records(records, project, *, tolerate_malformed):
             yield event
 
 
-def dsh_events(stdout, *, tolerate_malformed=False):
-    allowed_call_ids = set()
+def step_position(data):
+    if isinstance(data, dict):
+        turn, step = data.get("turn"), data.get("step")
+        if type(turn) is int and type(step) is int and turn >= 1 and step >= 1:
+            return turn, step
+    return None
+
+
+def dsh_events(stdout, *, tolerate_malformed=False, history=False):
+    step = None
+    position = None
 
     def project(event):
+        nonlocal step, position
         kind = event.get("type")
         if kind == "final":
             return {"type": kind, "sessionId": event.get("sessionId"),
                     "reason": {"kind": (event.get("reason") or {}).get("kind")},
                     "text": event.get("text")}
-        elif kind == "tool_call":
-            if event.get("tool") in TOOLS:
-                call = {key: event[key] for key in EVENT_FIELDS[kind]}
-                allowed_call_ids.add(call["callId"])
-                return {"type": kind, **call}
-            return {"type": "unexpected_tool"}
-        elif kind == "tool_result" and event.get("callId") in allowed_call_ids:
-            if event.get("status") == "completed":
+        if kind == "tool_call":
+            tool = event.get("tool")
+            call_id = event.get("callId")
+            if history and isinstance(tool, str) and tool in TOOLS and (
+                    tool != RECALL or "origin" in event
+                    or isinstance(call_id, str) and call_id.startswith("evernook-history-")):
+                return {"type": "unexpected_tool", "callId": call_id, "tool_shape": "allowlisted", "tool": tool}
+            if isinstance(tool, str) and tool in TOOLS:
                 return {"type": kind, **{key: event[key] for key in EVENT_FIELDS[kind]}}
-            return {"type": kind, "callId": event["callId"], "status": "error"}
-        elif kind == "status" and event.get("phase") == "step_end":
-            usage = event.get("usage", {})
-            return {"type": "step_end", "usage": {
-                key: usage[key] for key in ("inputTokens", "outputTokens") if key in usage}}
+            call = {"type": "unexpected_tool", "callId": event.get("callId"), "tool_shape": "other"}
+            if isinstance(tool, str):
+                if tool in TOOL_NAMES:
+                    call.update(tool_shape="short_name", tool=tool)
+                elif tool.startswith(TOOL_PREFIX):
+                    call["tool_shape"] = "evernook_prefix"
+            return call
+        if kind == "tool_result":
+            status = event.get("status")
+            if not isinstance(status, str) or status not in TOOL_RESULT_STATUSES or (history and "origin" in event):
+                status = "unknown_status"
+            result = {"type": kind, "callId": event.get("callId"), "status": status}
+            if status == "completed" and "result" in event:
+                result["result"] = event["result"]
+            error = event.get("error")
+            if error is not None:
+                code = error.get("code") if isinstance(error, dict) else None
+                result["error_code"] = code if isinstance(code, str) and code in TOOL_ERROR_CODES else "other"
+            return result
+        if kind == "status":
+            if event.get("phase") == "step_start":
+                reported = event.get("step")
+                step = reported if type(reported) is int and reported >= 1 else None
+                position = step_position(event)
+            elif event.get("phase") == "step_end":
+                step = None
+                usage = event.get("usage", {})
+                end = {"type": "step_end", "usage": {
+                    key: usage[key] for key in ("inputTokens", "outputTokens") if key in usage}}
+                if history and position == step_position(event):
+                    end["_history_position"] = position
+                position = None
+                return end
         return None
 
-    yield from project_records((line for line in stdout.splitlines() if line.startswith(b"{")),
-                               project, tolerate_malformed=tolerate_malformed)
+    records = []
+    calls_by_id = defaultdict(list)
+    results_by_id = defaultdict(list)
+    call_index = 0
+    malformed = None
+    lines = (line for line in stdout.splitlines() if line.startswith(b"{"))
+    try:
+        for event in project_records(lines, project, tolerate_malformed=tolerate_malformed):
+            kind = event["type"]
+            call_id = event.get("callId")
+            key = (step, call_id) if isinstance(call_id, str) and call_id else None
+            ordinal = None
+            if kind in {"tool_call", "unexpected_tool"}:
+                call_index += 1
+                ordinal = call_index
+                if key is not None:
+                    calls_by_id[key].append(len(records))
+            elif kind == "tool_result" and key is not None:
+                results_by_id[key].append(len(records))
+            records.append((event, step, key, ordinal))
+    except PROTOCOL_ERRORS as exc:
+        # Keep diagnostics from the complete prefix before reporting a malformed line.
+        malformed = exc
+
+    completed_results = set()
+    for position, (event, event_step, key, ordinal) in enumerate(records):
+        kind = event["type"]
+        if kind in {"tool_call", "unexpected_tool"}:
+            matches = results_by_id.get(key, ())
+            receipt = records[matches[0]][0] if len(matches) == 1 and len(calls_by_id[key]) == 1 else None
+            if (kind == "tool_call" and receipt is not None and matches[0] > position
+                    and receipt["status"] == "completed" and "result" in receipt and "error_code" not in receipt):
+                completed_results.add(matches[0])
+                yield event
+                continue
+            diagnostic = {
+                "type": "tool_failure" if kind == "tool_call" else kind,
+                "step": event_step, "call_index": ordinal, "tool_shape": event.get("tool_shape", "allowlisted"),
+                "status": "ambiguous_result" if matches else "missing_result",
+            }
+            if "tool" in event:
+                diagnostic["tool"] = event["tool"]
+            if receipt is not None:
+                diagnostic["status"] = receipt["status"]
+                if "error_code" in receipt:
+                    diagnostic["error_code"] = receipt["error_code"]
+                if matches[0] < position:
+                    diagnostic["result_order"] = "before_call"
+                if receipt["status"] == "completed" and "result" not in receipt:
+                    diagnostic["result_payload_missing"] = True
+            yield diagnostic
+        elif kind == "tool_result":
+            if position in completed_results:
+                yield event
+            elif key not in calls_by_id:
+                diagnostic = {"type": "tool_failure", "step": event_step, "call_index": None,
+                              "tool_shape": "unmatched_result", "status": event["status"]}
+                if "error_code" in event:
+                    diagnostic["error_code"] = event["error_code"]
+                yield diagnostic
+        else:
+            yield event
+    if malformed is not None:
+        raise malformed
 
 
 def tool_observations(stderr, *, tolerate_malformed=False):
@@ -162,6 +276,64 @@ def tool_observations(stderr, *, tolerate_malformed=False):
 
     records = (line[len(OBSERVATION):] for line in stderr.splitlines() if line.startswith(OBSERVATION))
     yield from project_records(records, project, tolerate_malformed=tolerate_malformed)
+
+
+def history_events(events, stderr, session):
+    """Place the separate host execution between the matching native model steps."""
+    boundaries = [(index, event.pop("_history_position", None)) for index, event in enumerate(events)
+                  if event["type"] == "step_end"]
+    markers = []
+    for line in stderr.splitlines():
+        if line.startswith(HISTORY_OBSERVATION):
+            try:
+                marker = json.loads(line[len(HISTORY_OBSERVATION):])
+                if marker["sessionId"] != session or marker["status"] not in HISTORY_STATUSES:
+                    raise ValueError
+            except PROTOCOL_ERRORS:
+                marker = {"status": "invalid_marker"}
+            markers.append(marker)
+
+    def failure(status):
+        return [*events, {"type": "tool_failure", "origin": "host", "tool": READ_FACT, "status": status}]
+
+    statuses = [marker["status"] for marker in markers]
+    if not statuses:
+        return failure("missing_dispatch")
+    if statuses == ["dispatched"]:
+        return failure("missing_result")
+    if statuses != ["dispatched", "completed"]:
+        return failure(next((status for status in statuses if status not in {"dispatched", "completed"}),
+                            "invalid_order"))
+
+    dispatch, receipt = markers
+    position = step_position(dispatch.get("after"))
+    call_id, lookup_id, args, body = (receipt.get(key) for key in ("callId", "lookupId", "input", "result"))
+    slot = args.get("slot") if isinstance(args, dict) else None
+    if (position is None or position != step_position(receipt.get("after"))
+            or not isinstance(call_id, str) or not HISTORY_CALL_ID.fullmatch(call_id)
+            or not isinstance(lookup_id, str) or not lookup_id or lookup_id == call_id
+            or not isinstance(slot, str) or not FACT_KEY.fullmatch(slot)
+            or args.keys() != {"slot", "previous", "include_quotes"} or args["previous"] is not True
+            or args["include_quotes"] is not True or not isinstance(body, str) or not body.strip()):
+        return failure("invalid_marker")
+    matching = [i for i, (_, step) in enumerate(boundaries) if step == position]
+    if len(matching) != 1 or matching[0] + 1 == len(boundaries):
+        return failure("invalid_step_boundary")
+    i = matching[0]
+    end, _ = boundaries[i]
+    next_end, next_position = boundaries[i + 1]
+    start = boundaries[i - 1][0] + 1 if i else 0
+    if next_position != (position[0], position[1] + 1) or any(
+            event["type"] in {"tool_call", "tool_result"} for event in events[end + 1:next_end]):
+        return failure("invalid_step_boundary")
+    recalled = [event for event in events[start:end] if event.get("callId") == lookup_id]
+    if ([event["type"] for event in recalled] != ["tool_call", "tool_result"] or recalled[0]["tool"] != RECALL
+            or not isinstance(recalled[1]["result"], str) or slot not in recalled[1]["result"]):
+        return failure("unmatched_lookup")
+    return [*events[:end + 1],
+            {"type": "tool_call", "origin": "host", "tool": READ_FACT, "callId": call_id, "input": args},
+            {"type": "tool_result", "origin": "host", "callId": call_id, "status": "completed", "result": body},
+            *events[end + 1:]]
 
 
 def turn(entry, root, patch, env, prompt, case, attempt, phase, log, session=None):
@@ -181,6 +353,8 @@ def turn(entry, root, patch, env, prompt, case, attempt, phase, log, session=Non
         stdout, stderr, returncode = run.stdout, run.stderr, run.returncode
     elapsed = round(perf_counter() - start, 2)
     process = {"type": "process", "seconds": elapsed, "exit_code": returncode}
+    if b"EVERNOOK_NATIVE_DSML" in stderr.splitlines():
+        process["raw_dsml"] = True
     timed_out = returncode is None
     if timed_out:
         process["timed_out"] = True
@@ -190,11 +364,19 @@ def turn(entry, root, patch, env, prompt, case, attempt, phase, log, session=Non
     selected = []
     observed = []
     malformed = False
+    history = env.get("EVERNOOK_OBSERVER_ACCESS") == "history"
     try:
         observed.extend(tool_observations(stderr, tolerate_malformed=timed_out))
-        selected.extend(dsh_events(stdout, tolerate_malformed=timed_out))
+        selected.extend(dsh_events(stdout, tolerate_malformed=timed_out, history=history))
     except PROTOCOL_ERRORS:
         malformed = True
+    if history:
+        selected = history_events(selected, stderr, session)
+        if (phase == "followup" and returncode == 0 and not malformed and env.get("EVERNOOK_OBSERVER_OFFLINE") != "1"
+                and any(row["type"] == "tool_result" and row.get("origin") == "host" for row in selected)):
+            hashes = [line[len(RAW_ANSWER_SHA256):] for line in stderr.splitlines() if line.startswith(RAW_ANSWER_SHA256)]
+            if len(hashes) == 1 and re.fullmatch(rb"[0-9a-f]{64}", hashes[0]):
+                process["raw_answer_sha256"] = hashes[0].decode("ascii")
     for event in [*observed, *selected]:
         log.write(json.dumps({"case": case, "attempt": attempt, "phase": phase, **event}, ensure_ascii=False) + "\n")
     log.write(json.dumps({"case": case, "attempt": attempt, "phase": phase, **process}, ensure_ascii=False) + "\n")
@@ -207,10 +389,7 @@ def turn(entry, root, patch, env, prompt, case, attempt, phase, log, session=Non
         raise RuntimeError(f"Guard and tool availability were not confirmed for {case}/{phase}")
     if any(row["type"] == "unexpected_tool" for row in selected):
         raise RuntimeError(f"Tool outside the allowlist attempted for {case}/{phase}")
-    call_ids = {row["callId"] for row in selected if row["type"] == "tool_call"}
-    completed_ids = {row["callId"] for row in selected
-                     if row["type"] == "tool_result" and row["status"] == "completed"}
-    if call_ids != completed_ids:
+    if any(row["type"] == "tool_failure" for row in selected):
         raise RuntimeError(f"EverNook tool call did not complete for {case}/{phase}")
     if returncode or not selected or selected[-1]["type"] != "final" or (
             selected[-1]["reason"] or {}).get("kind") != "completed":
@@ -222,18 +401,51 @@ def turn(entry, root, patch, env, prompt, case, attempt, phase, log, session=Non
     return selected[-1], selected
 
 
-def run_case(entry, root, setup, recall, env, probe, attempt, log):
-    name = probe.name
+def prepare_host(root, guard_path, port, token_file, *, preflight_only, matched_profiles):
+    options = ["--matched-profiles"] if matched_profiles else []
+    setup = root / "setup.json"
+    recall = root / "recall.json"
+    guard = {"id": "trial-guard", "name": guard_path.as_posix()}
+    observer = {"id": "profile-observer", "name": OBSERVER.as_posix()}
+    setup.write_text(json.dumps([{"insert": [guard, observer]}]), encoding="utf-8")
+    recall.write_text(json.dumps([{"insert": [guard, {
+        "id": "memory", "name": "@deepseek-ai/dsh-mcp-client",
+        "config": {"serverName": "evernook", "transport": "stdio", "command": sys.executable,
+                   "failOnStartupError": True,
+                   "args": ["-B", "-m", "evernook.cli", "mcp", "--compact", *options, "--port", str(port),
+                            "--token-file", str(token_file)]},
+    }, observer]}]), encoding="utf-8")
+    env = {key: os.environ[key] for key in (
+        "PATH", "SystemRoot", "WINDIR", "ComSpec", "PATHEXT") if key in os.environ}
+    env.update({key: str(root) for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP")})
+    env["PYTHONPATH"] = str(Path(evernook.__file__).resolve().parents[1])
+    if preflight_only:
+        env.update(EVERNOOK_OBSERVER_OFFLINE="1", DEEPSEEK_API_KEY="offline-fixture",
+                   DEEPSEEK_BASE_URL="http://127.0.0.1:1")
+    else:
+        env["DEEPSEEK_API_KEY"] = os.environ["DEEPSEEK_API_KEY"]
+    return setup, recall, env
+
+
+def session(entry, root, setup, recall, env, name, attempt, log, prefix, question, *,
+            targeted, browse=False, history=False):
     env["DSH_HOME"] = str(root / f"{name}-{attempt}")
-    env["EVERNOOK_OBSERVER_RECALL"] = "0"
-    first, first_events = turn(entry, root, setup, env, SETUP, name, attempt, "setup", log)
+    env["EVERNOOK_OBSERVER_ACCESS"] = "setup"
+    first, first_events = turn(entry, root, setup, env, prefix, name, attempt, "setup", log)
     if (any(event["type"] in {"tool_call", "tool_result"} for event in first_events)
             or any(cue in first["text"] for cue in ("展签", "字数", "排序", "评分", "清单"))):
         raise RuntimeError(f"Unexpected setup response for {name}")
-    env["EVERNOOK_OBSERVER_RECALL"] = "1"
-    final, events = turn(entry, root, recall, env, probe.question, name, attempt, "followup", log, first["sessionId"])
+    env["EVERNOOK_OBSERVER_ACCESS"] = "browse" if browse else "history" if history else "targeted" if targeted else "all"
+    final, events = turn(entry, root, recall, env, question, name, attempt, "followup", log, first["sessionId"])
     if final["sessionId"] != first["sessionId"]:
         raise RuntimeError(f"Follow-up did not resume the setup session for {name}")
+    return final, events
+
+
+def run_case(entry, root, setup, recall, env, probe, attempt, log, *, targeted):
+    name = probe.name
+    final, events = session(entry, root, setup, recall, env, name, attempt, log, SETUP, probe.question,
+                            targeted=targeted)
     calls = {event["callId"]: event["tool"] for event in events if event["type"] == "tool_call"}
     results = [event.get("result", "") for event in events if event["type"] == "tool_result"
                and event.get("status") == "completed" and event["callId"] in calls]
@@ -259,32 +471,16 @@ def run(entry, root, log, *, guard_path, preflight_only, plan):
         if not any(item["id"] == source and item["text"] == eval_profile_use.ORIGINAL for item in bundle["evidence"]):
             raise RuntimeError("Fixture recall did not return the full original evidence")
 
-        setup = root / "setup.json"
-        recall = root / "recall.json"
-        guard = {"id": "trial-guard", "name": guard_path.as_posix()}
-        observer = {"id": "profile-observer", "name": OBSERVER.as_posix()}
-        setup.write_text(json.dumps([{"insert": [guard, observer]}]), encoding="utf-8")
-        recall.write_text(json.dumps([{"insert": [guard, {
-            "id": "memory", "name": "@deepseek-ai/dsh-mcp-client",
-            "config": {"serverName": "evernook", "transport": "stdio", "command": sys.executable,
-                       "failOnStartupError": True,
-                       "args": ["-B", "-m", "evernook.cli", "mcp", "--compact", "--port", str(port),
-                                "--token-file", str(token_file)]},
-        }, observer]}]), encoding="utf-8")
-        env = {key: os.environ[key] for key in (
-            "PATH", "SystemRoot", "WINDIR", "ComSpec", "PATHEXT") if key in os.environ}
-        env.update({key: str(root) for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP")})
-        env["PYTHONPATH"] = str(Path(evernook.__file__).resolve().parents[1])
-        if preflight_only:
-            env.update(EVERNOOK_OBSERVER_OFFLINE="1", DEEPSEEK_API_KEY="offline-fixture",
-                       DEEPSEEK_BASE_URL="http://127.0.0.1:1")
-        else:
-            env["DEEPSEEK_API_KEY"] = os.environ["DEEPSEEK_API_KEY"]
+        # A historical --guard export uses the four-tool profile from before isolation.
+        targeted = guard_path == GUARD
+        setup, recall, env = prepare_host(root, guard_path, port, token_file, preflight_only=preflight_only,
+                                          matched_profiles=targeted)
         failed = False
         for probe, repeats in plan:
             for attempt in range(1, repeats + 1):
                 try:
-                    row = {"type": "sample", **run_case(entry, root, setup, recall, env, probe, attempt, log)}
+                    row = {"type": "sample", **run_case(entry, root, setup, recall, env, probe, attempt, log,
+                                                         targeted=targeted)}
                 except RuntimeError as exc:
                     failed = True
                     row = {"type": "sample", "case": probe.name, "attempt": attempt, "error": str(exc)}

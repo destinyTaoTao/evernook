@@ -38,12 +38,15 @@ class Application:
 
     def context(self, token: str, query: str, *, budget: int = DEFAULT_BUDGET, deep: bool = False,
                 egress: bool = True, remote_embedding: bool = False,
-                exclude_evidence: str | None = None, topic: str | None = None) -> dict[str, Any]:
+                exclude_evidence: str | None = None, topic: str | None = None,
+                matched_profiles: bool = False) -> dict[str, Any]:
         bounded_text(query, 4096, empty=True)
         if type(egress) is not bool or (egress and credential_signal(query)):
             raise MemoryFailure("unsafe_query")
         if type(remote_embedding) is not bool or (remote_embedding and not egress):
             raise MemoryFailure("invalid_remote_embedding")
+        if type(matched_profiles) is not bool:
+            raise MemoryFailure("invalid_matched_profiles")
         if exclude_evidence is not None:
             identifier(exclude_evidence)
         with self.ledger.transaction() as db:
@@ -57,7 +60,7 @@ class Application:
                                           allow_remote=remote_embedding)
                       if not credential_signal(query) else [])
         return self.memory.context(token, query, budget=budget, deep=deep, vector_ids=vector_ids, egress=egress,
-                                   exclude_evidence=exclude_evidence, topic=topic)
+                                   exclude_evidence=exclude_evidence, topic=topic, matched_profiles=matched_profiles)
 
     def _read_ceiling(self, db: sqlite3.Connection, token: str, budget: int, egress: bool) -> int:
         _, scopes = self.ledger.authorize(db, token, "recall")

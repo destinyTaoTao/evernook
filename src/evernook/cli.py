@@ -77,6 +77,7 @@ def _parser() -> argparse.ArgumentParser:
     mcp = commands.add_parser("mcp")
     mcp.add_argument("--port", type=int, default=8764)
     mcp.add_argument("--compact", action="store_true", help="Use turn-local source labels for model input")
+    mcp.add_argument("--matched-profiles", action="store_true", help="Return only query-matched profiles in general recall")
     mcp.add_argument("--token-file", type=Path, help="Read the paired token from a trusted local file")
     return parser
 
@@ -150,7 +151,7 @@ def _run(args: argparse.Namespace) -> Any:
     if command == "mcp":
         from .mcp_server import serve_stdio
         token = args.token_file.read_text(encoding="utf-8-sig").strip() if args.token_file else _token()
-        serve_stdio(args.port, token, compact=args.compact)
+        serve_stdio(args.port, token, compact=args.compact, matched_profiles=args.matched_profiles)
         return None
     root: Path = args.root.absolute()
     if command == "init":

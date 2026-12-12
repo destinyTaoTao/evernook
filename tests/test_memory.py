@@ -188,6 +188,126 @@ class MemoryTests(TestCase):
         self.memory.decide(self.confirm, key, self.evidence("改用详细回答", proposal=key).id)
         self.assertEqual(self.memory.context(self.reader, "")["user"][0]["text"], second.quote)
 
+    def test_matched_profiles_keeps_fts_and_contiguous_han_pairs(self):
+        direct = self.evidence("清洗刷具宜换温水")
+        related = self.evidence("底漆宜薄涂")
+        scattered = self.evidence("底色及面漆要一致")
+        unrelated = self.evidence("仅在晴日晒纸")
+        direct_id = self.accept(Draft("user", "brush", direct.quote, (direct,)))
+        related_id = self.accept(Draft("user", "primer", related.quote, (related,)))
+        scattered_id = self.accept(Draft("user", "paint", scattered.quote, (scattered,)))
+        unrelated_id = self.accept(Draft("user", "paper", unrelated.quote, (unrelated,)))
+
+        query = "怎样涂刷底漆 怎么清洗刷具"
+        standard = self.memory.context(self.reader, query)
+        filtered = self.memory.context(self.reader, query, matched_profiles=True)
+        self.assertEqual([row["id"] for row in filtered.pop("user")], [direct_id, related_id])
+        self.assertCountEqual([row["id"] for row in standard.pop("user")],
+                              [direct_id, related_id, scattered_id, unrelated_id])
+        self.assertIn(direct.id, {row["id"] for row in filtered["evidence"]})
+        self.assertEqual(filtered, standard)
+        for unrelated_query in ("", "风", "玄武岩"):
+            with self.subTest(query=unrelated_query):
+                result = self.memory.context(self.reader, unrelated_query, matched_profiles=True)
+                self.assertEqual(result["user"], [])
+
+        topic = self.memory.context(self.reader, "", topic="沟通偏好")
+        self.assertCountEqual([row["id"] for row in topic["memories"]],
+                              [direct_id, related_id, scattered_id, unrelated_id])
+        self.assertEqual(self.memory.context(self.reader, "", topic="沟通偏好", matched_profiles=True), topic)
+        with self.assertRaisesRegex(MemoryFailure, "invalid_matched_profiles"):
+            self.memory.context(self.reader, query, matched_profiles=1)
+        self.ledger.hide(related.id)
+        self.assertEqual(self.memory.context(self.reader, "底漆", matched_profiles=True)["user"], [])
+
+    def test_matched_profiles_use_bounded_ordered_han_pairs_as_a_fallback(self):
+        single_skip = self.evidence("空气调节宜先通风")
+        double_skip = self.evidence("计算机科学资料按主题收纳")
+        reverse = self.evidence("科计资料另记")
+        too_far = self.evidence("计及其余科目")
+        punctuation = self.evidence("计、算机科目分开")
+        for key, source in (("reverse", reverse), ("too-far", too_far), ("punctuation", punctuation)):
+            self.accept(Draft("user", key, source.quote, (source,)))
+        single_id = self.accept(Draft("user", "air", single_skip.quote, (single_skip,)))
+        double_id = self.accept(Draft("user", "computing", double_skip.quote, (double_skip,)))
+
+        for query, expected in (("空调", single_id), ("怎样查找计科", double_id), ("计科", double_id)):
+            with self.subTest(query=query):
+                bundle = self.memory.context(self.reader, query, matched_profiles=True)
+                self.assertEqual([row["id"] for row in bundle["user"]], [expected])
+                self.assertEqual(bundle["evidence"], [])
+
+        abbreviation = self.evidence("计科另看目录")
+        abbreviation_id = self.accept(Draft("user", "abbreviation", abbreviation.quote, (abbreviation,)))
+        for query in ("计科", "怎样查找计科"):
+            with self.subTest(query=query):
+                bundle = self.memory.context(self.reader, query, matched_profiles=True)
+                self.assertEqual([row["id"] for row in bundle["user"]], [abbreviation_id])
+
+        self.ledger.hide(double_skip.id)
+        self.ledger.hide(punctuation.id)
+        bundle = self.memory.context(self.reader, "计算机科学", matched_profiles=True)
+        self.assertEqual([row["id"] for row in bundle["user"]], [abbreviation_id])
+
+    def test_matched_profile_backfill_respects_source_visibility_and_exclusion(self):
+        for term in ("底漆", "底层漆"):
+            with self.subTest(term=term):
+                withdrawn = self.evidence(f"{term}另记调色时间")
+                excluded = self.evidence(f"{term}按色号记录")
+                self.accept(Draft("user", "primer-time", withdrawn.quote, (withdrawn,)))
+                self.accept(Draft("user", "primer-number", excluded.quote, (excluded,)))
+                query = "怎样涂刷底漆"
+                self.assertEqual(len(self.memory.context(self.reader, query, matched_profiles=True)["user"]), 2)
+                self.ledger.hide(withdrawn.id)
+                bundle = self.memory.context(self.reader, query, matched_profiles=True, exclude_evidence=excluded.id)
+                self.assertEqual(bundle["user"], [])
+
+    def test_two_distinct_abbreviations_survive_a_competing_direct_match(self):
+        for key, text in (("tools", "空调和电扇分别贴条码"), ("other", "仓库雨伞按架摆放")):
+            source = self.evidence(text)
+            self.accept(Draft("user", key, text, (source,)))
+        result = self.memory.context(self.reader, "仓库 空气调节 电风扇", matched_profiles=True)
+        self.assertEqual([row["text"] for row in result["user"]], ["仓库雨伞按架摆放", "空调和电扇分别贴条码"])
+
+    def test_profile_selection_uses_object_support_before_packing_profiles_and_originals(self):
+        primary = self.evidence("胶片冲洗记录的格式为横版")
+        other = self.evidence("我保存邮票时格式为竖版，票据 VQ907")
+        independent = self.evidence("备忘录的格式随意")
+        first = self.accept(Draft("user", "film", primary.quote, (primary,)))
+        second = self.accept(Draft("user", "stamps", "邮票格式为竖版", (other,)))
+        for query in ("胶片冲洗 格式", "胶片冲洗记录格式要求", "胶片冲洗 格式 原话"):
+            with self.subTest(query=query):
+                result = self.memory.context(self.reader, query, matched_profiles=True, deep=True)
+                self.assertEqual([row["id"] for row in result["user"]], [first])
+                self.assertNotIn(other.id, {row["id"] for row in result["evidence"]})
+        for query in ("胶片冲洗 格式", "胶片冲洗和邮票 格式", "邮票、胶片冲洗 格式"):
+            result = self.memory.context(self.reader, query, matched_profiles=True)
+            ids = {row["id"] for row in result["evidence"]}
+            self.assertIn(independent.id, ids)
+            self.assertIn(primary.id, ids)
+            if "邮票" in query:
+                self.assertEqual({row["id"] for row in result["user"]}, {first, second})
+                self.assertIn(other.id, ids)
+        standard = self.memory.context(self.reader, "胶片冲洗 格式")
+        self.assertIn(other.id, {row["id"] for row in standard["evidence"]})
+        self.assertIn(second, {row["id"] for row in standard["user"]})
+        by_number = self.memory.context(self.reader, "胶片冲洗 格式 VQ907", matched_profiles=True)
+        self.assertIn(other.id, {row["id"] for row in by_number["evidence"]})
+        self.assertNotIn(second, {row["id"] for row in by_number["user"]})
+
+    def test_weak_overlaps_do_not_suppress_an_independent_object_or_shared_evidence(self):
+        shared = self.evidence("剧场票根按年份保存，车票另放")
+        project = self.evidence("我的 Cobalt 笔记用纸质记录")
+        for slot, text, source in (("stage", "剧场票根按年份保存", shared),
+                                   ("train", "车票按年份分类", shared),
+                                   ("notes", project.quote, project)):
+            self.accept(Draft("user", slot, text, (source,)))
+        bundle = self.memory.context(self.reader, "剧场票根 年份 Cobalt", matched_profiles=True)
+        self.assertEqual({row["slot"] for row in bundle["user"]}, {"stage", "notes"})
+        self.assertIn(shared.id, {row["id"] for row in bundle["evidence"]})
+        both = self.memory.context(self.reader, "剧场票根与车票", matched_profiles=True)
+        self.assertEqual({row["slot"] for row in both["user"]}, {"stage", "train"})
+
     def test_private_proposal_requires_dedicated_scope_or_local_owner(self):
         from evernook import Privacy
         private_text = "本地偏好详情"
@@ -205,6 +325,13 @@ class MemoryTests(TestCase):
         self.assertEqual(self.memory.context(self.reader, private_text)["user"], [])
         local = self.ledger.pair("local", {"recall", "private"})
         self.assertEqual(self.memory.context(local, private_text)["user"][0]["text"], private_text)
+        for query in ("讲讲偏好", "讲讲本偏"):
+            with self.subTest(query=query):
+                for reader, egress in ((self.reader, False), (local, True)):
+                    filtered = self.memory.context(reader, query, matched_profiles=True, egress=egress)
+                    self.assertEqual(filtered["user"], [])
+                filtered = self.memory.context(local, query, matched_profiles=True)
+                self.assertEqual([row["text"] for row in filtered["user"]], [private_text])
 
     def test_automatic_view_refresh_preserves_pending_local_edit(self):
         path = self.memory.export_views(automatic=True)["SOUL"]
