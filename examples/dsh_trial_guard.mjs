@@ -1,17 +1,314 @@
-export const name = "evernook-trial-tools";
-export const inject = ["tools"];
+import { randomUUID } from "node:crypto";
 
-const allowed = new Set([
-  "mcp__evernook__memory_map",
-  "mcp__evernook__read_topic",
-  "mcp__evernook__read_fact",
-  "mcp__evernook__recall",
-]);
+export const name = "evernook-trial-tools";
+export const inject = ["tools", "agents", "llm"];
+
+const recall = "mcp__evernook__recall";
+const fact = "mcp__evernook__read_fact";
+const topic = "mcp__evernook__read_topic";
+const browseTools = ["mcp__evernook__memory_map", topic];
+const denialCode = "EVERNOOK_TRIAL_TOOLS";
+const denied = {
+  reason: "This memory trial only enables EverNook read tools permitted for the current turn.",
+  code: denialCode,
+  info: { name: "Error", code: denialCode },
+};
+
+function request(turn, browsing = false, multiple = false) {
+  return { turn, browsing, multiple, keys: new Set(), empty: new Set(), pending: new Set(), stopped: false };
+}
+
+function hostHistory(state) {
+  return state.history && state.keys.size === 1 && !state.pending.size;
+}
+
+function permissions(state) {
+  // Close model tools before dsh assembles the next request. Only the
+  // separately admitted host execution may temporarily resolve read_fact.
+  if (hostHistory(state)) return state.hostCall ? [fact] : [];
+  const names = state.browsing ? [...browseTools] : [];
+  if (!state.stopped) names.push(recall);
+  if (state.keys.size) names.push(fact);
+  return names;
+}
+
+// Narrow only an explicit request for a single fact's history. Merely seeing
+// a fact in a receipt (or a tool name in a quote) is not a request to trace it.
+function requestsHistory(text) {
+  const history = /上(?:一)?版|旧版|(?:变更|修改|更改|调整|更新|改动)前|原先|之前|以前|\bprevious\b/iu.exec(text);
+  if (!history || !/事实键|\bread_fact\b|追溯|(?:查|读|找).*?(?:上一版|旧版本)/iu.test(text)) return false;
+  const subject = text.slice(0, history.index).replace(/事实键\s*[和与及]/gu, "");
+  return !/[和与及]/u.test(subject)
+    && !/分别|各自|多个|多条|两个|两条|对比|比较|还要查|再查|另查|不要|不用|无需|翻译|截至|早于|更早|valid_at|known_at|previous\s*=\s*false/iu.test(text);
+}
+
+function queryId(args) {
+  return JSON.stringify([args.topic ?? null, args.deep === true, args.query.normalize("NFKC").trim().replace(/\s+/gu, " ")]);
+}
+
+// After the last tool is removed, DeepSeek may return a literal call as text.
+// Recognize only a standalone envelope. Never use its arguments as evidence.
+function isCallText(text) {
+  const normalized = text.trim().replaceAll("｜", "|");
+  const start = "<||DSML|| calls>";
+  const end = "</||DSML|| calls>";
+  if (!normalized.startsWith(start) || !normalized.endsWith(end)) return false;
+  const calls = normalized.slice(start.length, -end.length).split("</||DSML|| invoke>");
+  if (calls.pop().trim() || !calls.length) return false;
+  return calls.every(call => {
+    const tag = call.trim();
+    const opening = [recall, fact, ...browseTools].map(name => '<||DSML|| invoke name="' + name + '">')
+      .find(prefix => tag.startsWith(prefix));
+    if (!opening) return false;
+    const fields = tag.slice(opening.length).split("</||DSML|| parameter>");
+    return !fields.pop().trim() && fields.every(field =>
+      /^\s*<\|\|DSML\|\| parameter name="[^"<>]+"(?: string="(?:true|false)")?>[^<]*$/u.test(field));
+  });
+}
+
+function historyAnswer(args, history) {
+  // Only the MCP projection of the host's completed read can supply an
+  // answer. Never parse rendered Markdown, user messages or model text.
+  if (!args.previous || !args.include_quotes || history?.slot !== args.slot
+    || typeof history.fact_key !== "string" || !/^fact:[a-f0-9]{32}$/u.test(history.fact_key)
+    || history.fact_key === args.slot || !Array.isArray(history.quotes) || !history.quotes.length) return;
+  const usable = text => typeof text === "string" && text.trim()
+    && !/[|｜]{2}DSML[|｜]{2}|mcp__evernook__|fact:[a-f0-9]{32}/u.test(text);
+  if (!usable(history.text) || !history.quotes.every(quote =>
+    typeof quote?.id === "string" && /^[a-f0-9]{32}$/u.test(quote.id)
+    && ["user", "assistant", "tool"].includes(quote.role) && usable(quote.text)
+    && Number.isSafeInteger(quote.start) && quote.start >= 0
+    && Number.isSafeInteger(quote.end) && quote.end > quote.start)) return;
+  return ["旧版：" + history.text, ...history.quotes.map(quote => "原话：" + JSON.stringify(quote.text))].join("\n");
+}
+
+function userText(message) {
+  const block = message?.content?.[0];
+  return message?.content?.length === 1 && block?.type === "text" && typeof block.text === "string"
+    ? block.text.trim() : "";
+}
+
+function clarificationContext(messages, messageId) {
+  if (!Array.isArray(messages) || messageId === undefined) return;
+  const [previous, current] = messages.filter(message => message?.role === "user" && message.source?.kind === "user").slice(-2);
+  if (current?.id !== messageId) return;
+  const before = userText(previous);
+  const question = userText(current);
+  const undecided = /(?:还|尚)(?:没(?:有)?|未)(?:决定|确定|定|选)/u.exec(before);
+  if (!undecided
+    || /选(?:了|定|好(?:了|的))|就选|改选|定了|决定了/u.test(before.slice(undecided.index + undecided[0].length))
+    || !/^(?:[^，,。！？!?\n]+[，,]\s*)?(?:这|那)(?:一)?[个项条份场件家种位本部笔台封次][^。！？!?\n]+[？?]$/u.test(question)
+    || /翻译|译成|换(?:个|一)?话题|改问|另(?:一个|一件)|两[个项条份场件家种位本部笔台封次]|各自|分别|都(?:要|问|说)|前者|后者|选(?:了|定)|就选|改选/u.test(question)) return;
+  return { before, question };
+}
+
+function clarifyAnswer(text, { before, question }) {
+  // Only a single explicit clarification can replace the unsupported preamble
+  // or follow-up. Do not infer the choices from the assistant's prose.
+  const parts = text.split(/[？?]/u);
+  if (parts.length !== 2) return;
+  const ask = parts[0].split(/[。！!\n]/u).at(-1).trim();
+  const cue = /^(?:请问[，,]?\s*)?你(?:指的是|说的是|想问的是)(?:哪(?:一)?[个项条份场件家种位本部笔台封次][，,：:])?/u.exec(ask);
+  if (!cue) return;
+  const choices = ask.slice(cue[0].length).split("还是").map(item =>
+    item.trim().replace(/^[“‘「『"']|[”’」』"']$/gu, ""));
+  if (choices.length !== 2 || choices.some(item => !item || question.includes(item) || !before.includes(item))) return;
+  const [first, second] = choices;
+  if (first.includes(second) || second.includes(first)) return;
+  const [left, right] = choices.sort((a, b) => before.indexOf(a) - before.indexOf(b));
+  const between = before.slice(before.indexOf(left) + left.length, before.indexOf(right));
+  if (!/^[\s”’」』"']*(?:和|与|或(?:者)?|还是|、|及)[\s“‘「『"']*$/u.test(between)) return;
+  return `你指的是「${first}」还是「${second}」？`;
+}
+
+async function* filterAnswer(stream, current, fallback, clarification) {
+  // Web renders deltas immediately and persists the completed block separately.
+  // Hold only the possible markup or clarification text until the provider completes.
+  const pending = [];
+  let opening = "";
+  let passThrough = false;
+  for await (const chunk of stream) {
+    const finalText = chunk.type === "block-end" && chunk.block.type === "text";
+    if (chunk.type === "block-start" && (chunk.blockType === "tool-call" || pending.length)) passThrough = true;
+    if (!clarification && !passThrough && chunk.type === "text-delta" && !opening) {
+      opening = chunk.text.trimStart()[0] ?? "";
+      if (opening && opening !== "<") passThrough = true;
+    }
+    if (passThrough || (!pending.length && chunk.type !== "text-delta" && !finalText)) {
+      yield* pending;
+      pending.length = 0;
+      yield chunk;
+      continue;
+    }
+    if (chunk.type !== "finish") {
+      pending.push(chunk);
+      continue;
+    }
+    const completed = pending.find(part => part.type === "block-end" && part.block.type === "text");
+    let text;
+    if (chunk.reason.kind === "stop" && current() && completed) {
+      if (fallback && isCallText(completed.block.text)) text = fallback;
+      else if (clarification) text = clarifyAnswer(completed.block.text, clarification);
+    }
+    if (text !== undefined) {
+      for (const part of pending) {
+        if (part === completed) {
+          yield { type: "text-delta", index: part.index, text };
+          yield { ...part, block: { ...part.block, text } };
+        } else if (part.type !== "text-delta") yield part;
+      }
+    } else {
+      yield* pending;
+    }
+    yield chunk;
+    return;
+  }
+  yield* pending;
+}
 
 export function apply(ctx) {
-  ctx.tools.guard(({ name }) => allowed.has(name)
-    ? undefined
-    : { reason: "This memory trial only enables EverNook read tools.", code: "EVERNOOK_TRIAL_TOOLS" });
+  const states = new WeakMap();
+
+  function restrict(agent, state) {
+    const names = permissions(state);
+    const allow = ctx.tools.definitions().map(({ name }) => name).filter(name => names.includes(name));
+    const lift = agent.ctx.tools.restrict({ allow });
+    states.get(agent)?.lift();
+    states.set(agent, { state, lift });
+  }
+
+  ctx.on("agent/created", ({ agent }) => {
+    restrict(agent, request());
+    agent.ctx.on("session/event", (session, event) => {
+      if (session !== agent.session) return;
+      if (event.type === "turn/start") restrict(agent, request(event.data.turn));
+      if (event.type === "turn/end" && event.data.turn === states.get(agent)?.state.turn) {
+        restrict(agent, request());
+      }
+    });
+  });
+  ctx.on("agent/status", ({ agent, status }) => {
+    if (status === "idle" && states.get(agent)?.state.turn !== undefined) restrict(agent, request());
+  });
+  // Claims precede tool assembly. A new user input invalidates outstanding receipts.
+  ctx.on("agent/inbox/claimed", ({ agent, message, turn }) => {
+    const current = states.get(agent)?.state;
+    if (!current || current.turn !== turn || message.role !== "user" || message.source?.kind !== "user") return;
+    const block = message.content?.[0];
+    const text = message.content?.length === 1 && block?.type === "text" && typeof block.text === "string"
+      ? block.text : "";
+    const browsing = !current.seenUser && /^浏览记忆[：:]/u.test(text);
+    // Separate list items may need independent searches even if an earlier item is absent.
+    const multiple = text.trim().split(/[;；、\n]/u).filter(part => part.trim()).length > 1;
+    const history = !current.seenUser && !browsing && !multiple && requestsHistory(text)
+      ? { quotes: /原话|原句|原文|引文|include_quotes\s*=\s*true/iu.test(text) } : undefined;
+    restrict(agent, { ...request(turn, browsing, multiple), history, seenUser: true, messageId: message.id });
+  });
+  ctx.tools.guard(({ name, agent, callId, arguments: args, signal, toolSet, token }) => {
+    const state = states.get(agent)?.state;
+    if (state?.turn === undefined || signal?.aborted || (toolSet && !toolSet.view(agent).has(name))) return denied;
+    if (!permissions(state).includes(name)) return denied;
+    if (name === fact && !state.keys.has(args?.slot)) return denied;
+    if (hostHistory(state) && (callId !== state.hostCall || !toolSet || toolSet !== state.hostTools
+      || args.previous !== true || args.include_quotes !== state.history.quotes)) return denied;
+    // Include Python's strip() whitespace so blank queries cannot list a topic's contents.
+    if (name === recall && (typeof args?.query !== "string"
+      || !/[^\s\p{White_Space}\u001c-\u001f]/u.test(args.query) || state.empty.has(queryId(args)))) return denied;
+    if (token && (name === recall || name === topic)) state.pending.add(token);
+    return undefined;
+  });
+  ctx.on("tools/result", ({ agent, name, token, arguments: args, signal }, result) => {
+    const state = states.get(agent)?.state;
+    if (!state?.pending.delete(token)) return;
+    if (signal?.aborted || result.isError !== false) {
+      state.otherResult = true;
+      return;
+    }
+    // Only the MCP server's structured fields are authoritative, never text or quotes.
+    const receipt = result.value?.structuredContent;
+    const empty = receipt?.exhausted === true && receipt.empty_reason === "no_visible_results";
+    if (!empty && receipt?.empty_reason !== "invalid_topic") state.otherResult = true;
+    if (!receipt) return;
+    const priorHistory = state.history;
+    if (receipt.truncated || receipt.empty_reason === "result_limited") state.history = undefined;
+    const previousSize = state.keys.size;
+    if (Array.isArray(receipt.fact_keys)) {
+      for (const key of receipt.fact_keys) {
+        if (typeof key === "string" && /^fact:[a-f0-9]{32}$/u.test(key)) state.keys.add(key);
+      }
+    }
+    if (name === recall && empty) {
+      state.empty.add(queryId(args));
+      // Scoped shallow search can still be deepened. Browsing can move to another topic.
+      if (!state.browsing && !state.multiple && args.topic == null) state.stopped = true;
+    }
+    if (state.stopped || state.keys.size !== previousSize || state.history !== priorHistory || hostHistory(state)) {
+      restrict(agent, state);
+    }
+  });
+  ctx.on("agent/pre-step", async ({ agent, turn, signal, modelSelection }, next) => {
+    const decision = await next();
+    const state = states.get(agent)?.state;
+    if (decision.kind !== "enter" || state?.turn !== turn || !hostHistory(state) || state.history.started) {
+      return decision;
+    }
+    signal.throwIfAborted();
+    state.history.started = true;
+    const id = "evernook-history-" + randomUUID();
+    const args = { slot: [...state.keys][0], previous: true, include_quotes: state.history.quotes };
+    state.hostCall = id;
+    restrict(agent, state);
+    try {
+      state.hostTools = await ctx.tools.resolve({ agent, signal, modelSelection });
+      if (states.get(agent)?.state !== state) return decision;
+      signal.throwIfAborted();
+      // A host read goes through dsh policy and MCP, without inventing an
+      // assistant message or attaching it to the previous model step's log.
+      const batch = await ctx.tools.execute({
+        agent, signal, toolSet: state.hostTools,
+        calls: [{ type: "tool-call", id, name: fact, arguments: JSON.stringify(args) }],
+      });
+      signal.throwIfAborted();
+      if (states.get(agent)?.state !== state) return decision;
+      const [read] = batch.results;
+      if (read?.callId !== id || read.result.isError !== false || !read.result.content.length) {
+        throw new Error("EVERNOOK_HISTORY_READ_FAILED");
+      }
+      // dsh's recall context is plugin-sourced. It cannot be claimed as a
+      // user instruction or captured by the transcript importer as user text.
+      const context = {
+        role: "user", id: randomUUID(), source: { kind: "evernook-history", form: "recall", callId: id },
+        content: read.result.content,
+      };
+      const answer = historyAnswer(args, read.result.value?.structuredContent?.history);
+      if (answer) state.history.reply = { contextId: context.id, callId: id, answer };
+      return { ...decision, messages: [...decision.messages, context] };
+    } finally {
+      state.hostTools?.dispose();
+      delete state.hostTools;
+      delete state.hostCall;
+      if (states.get(agent)?.state === state) restrict(agent, state);
+    }
+  });
+  ctx.on("llm/stream", (options, next) => {
+    if (!options.sessionId || options.purpose) return next();
+    const agent = ctx.agents.get(options.sessionId);
+    const state = states.get(agent)?.state;
+    if (!state?.seenUser) return next();
+    let fallback;
+    if (!options.tools?.length && !state.pending.size) {
+      if (state.stopped && !state.otherResult && !state.keys.size) fallback = "没找到。";
+      const reply = state.history?.reply;
+      if (reply && options.messages?.some(message => message.id === reply.contextId && message.role === "user"
+        && message.source?.kind === "evernook-history" && message.source.callId === reply.callId)) {
+        fallback = reply.answer;
+      }
+    }
+    const clarification = !state.multiple && !state.browsing && !state.otherResult && !state.keys.size
+      ? clarificationContext(options.messages, state.messageId) : undefined;
+    if (!fallback && !clarification) return next();
+    return filterAnswer(next(), () => !options.signal?.aborted && states.get(agent)?.state === state, fallback, clarification);
+  }, { prepend: true });
   ctx.inject(["systemPrompt"], ({ systemPrompt }) => {
     systemPrompt.section({
       name: "evernook:use-shared-memory",

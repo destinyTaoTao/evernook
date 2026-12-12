@@ -25,6 +25,8 @@ if (!(Test-Path $memoryRoot)) { & $evernook init $memoryRoot }
 
 ## 双击进入专用 dsh Web 会话
 
+源码主线新增了[按请求限制的读取和查空处理](hosts.md#专用-dsh-入口如何限制本轮读取)。启动脚本、守卫和 MCP 需配套使用。已安装发布版 0.3.0rc1 wheel 时，请从相同版本复制示例。若使用当前仓库中的示例，先在下面设置 `$trial` 后运行 `& "$trial/venv/Scripts/python.exe" -m pip install ".[mcp]"` 更新试用环境，再复制文件。
+
 使用 Windows、上节安装了 MCP 的试用虚拟环境、Node.js 和通过 npm 安装的 dsh 0.2.2-rc.5。为 dsh 配置可用的模型。保留上节安装的环境，先用 Ctrl+C 停止手动启动的试用服务。在仓库根目录的 PowerShell 执行一次：
 
 ~~~powershell
@@ -33,7 +35,7 @@ Copy-Item examples/dsh_trial.py,examples/dsh_trial_guard.mjs,examples/Open-Trial
 & "$trial/venv/Scripts/python.exe" "$trial/dsh_trial.py" setup $trial
 ~~~
 
-1. 双击试用目录里的 **Open-Trial.cmd**。它启动本机记忆服务和 dsh Web，浏览器会打开一个专用工作区。会话保存在 `trial-host/dsh`。Web 使用仅召回身份，桌面试用只放行 EverNook 的四个只读记忆工具。
+1. 双击试用目录里的 **Open-Trial.cmd**。它启动本机记忆服务和 dsh Web，浏览器会打开一个专用工作区。会话保存在 `trial-host/dsh`。Web 使用仅召回身份，源码版的可用记忆工具随本轮授权和查询回执变化。
 2. 在这个 Web 会话中发一条消息，再打开 **Capture-Session.cmd**。按目录里的最后修改时间和会话 ID 选择本次会话，输入 `normal` 或 `private` 开始跟读。在任一步直接回车即可退出选择。首次同步从该会话第一轮开始，之后每轮完成时保存用户和助理原话。
 3. 先在采集窗口按 Ctrl+C 停止跟读，再在 Web 启动窗口按 Ctrl+C 结束服务。下次打开同一会话、选原隐私级别可补读。切换到其他会话，需要重新选择采集对象。
 
@@ -526,3 +528,36 @@ $cases = @('--case', 'requested_two_and_invite') * 5 + @('--case', 'proof_and_en
          @('--case', 'distinct_sample_and_seal', '--case', 'implicit', '--case', 'reading_copy_and_change')
 .\.venv\Scripts\python.exe scripts/smoke_profile_recall.py $entry $trace @cases
 ~~~
+
+### 2026-12-12 定向召回、浏览和旧版追溯
+
+[预登记与记录](https://github.com/destinyTaoTao/evernook/issues/323)固定了主线 `15c1971` 和一个候选。dsh 0.2.2-rc.5 使用 `deepseek-official/deepseek-flash`，每版 17 题各跑两次独立的双轮会话，合成数据、题面和提示词相同。要求应查时实际检索 14/14、有目标时命中 12/12，普通题严格通过至少 26/28 且不低于同批主线。无关画像暴露最多 3/28 且至少降低 75%。严格通过同时要求工具选择、执行、证据与核心答案正确。
+
+| 观察项 | 主线 | 候选 |
+| --- | ---: | ---: |
+| 应查严格通过 | 14/14 | 14/14 |
+| 有目标时首个回执命中 | 12/12 | 12/12 |
+| 无需历史时零调用 | 13/14 | 13/14 |
+| 普通题严格通过 | 27/28 | 27/28 |
+| 普通题读取地图或主题 | 6/28 | 0/28 |
+| 普通题带出无关画像或其原话 | 15/28 | 0/28 |
+| 普通题带出非目标普通原话 | 3/28 | 3/28 |
+| 主动浏览 | 4/4 | 4/4 |
+| 用授权键追溯旧版及原句并答对 | 2/2 | 2/2 |
+| 最终答复泄漏工具标记 | 0/34 | 0/34 |
+
+两版宿主与工具都成功 34/34。候选查空两次都在一次召回后停止，历史题两次都是模型召回、宿主读键、关闭模型工具后生成。四次模型原始输出均为纯 DSML，查空两次交付「没找到。」，追溯两次交付已核验的旧版事实和原句。另在本机离线回放上一轮的两个失败和两个正常回答，失败均修复，正常回答逐字节不变。
+
+候选有一次已给出新号仍查旧号，答案正确，严格计分仍失败。有一次澄清正确询问场次但多断言了地点不同。单独计量的普通原话仍有误召，工具回执也可能包含主题名。以上仅覆盖合成 Headless 对照，没有验收桌面安装版、Web 界面或真实个人库。
+
+可从源码环境用下面的命令做本机离线预检。去掉 `--preflight-only` 会通过已配置的 DeepSeek 密钥执行计费请求。一次 `--attempt` 各跑 17 个独立的双轮会话，第二次使用新的输出路径并改成 `--attempt 2`。原版对照需要在原版源码上使用相同的评测脚本并指定 `--baseline`。该参数只切换宿主选项，不能替换实际源码。只用合成数据，在仓库之外保存日志。
+
+~~~powershell
+$entry = Join-Path $env:APPDATA 'npm/node_modules/@deepseek-ai/dsh/lib/bin.js'
+$trace = Join-Path $env:TEMP ("evernook-history-" + [guid]::NewGuid() + ".jsonl")
+.\.venv\Scripts\python.exe scripts/smoke_applicability.py $entry $trace --attempt 1 --preflight-only
+~~~
+
+同一个样本的两轮分别记调用序号。异常记录用 `step`、`call_index`、工具名类别、状态及允许记录的错误码定位。未获准的调用记作 `unexpected_tool`，工具失败或回执不完整记作 `tool_failure`，都会导致该会话失败。非预期工具的原始名称、参数、标识与结果正文不写入异常记录。成功的已知调用仍会记录请求及回执，日志仅用于合成数据。
+
+历史追溯的宿主调用经过真实 MCP 工具管线，日志用 `origin=host` 区分调用来源。观察器把派发、结果与已完成的模型步骤、调用 ID 和引文逐一核对。验收要求先有模型的目标召回，再有一次授权的宿主读键和带原句的旧版回执，最后核验实际交付文本。历史题中，观察器为模型单个原始正文块计算 SHA-256，和最终文本比对，用于区分正常透传与纯 DSML 兜底。宿主读键不产生模型用量。

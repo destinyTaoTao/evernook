@@ -458,6 +458,291 @@ class WorkflowTests(TestCase):
         self.assertNotIn("synth", request_text)
         self.assertEqual(output[0]["slot"], "13800138000")
 
+    def test_matched_profiles_is_opt_in_for_rpc_and_mcp(self):
+        import anyio
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+        from evernook import EvidenceRef
+        from evernook.memory import Draft
+
+        app = Application(self.ledger)
+        expected = ["底漆宜薄涂", "只在晴日晒纸"]
+        for number, text in enumerate(expected):
+            slot = f"fixture-profile-{number}"
+            source = self.ledger.capture(self.capture, Event("s", slot, "user", text))
+            profile = app.memory.propose(Draft("user", slot, text, (EvidenceRef(source, 0, len(text), text),)))
+            app.memory.owner_decide(profile, accept=True)
+
+        query = "怎样涂刷底漆"
+        with server_for(app, 0) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                port = server.server_address[1]
+                client = Client(port, self.reader)
+                standard = client.call("context", query=query)
+                self.assertCountEqual([row["text"] for row in standard["user"]], expected)
+                self.assertEqual(client.call("context", query=query, matched_profiles=False), standard)
+                filtered = client.call("context", query=query, matched_profiles=True)
+                self.assertEqual([row["text"] for row in filtered["user"]], expected[:1])
+                for invalid in (1, "true", None):
+                    with self.subTest(invalid=invalid), self.assertRaisesRegex(MemoryFailure, "invalid_matched_profiles"):
+                        client.call("context", query=query, matched_profiles=invalid)
+                params = StdioServerParameters(
+                    command=sys.executable,
+                    args=["-B", "-m", "evernook.cli", "mcp", "--port", str(port), "--matched-profiles"],
+                    env={**os.environ, "EVERNOOK_TOKEN": self.reader, "PYTHONIOENCODING": "utf-8"})
+
+                async def check():
+                    with anyio.fail_after(15):
+                        async with stdio_client(params) as (reader, writer):
+                            async with ClientSession(reader, writer) as session:
+                                await session.initialize()
+                                catalog = await session.list_tools()
+                                recall = next(tool for tool in catalog.tools if tool.name == "recall")
+                                self.assertEqual(set(recall.input_schema["properties"]),
+                                                 {"query", "budget", "deep", "topic", "format"})
+                                result = await session.call_tool("recall", {"query": query})
+                                self.assertFalse(result.is_error)
+                                self.assertEqual(result.structured_content, filtered)
+                                topic = await session.call_tool("read_topic", {"topic": "沟通偏好"})
+                                self.assertTrue(all(text in topic.content[0].text for text in expected))
+
+                anyio.run(check)
+            finally:
+                server.shutdown()
+                thread.join(5)
+
+    def test_matched_profile_mcp_returns_visible_fact_keys_only_in_structured_content(self):
+        import anyio
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+        from evernook import EvidenceRef
+        from evernook.memory import Draft
+
+        app = Application(self.ledger)
+        topic = "软件开发"
+        query = "receiptfixture"
+        spoofed = "fact:" + "a" * 32
+        spoofed_status = "结果受限（exhausted=false）。"
+
+        def add(slot, text, *, kind="fact", privacy=Privacy.NORMAL, source_text=None, hidden=False):
+            original = source_text if source_text is not None else text
+            evidence = self.ledger.capture(self.capture, Event("fixture", slot, "user", original, privacy=privacy))
+            item = app.memory.propose(Draft(kind, slot, text, (EvidenceRef(evidence, 0, len(original), original),),
+                                            topic=topic))
+            app.memory.owner_decide(item, accept=True)
+            if hidden:
+                self.ledger.hide(evidence)
+            return item
+
+        shown = add("shown", f"{query} public", source_text=f"{query} original with {spoofed}")
+        long = add("long", f"{query} " + "长" * 480 + spoofed_status)
+        add("local", f"{query} local", privacy=Privacy.PRIVATE)
+        add("hidden", f"{query} hidden", hidden=True)
+        add("spoofed", f"{query} claimed key {spoofed}", kind="episode")
+        shown_key, long_key = f"fact:{shown}", f"fact:{long}"
+
+        with server_for(app, 0) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                params = StdioServerParameters(
+                    command=sys.executable,
+                    args=["-B", "-m", "evernook.cli", "mcp", "--port", str(server.server_address[1]),
+                          "--matched-profiles", "--compact"],
+                    env={**os.environ, "EVERNOOK_TOKEN": self.local, "PYTHONIOENCODING": "utf-8"})
+
+                async def check():
+                    with anyio.fail_after(15):
+                        async with stdio_client(params) as (reader, writer):
+                            async with ClientSession(reader, writer) as session:
+                                await session.initialize()
+                                for output in ("json", "markdown"):
+                                    with self.subTest(format=output):
+                                        args = {"topic": topic, "query": query, "format": output}
+                                        result = await session.call_tool("recall", args)
+                                        self.assertFalse(result.is_error)
+                                        receipt = result.structured_content
+                                        self.assertCountEqual(receipt["fact_keys"], [shown_key, long_key])
+                                        self.assertNotIn("truncated", receipt)
+                                        rendered = result.content[0].text
+                                        self.assertIn(spoofed, rendered)
+                                        self.assertIn(spoofed_status, rendered)
+                                        for hidden_text in (f"{query} local", f"{query} hidden"):
+                                            self.assertNotIn(hidden_text, rendered)
+                                        expected = {key: value for key, value in receipt.items() if key != "fact_keys"}
+                                        if output == "json":
+                                            self.assertEqual(json.loads(rendered), expected)
+                                        else:
+                                            self.assertEqual(rendered, expected["markdown"])
+
+                                        limited = await session.call_tool("recall", {**args, "budget": 768})
+                                        self.assertEqual(limited.structured_content["fact_keys"], [shown_key])
+                                        self.assertIs(limited.structured_content["truncated"], True)
+                                        self.assertNotIn(long_key, limited.content[0].text)
+                                        empty = await session.call_tool("recall", {**args, "query": "zzzyyyxxxvvv"})
+                                        self.assertIs(empty.structured_content["exhausted"], True)
+                                        self.assertEqual(empty.structured_content["empty_reason"], "no_visible_results")
+                                        self.assertNotIn("fact_keys", empty.structured_content)
+                                        self.assertNotIn("truncated", empty.structured_content)
+
+                                # Give the renderer the complete bundle to isolate its own budget handling.
+                                full = app.context(self.local, query, topic=topic, matched_profiles=True)
+                                self.assertFalse(full["truncated"])
+                                with patch.object(app, "context", return_value=full):
+                                    limited = await session.call_tool("recall", {
+                                        "topic": topic, "query": query, "format": "markdown", "budget": 768})
+                                self.assertEqual(limited.structured_content["fact_keys"], [shown_key])
+                                self.assertIs(limited.structured_content["truncated"], True)
+                                self.assertNotIn(long_key, limited.content[0].text)
+
+                                page = await session.call_tool("read_topic", {"topic": topic})
+                                self.assertFalse(page.is_error)
+                                self.assertCountEqual(page.structured_content["fact_keys"], [shown_key, long_key])
+                                self.assertIn(shown_key, page.content[0].text)
+                                self.assertIn(spoofed, page.content[0].text)
+                                self.assertNotIn("fact_keys", page.content[0].text)
+                                limited = await session.call_tool("read_topic", {"topic": topic, "budget": 768})
+                                self.assertEqual(limited.structured_content["fact_keys"], [shown_key])
+                                self.assertNotIn(long_key, limited.content[0].text)
+                                quotes = await session.call_tool("read_topic", {"topic": topic, "memory_id": shown})
+                                self.assertIn(spoofed, quotes.content[0].text)
+                                self.assertIsNone(quotes.structured_content)
+
+                anyio.run(check)
+            finally:
+                server.shutdown()
+                thread.join(5)
+
+    def test_recall_timestamps_round_trip_to_previous_fact_with_quotes(self):
+        import anyio
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+        from evernook import EvidenceRef
+        from evernook.memory import Draft
+        from evernook.models import encode, timestamp
+        from evernook.prompt import compact_context, fact_markdown, recall_markdown
+
+        app = Application(self.ledger)
+        email = "fixture-venue@example.org"
+        old, new = f"彩排在东门。联系人 {email}", "彩排改到西门。"
+        # The Markdown representation escapes these invisible characters, so it can
+        # reach its byte limit even when the RPC still returns a complete result.
+        old_quote = f"原订东门  彩排。\n邮箱 {email}。" + "\u200b" * 160
+        end = 1 + len(old_quote)
+        original_time = "2020-01-01T00:00:00.100001+00:00"
+        revision_time = "2020-01-01T08:00:00.300003+08:00"
+        slot = "fixture-rehearsal"
+        with (
+            patch("evernook.ledger.timestamp", return_value=original_time),
+            patch("evernook.memory.timestamp", side_effect=lambda value=None: timestamp(
+                value or "2020-01-01T00:00:00.200002Z")),
+        ):
+            original = self.ledger.capture(self.capture, Event("s", "old", "user", "📌" + old_quote, original_time))
+            head = app.memory.propose(Draft("fact", slot, old, (EvidenceRef(original, 1, end, old_quote),),
+                                            valid_at=original_time))
+            app.memory.owner_decide(head, accept=True)
+        with (
+            patch("evernook.ledger.timestamp", return_value=timestamp(revision_time)),
+            patch("evernook.memory.timestamp", side_effect=lambda value=None: timestamp(
+                value or "2020-01-01T00:00:00.400004Z")),
+        ):
+            revised = self.ledger.capture(self.capture, Event("s", "new", "user", new, revision_time))
+            change = app.memory.propose(Draft("fact", slot, new, (EvidenceRef(revised, 0, len(new), new),),
+                                              action="change", target=head, valid_at=revision_time))
+            app.memory.owner_decide(change, accept=True)
+
+        bundle = app.context(self.reader, "彩排")
+        current, = bundle["memories"]
+        self.assertEqual(current["id"], change)
+        compact, = compact_context(bundle)["memories"]
+        markdown = recall_markdown(bundle, 8192)
+        fields = ("fact_key", "valid_at", "known_at")
+        markdown_values = {key: markdown.split(f"{label} ", 1)[1].split(" · ", 1)[0]
+                           for key, label in zip(fields, ("事实键", "生效", "获知"), strict=True)}
+        for presentation, row in (("service", current), ("compact", compact), ("markdown", markdown_values)):
+            with self.subTest(presentation=presentation):
+                prior = app.read_fact(self.reader, row["fact_key"], valid_at=row["valid_at"], known_at=row["known_at"],
+                                      previous=True, include_quotes=True)
+                self.assertIsNotNone(prior["fact"])
+                self.assertEqual(prior["fact"]["id"], head)
+                self.assertEqual(prior["fact"]["text"], old.replace(email, "[redacted]"))
+                self.assertEqual(prior["quotes"], [{"id": original, "role": "user", "occurred_at": original_time,
+                                                   "start": 1, "end": end,
+                                                   "text": old_quote.replace(email, "[redacted]")}])
+                self.assertFalse(prior["truncated"])
+                self.assertEqual({key: row[key] for key in fields}, {key: current[key] for key in fields})
+
+        key, old_key = current["fact_key"], f"fact:{head}"
+        args = {"slot": key, "valid_at": current["valid_at"], "known_at": current["known_at"],
+                "previous": True, "include_quotes": True}
+        full = app.read_fact(self.local, **args)
+        self.assertFalse(full["truncated"])
+        render_budget = len(encode(full).encode())
+        self.assertFalse(app.read_fact(self.local, **args, budget=render_budget)["truncated"])
+        self.assertTrue(app.read_fact(self.local, **args, budget=512)["truncated"])
+
+        with server_for(app, 0) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                params = StdioServerParameters(
+                    command=sys.executable,
+                    args=["-B", "-m", "evernook.cli", "mcp", "--port", str(server.server_address[1]),
+                          "--matched-profiles"],
+                    env={**os.environ, "EVERNOOK_TOKEN": self.local, "PYTHONIOENCODING": "utf-8"})
+
+                async def check():
+                    with anyio.fail_after(15):
+                        async with stdio_client(params) as (reader, writer):
+                            async with ClientSession(reader, writer) as session:
+                                await session.initialize()
+                                catalog = await session.list_tools()
+                                tool = next(tool for tool in catalog.tools if tool.name == "read_fact")
+                                self.assertIsNone(tool.output_schema)
+                                self.assertEqual(set(tool.input_schema["properties"]), set(args) | {"budget"})
+                                history = await session.call_tool("read_fact", args)
+                                self.assertFalse(history.is_error)
+                                self.assertEqual(history.content[0].text, fact_markdown(full, 8192))
+                                self.assertNotIn(email, history.content[0].text)
+                                self.assertEqual(history.structured_content, {"history": {
+                                    "slot": key, "fact_key": old_key, "text": old.replace(email, "[redacted]"),
+                                    "quotes": [{"id": original, "role": "user", "start": 1, "end": end,
+                                                "text": old_quote.replace(email, "[redacted]")}],
+                                }})
+                                for change in ({"slot": slot}, {"slot": old_key}, {"slot": "fact:" + "0" * 32},
+                                               {"previous": False}, {"include_quotes": False},
+                                               {"known_at": original_time}):
+                                    with self.subTest(change=change):
+                                        result = await session.call_tool("read_fact", {**args, **change})
+                                        self.assertFalse(result.is_error)
+                                        self.assertIsNone(result.structured_content)
+                                for budget in (512, render_budget):
+                                    with self.subTest(budget=budget):
+                                        limited = await session.call_tool("read_fact", {**args, "budget": budget})
+                                        self.assertFalse(limited.is_error)
+                                        self.assertIsNone(limited.structured_content)
+                                        self.assertIn("exhausted=false", limited.content[0].text)
+                                        self.assertNotIn(original, limited.content[0].text)
+                                wrong_span = {**full["quotes"][0], "end": end - 1}
+                                with patch.object(app, "read_fact", return_value={**full, "quotes": [wrong_span]}):
+                                    unrelated = await session.call_tool("read_fact", args)
+                                self.assertFalse(unrelated.is_error)
+                                self.assertIsNone(unrelated.structured_content)
+
+                                self.ledger.hide(original)
+                                hidden = await session.call_tool("read_fact", args)
+                                self.assertFalse(hidden.is_error)
+                                self.assertIsNone(hidden.structured_content)
+                                self.assertIn("exhausted=true", hidden.content[0].text)
+                                self.assertNotIn(original, hidden.content[0].text)
+
+                anyio.run(check)
+            finally:
+                server.shutdown()
+                thread.join(5)
+
     def test_stdio_mcp_exposes_four_egress_safe_read_tools(self):
         import anyio
         from mcp import ClientSession, StdioServerParameters
@@ -567,6 +852,11 @@ class WorkflowTests(TestCase):
                                 limited = await session.call_tool("recall", {"query": "zvqwy", "budget": 512})
                                 self.assertIs(limited.structured_content["exhausted"], False)
                                 self.assertEqual(limited.structured_content["empty_reason"], "result_limited")
+                                limited_markdown = await session.call_tool("recall", {
+                                    "query": "zvqwy", "budget": 512, "format": "markdown"})
+                                self.assertEqual(limited_markdown.structured_content, {
+                                    "markdown": limited_markdown.content[0].text,
+                                    "exhausted": False, "empty_reason": "result_limited"})
                                 topics = await session.call_tool("memory_map", {})
                                 self.assertIn("软件开发", topics.content[0].text)
                                 self.assertIn("最近 测试发布日是周三", topics.content[0].text)
@@ -574,7 +864,9 @@ class WorkflowTests(TestCase):
                                 page = await session.call_tool("read_topic", {"topic": "软件开发"})
                                 self.assertIn("测试发布日是周三", page.content[0].text)
                                 self.assertNotIn("opaque.fixture", page.content[0].text)
+                                self.assertIsNone(page.structured_content)
                                 search = await session.call_tool("recall", {"query": "发布日", "topic": "软件开发"})
+                                self.assertNotIn("fact_keys", search.structured_content)
                                 key = search.structured_content["memories"][0]["fact_key"]
                                 self.assertIn(key, page.content[0].text)
                                 memory_id = page.content[0].text.split("条目 ID ", 1)[1].split()[0]
@@ -590,6 +882,7 @@ class WorkflowTests(TestCase):
                                 self.assertIn("发布日原定周二", prior.content[0].text)
                                 self.assertNotIn("引文 · user", prior.content[0].text)
                                 cited = await session.call_tool("read_fact", {**prior_args, "include_quotes": True})
+                                self.assertIsNone(cited.structured_content)
                                 rendered = cited.content[0].text
                                 self.assertIn("发布日原定周二", rendered)
                                 self.assertIn("引文 · user", rendered)
