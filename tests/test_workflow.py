@@ -13,6 +13,7 @@ from evernook import Event, EvidenceRef, Ledger, MemoryFailure, Privacy
 from evernook.memory import Draft, Memory
 from evernook.meditation import Meditation
 from evernook.providers import ModelRouter, Provider
+from evernook.runs import query_runs
 from evernook.service import Application, Client, server_for
 
 
@@ -85,6 +86,50 @@ class WorkflowTests(TestCase):
         self.assertEqual(memory.fact(self.reader, "locker")["text"], new)
         self.ledger.hide(source)
         self.assertIsNone(memory.fact(self.reader, "locker"))
+
+    def test_model_uses_current_partition_before_a_future_private_change(self):
+        router = ModelRouter({"micro": {"remote": Provider("https://unused.example/v1", "fixture", True)}},
+                             remote_tasks=frozenset({"micro"}))
+        worker = Meditation(self.ledger, router)
+        public = "展演日从北厅入场。"
+        future = "新安排从西楼入场。"
+        present, _ = self._approved_fact(worker.memory, "entry", public)
+        change, _ = self._approved_fact(worker.memory, "entry", future, action="change", target=present,
+                                         privacy=Privacy.PRIVATE, valid_at="2097-02-01T00:00:00Z")
+        self.assertEqual(worker.memory.fact(self.reader, "entry")["id"], present)
+        reminder = "明天提醒我带展演门票。"
+        revision = "这次展演改走南门。"
+        first = self.ledger.capture(self.capture, Event("planning", "1", "user", reminder))
+        second = self.ledger.capture(self.capture, Event("planning", "2", "user", revision))
+        worker.end_session(self.capture, "planning")
+
+        def respond(provider, route, request):
+            content = request["messages"][-1]["content"]
+            self.assertNotIn(change, content)
+            self.assertNotIn(future, content)
+            head, = json.loads(content)["fact_heads"]
+            self.assertEqual((head["id"], head["text"]), (present, public))
+            self.assertEqual(set(head), {"id", "slot", "text"})
+            drafts = [
+                {"kind": "active", "slot": "ticket", "text": reminder, "fact_versions": [present],
+                 "sources": [{"id": first, "quote": reminder}]},
+                {"kind": "fact", "slot": head["slot"], "target": present, "action": "change", "text": revision,
+                 "sources": [{"id": second, "quote": revision}]},
+            ]
+            return {"choices": [{"message": {"content": json.dumps({"drafts": drafts})}}]}
+
+        with patch.object(router, "_request", side_effect=respond) as request:
+            self.assertEqual(worker.run_due(), "completed")
+            request.assert_called_once()
+        self.assertEqual(worker.status()["recent"][0]["rejection_reasons"], {"fact_revision_conflict": 1})
+        with self.ledger.transaction() as db:
+            run, = query_runs(db, 0)["items"]
+        self.assertEqual(run["rejection_counts"], {"conversion": 1, "validation": 0})
+        self.assertEqual(list(worker.memory.owner_pending_ids()), [])
+        self.assertEqual([x["text"] for x in worker.memory.context(self.reader, "")["active"]], [reminder])
+        self.assertEqual(worker.memory.fact(self.reader, "entry")["id"], present)
+        local = self.ledger.pair("private-reader", {"recall", "private"})
+        self.assertEqual(worker.memory.fact(local, "entry", valid_at="2097-02-01T00:00:00Z")["id"], change)
 
     def test_model_revision_anchors_respect_partition_and_availability(self):
         router = ModelRouter({"micro": {"local": Provider("http://127.0.0.1:19001", "fixture")}})

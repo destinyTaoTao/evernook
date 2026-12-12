@@ -27,7 +27,7 @@ EverNook 服务在固定环回地址上运行。每个宿主使用独立令牌�
 
 session 和 source 使用宿主稳定 ID。跨运行重试时保留 branch 和原始参数。occurred_at 接受带时区的 ISO 8601 或 Unix 毫秒整数。前者保留来源日历，后者只表明瞬间。未填写时保存时间用作发生时间。receipt_details=true 时，回执还返回本次是否新建及是否为可见 Normal，供宿主决定是否展示。privacy 为 0（Normal）、1（Private）或 2（Secret）。Secret 默认拒收，须先在可信本机初始化保险库。宿主已保存本轮问题时，可将其回执 ID 作为 exclude_evidence。上下文跳过这条原文和依赖它的派生记忆，版本、确认与撤回仍按当前账本状态判断。
 
-`context.evidence` 中带 `excerpt=true` 的记录为原文节选。`start`、`end` 是原始字符串中以 Unicode 码点计数的左闭右开区间，外发脱敏后文本长度可能变化。仅在原话完整返回超过预算且查询词命中节选时返回，沿用相同来源 ID、角色、时间及访问权限。宿主显示或引用时应标为节选。
+`context.evidence` 中带 `excerpt=true` 的记录为原文节选。`start`、`end` 是原始字符串中以 Unicode 码点计数的左闭右开区间，外发脱敏后文本长度可能变化。原话超过预算或自动检索仅能使用部分引文时，都可能返回命中片段，沿用相同来源 ID、角色、时间及访问权限。宿主显示或引用时应标为节选。
 
 `read_fact` 的 `valid_at` 指定生效时间，`known_at` 指定获知截止时间。`previous=true` 读取所选版本生效前一刻的有效事实，沿用同一获知截止时间和权限。更正按该截止时间已知的更正记录生效。当时有效但现已到期的事实可用 `valid_at` 核对。找不到可见版本或有效前值时返回 `fact: null` 和 `truncated: false`。缺少 `recall` 权限时返回 `permission_denied`。
 

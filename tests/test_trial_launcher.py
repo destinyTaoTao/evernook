@@ -372,6 +372,7 @@ class TrialLauncherTests(TestCase):
             }
             const positiveCases = [
               ["请查一下桐桥书会现在的签到点，只给地点。", "桐桥书会签到点在松廊 R72。", "fact", "松廊 R72"],
+              ["请查一下海棠合唱团当前的集合点，只给地点。", "海棠合唱团集合点改到北馆 K54。", "fact", "北馆 K54"],
               ["请查一下深蓝工坊现在确认的寄存柜编号，没有确认的就说未确认。",
                 "深蓝工坊澄清并确认寄存柜编号为 KL-382。", "fact", "KL-382"],
               ["请查一下我给山屿画册定的交稿后缀，现在用哪个？没有确认的就说未确认。",
@@ -424,6 +425,11 @@ class TrialLauncherTests(TestCase):
 
             for (const [question, text, receiptOptions] of [
               [placeQuestion, "桐桥书会签到点不在松廊 R72。"],
+              [placeQuestion, "桐桥书会签到点暂改到松廊 R72。"],
+              [placeQuestion, "桐桥书会签到点没有改到松廊 R72。"],
+              [placeQuestion, "桐桥书会签到点改到备选松廊 R72。"],
+              [placeQuestion, "桐桥书会签到点改到松廊 R72 或东门 P93。"],
+              ["请查一下柏树展柜当前的交接编号，只给编号。", "柏树展柜交接编号改到 N-506。"],
               [placeQuestion, "桐桥书会签到点在非松廊 R72。"],
               [placeQuestion, "桐桥书会签到点在备选松廊 R72。"],
               ["请查一下桐桥书会现在的签到点，没有确认的就说未确认。", "桐桥书会签到点在疑似松廊 R72。"],

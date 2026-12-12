@@ -4,16 +4,38 @@ from collections.abc import Callable, Iterable
 import json
 import re
 import sqlite3
+from typing import NamedTuple
 
 from .lexical import normalize, query_grams
 
 CurrentLookup = Callable[[str, str], sqlite3.Row | None]
 Span = tuple[int, int]
-Citation = tuple[int, int, bool, str | None]
 _END = re.compile(r"[。！？!?；;\n]|\.(?=\s|$)")
+SOURCE_VISIBLE = """m.privacy<=?1 AND NOT EXISTS (
+    SELECT 1 FROM refs r JOIN evidence e ON e.id=r.evidence
+    LEFT JOIN approval_intents a ON a.evidence=r.evidence
+    WHERE r.memory=m.id AND (e.hidden=1 OR e.privacy>?1 OR a.evidence IS NOT NULL))
+    AND NOT EXISTS (SELECT 1 FROM memory_basis b JOIN evidence e ON e.id=b.evidence
+        WHERE b.memory=m.id AND (e.hidden=1 OR e.privacy>?1))
+    AND NOT EXISTS (SELECT 1 FROM evidence e WHERE e.id=m.approval AND (e.hidden=1 OR e.privacy>?1))"""
+PRIOR_JOIN = f"""LEFT JOIN (SELECT m.id,m.body FROM memories m WHERE m.state='active'
+    AND m.kind IN ('fact','user') AND {SOURCE_VISIBLE}) prior ON prior.id=m.base"""
+LITERAL = """m.kind IN ('episode','experience','insight') AND m.approval IS NOT NULL AND m.state='active'
+    AND 1=(SELECT count(*) FROM refs x WHERE x.memory=m.id)"""
 CONTROLS = """m.kind IN ('fact','user','active','care')
     AND (m.state='active' OR (m.kind IN ('user','fact') AND m.base IS NOT NULL
                                AND m.state IN ('pending','rejected')))"""
+
+
+class Citation(NamedTuple):
+    """Direct lookup and catalog JSON use the same field order."""
+    start: int
+    end: int
+    live: bool
+    revision: str | None
+    previous: str | None
+    literal: str | None
+    memory: str
 
 
 def _clause(text: str, start: int, end: int) -> Span:
@@ -26,45 +48,97 @@ def _clause(text: str, start: int, end: int) -> Span:
     return left, len(text)
 
 
-def _available(db: sqlite3.Connection, evidence: str, current: CurrentLookup, ceiling: int = 0) -> list[Span] | None:
+def _codes(text: str) -> set[str]:
+    # A shared date or quantity alone is not evidence of a repeated identifier.
+    return {token for token in re.findall(r"[a-z0-9_]+(?:-[a-z0-9_]+)*", normalize(text))
+            if token.lstrip("_")[:1].isalpha() and any(c.isdigit() for c in token)}
+
+
+def _repeated_codes(text: str, old: set[str]) -> Iterable[Span]:
+    """A comparison can repeat a known old identifier in a different sentence."""
+    start = 0
+    for stop in _END.finditer(text):
+        if old & _codes(text[start:stop.end()]):
+            yield start, stop.end()
+        start = stop.end()
+    if old & _codes(text[start:]):
+        yield start, len(text)
+
+
+def _available(db: sqlite3.Connection, evidence: str, current: CurrentLookup, ceiling: int = 0,
+               retiring: tuple[str, ...] = ()) -> list[Span] | None:
     """None means unrestricted. Automatic original projection uses Normal only."""
-    refs = db.execute(f"""SELECT m.kind,m.slot,m.id,r.start,r.end FROM refs r
-        JOIN memories m ON m.id=r.memory WHERE r.evidence=? AND m.privacy<=? AND {CONTROLS}""",
-                      (evidence, ceiling)).fetchall()
-    if not refs:
+    refs = db.execute(f"""SELECT m.kind,m.slot,m.id,r.start,r.end,prior.body AS previous,
+        CASE WHEN m.kind IN ('episode','experience','insight') THEN m.body END AS literal FROM refs r
+        JOIN memories m ON m.id=r.memory {PRIOR_JOIN}
+        WHERE r.evidence=?2 AND m.privacy<=?1 AND (({CONTROLS}) OR ({LITERAL}))""", (ceiling, evidence)).fetchall()
+    if not any(ref["literal"] is None for ref in refs):
         return None
     text = db.execute("SELECT body FROM evidence WHERE id=?", (evidence,)).fetchone()[0]
+    revised_source = any(ref["previous"] is not None and (ref["start"] or ref["end"] != len(text)) for ref in refs)
     citations = []
-    for kind, slot, key, start, end in refs:
+    for kind, slot, key, start, end, previous, literal in refs:
+        if literal is not None and (not revised_source or key in retiring):
+            continue
         head = current(kind, slot)
         live = head is not None and head["id"] == key
         revised = head["body"] if head and head["base"] and kind in {"fact", "user"} else None
-        citations.append((start, end, live, revised))
+        citations.append(Citation(start, end, live, revised, previous, literal, key))
     return _spans(text, citations)
 
 
 def _spans(text: str, citations: Iterable[Citation]) -> list[Span] | None:
     retired: list[Span] = []
     verified: list[Span] = []
-    for start, end, live, revised in citations:
-        if not live:
+    controls: list[Span] = []
+    independent: list[Span] = []
+    prior: set[str] = set()
+    replaced: dict[str, set[str]] = {}
+    for ref in citations:
+        start, end = ref.start, ref.end
+        if ref.literal is not None:
+            if ref.live and text[start:end] == ref.literal:
+                independent.append((start, end))
+            continue
+        controls.append((start, end))
+        if not ref.live:
             retired.append((start, end))
             continue
-        # A revision may repeat both values in one sentence. Only reuse the
-        # confirmed quote inside that sentence, retaining other sentences.
-        if revised is not None and text != revised:
-            clause = _clause(text, start, end)
-            if text[start:end] not in revised:
+        # Even a verbatim revision can cite just one of two values in the sentence.
+        # Do not turn a narrow citation into an automatic whole-source quote.
+        if ref.revision is not None:
+            whole = start == 0 and end == len(text)
+            clause = (start, end) if whole else _clause(text, start, end)
+            if ref.previous and not whole:
+                prior.add(ref.previous)
+                if ref.memory not in replaced:
+                    replaced[ref.memory] = _codes(ref.previous)
+            if text[start:end] not in ref.revision:
                 retired.append(clause)
                 continue
+            # A code retained by another slot does not renew this revision's old value.
+            if ref.previous and not whole:
+                replaced[ref.memory].difference_update(_codes(text[start:end]))
             if clause != (start, end):
                 retired.append(clause)
         verified.append((start, end))
-    if not retired:
+    repeated: list[Span] = []
+    if prior:
+        old = set().union(*replaced.values())
+        if old:
+            repeated.extend(_repeated_codes(text, old))
+        # Only an independently approved, literal quote can support a disjoint
+        # part of a comparison. It cannot override any controlling citation.
+        for start, end in independent:
+            quote = text[start:end]
+            if (not any(a < end and b > start for a, b in controls)
+                    and not any(quote in body for body in prior) and _codes(quote).isdisjoint(old)):
+                verified.append((start, end))
+    if not retired and not repeated:
         return None
     result: list[Span] = []
     cursor = 0
-    for start, end in sorted(retired):
+    for start, end in sorted(retired + repeated):
         if cursor < start:
             result.append((cursor, start))
         cursor = max(cursor, end)
@@ -74,23 +148,33 @@ def _spans(text: str, citations: Iterable[Citation]) -> list[Span] | None:
     # independently supported quote, never a span that straddles a stale one.
     for start, end in verified:
         overlaps = [(a, b) for a, b in retired if start < b and end > a]
-        if overlaps and all(a <= start and end <= b and (a, b) != (start, end) for a, b in overlaps):
+        # Repeated codes are a cue to narrow the surrounding text, never a
+        # reason to split an explicitly backed span crossing a sentence break.
+        if ((overlaps or any(start < b and end > a for a, b in repeated))
+                and all(a <= start and end <= b and (a, b) != (start, end) for a, b in overlaps)):
             result.append((start, end))
     return result
 
 
 def catalog_supports(text: str, citations: str, start: int, end: int) -> bool:
     """Set queries supply all controlling spans together. No per-row SQL in the callback."""
-    spans = _spans(text, json.loads(citations))
+    spans = _spans(text, (Citation(*fields) for fields in json.loads(citations)))
     return spans is None or any(a <= start and end <= b for a, b in spans)
 
 
-def summary_supported(db: sqlite3.Connection, key: str, current: CurrentLookup, ceiling: int) -> bool:
-    for evidence, start, end in db.execute("SELECT evidence,start,end FROM refs WHERE memory=?", (key,)):
-        spans = _available(db, evidence, current, ceiling)
+def spans_supported(db: sqlite3.Connection, refs: Iterable[tuple[str, int, int]],
+                    current: CurrentLookup, ceiling: int, *, retiring: tuple[str, ...] = ()) -> bool:
+    """Check stored summaries and proposed merges against the same source intervals."""
+    for evidence, start, end in refs:
+        spans = _available(db, evidence, current, ceiling, retiring)
         if spans is not None and not any(a <= start and end <= b for a, b in spans):
             return False
     return True
+
+
+def summary_supported(db: sqlite3.Connection, key: str, current: CurrentLookup, ceiling: int) -> bool:
+    refs = db.execute("SELECT evidence,start,end FROM refs WHERE memory=?", (key,))
+    return spans_supported(db, refs, current, ceiling)
 
 
 def original_match(db: sqlite3.Connection, row: sqlite3.Row, query: str, current: CurrentLookup) -> Span | None:

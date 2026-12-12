@@ -118,15 +118,15 @@ function currentAnswer(lookup, item) {
     || uncertainNumber.test(subject + field) || !item.text.startsWith(subject)) return;
   const statement = item.text.slice(subject.length).replace(/^(?:的|(?:澄清并|已)?确认)/u, "");
   if (!statement.startsWith(field)) return;
-  const value = /^(?:改为|改在|是|为|在|用) *(\S+(?: \S+)?)$/u.exec(statement.slice(field.length))?.[1]
-    ?.replace(/[。.]$/u, "");
+  const [, verb, raw] = /^(改[为在到]|是|为|在|用) *(\S+(?: \S+)?)$/u.exec(statement.slice(field.length)) ?? [];
+  const value = raw?.replace(/[。.]$/u, "");
   if (!value || value.length > 32 || /[\p{C}。]/u.test(value)) return;
   const [place, code] = value.split(" ");
   const identifier = /^(?=[A-Z0-9_-]*\d)_?[A-Z0-9]+(?:[-_][A-Z0-9]+)*$/u;
   const location = /(?:地点|位置|入口|出口|点)$/u.exec(field)?.[0];
   const label = /(?:编号|号码|代号|代码|后缀)$/u.exec(field)?.[0];
   if (label) {
-    if (!identifier.test(value)) return;
+    if (verb === "改到" || !identifier.test(value)) return;
   } else {
     // A short venue label and a locator can be copied as a unit. Never
     // strip qualifiers or try to infer a confirmed place from longer prose.

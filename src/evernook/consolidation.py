@@ -5,7 +5,8 @@ from datetime import date, datetime, timedelta
 import re
 import sqlite3
 
-from .catalog import NO_RECEIPTS, _SOURCE_VISIBLE
+from .catalog import NO_RECEIPTS, _LATEST_ACTIVE, _SOURCE_VISIBLE, _STATUS, _catalog_ctes
+from .citations import spans_supported
 from .lexical import normalize
 from .memory import Draft, Memory
 from .models import EvidenceRef, MemoryFailure, Privacy, timestamp
@@ -70,15 +71,23 @@ def anchor_dates(text: str, refs: tuple[EvidenceRef, ...], sources: dict[str, di
     return _RELATIVE.sub(resolve, text)
 
 
+def fact_heads(db: sqlite3.Connection, privacy: Privacy, now: str) -> list[sqlite3.Row]:
+    """Choose the effective version before partitioning. Only revisable disputes are useful anchors."""
+    return db.execute(_catalog_ctes(db) + f""", heads AS (
+        SELECT m.*, ({_LATEST_ACTIVE}) AS revisable FROM memories m JOIN effective f ON f.id=m.id
+        WHERE m.privacy=?1 AND {_SOURCE_VISIBLE} AND m.action<>'retract'
+          AND (m.expires IS NULL OR m.expires>?2))
+        SELECT * FROM heads WHERE action<>'dispute' OR revisable
+        ORDER BY decided DESC,seq DESC LIMIT 12""", (int(privacy), now)).fetchall()
+
+
 def history_candidates(db: sqlite3.Connection, privacy: Privacy, cutoff: str, now: str) -> list[sqlite3.Row]:
     """Reserve up to four of eight places for one older topic, rotating by actual exposure."""
     week = timestamp((datetime.fromisoformat(cutoff) - timedelta(days=7)).isoformat())
     eligible = f"""SELECT m.id,m.seq,m.decided,t.topic FROM memories m JOIN memory_topics t ON t.memory=m.id
         WHERE m.kind IN ('episode','experience','insight') AND m.state='active' AND m.privacy=?1
-        AND m.decided<=?2 AND (m.expires IS NULL OR m.expires>?2) AND {_SOURCE_VISIBLE}
-        AND m.seq=(SELECT max(h.seq) FROM memories h WHERE h.kind=m.kind AND h.slot=m.slot AND h.state='active')
-        AND m.seq>coalesce((SELECT cutoff FROM memory_blocks WHERE kind=m.kind AND slot=m.slot),0)"""
-    sql = f"""WITH eligible AS ({eligible}), older AS MATERIALIZED (
+        AND m.decided<=?2 AND {_SOURCE_VISIBLE} AND ({_STATUS})='current'"""
+    sql = _catalog_ctes(db) + f""", eligible AS ({eligible}), older AS MATERIALIZED (
         SELECT e.*,coalesce((SELECT max(run) FROM run_memories WHERE role='context' AND memory=e.id),0) AS seen
         FROM eligible e
         WHERE e.decided<?3
@@ -111,9 +120,9 @@ def publish_merge(db: sqlite3.Connection, memory: Memory, draft: Draft, memory_i
     for key in merge.parents:
         row = db.execute(f"""SELECT m.*,t.topic FROM memories m JOIN memory_topics t ON t.memory=m.id
                             WHERE m.id=? AND m.kind IN ('episode','insight','experience')
-                            AND m.state='active' AND m.privacy=? AND (m.expires IS NULL OR m.expires>?)
+                            AND m.state='active' AND m.privacy=? AND m.valid<=? AND (m.expires IS NULL OR m.expires>?)
                             AND {NO_RECEIPTS}""",
-                         (key, int(privacy), now)).fetchone()
+                         (key, int(privacy), now, now)).fetchone()
         if row is None or not memory._visible(db, row, int(privacy)):
             raise MemoryFailure("invalid_merge_parent")
         head = memory._head(db, row["kind"], row["slot"])
@@ -139,6 +148,11 @@ def publish_merge(db: sqlite3.Connection, memory: Memory, draft: Draft, memory_i
         rows.append(row)
     if len(covered) < 2 or len(spans) > 24 or len(topics) != 1 or (draft.topic and draft.topic not in topics):
         raise MemoryFailure("incompatible_merge")
+    # A premise can change while the model runs, or a new quote can extend
+    # beyond a still-valid parent. Check the exact union before any writes.
+    current = memory._current_lookup(db, now, int(privacy), None)
+    if not spans_supported(db, spans, current, int(privacy), retiring=merge.parents):
+        raise MemoryFailure("unsupported_merge_parent")
     # A new slot prevents the summary from superseding an unrelated insight with the same model-suggested slot.
     draft = replace(draft, slot=memory_id, topic=topics.pop())
     memory._propose(db, draft, materialize=True, draft_id=memory_id, basis=frozenset(inherited))

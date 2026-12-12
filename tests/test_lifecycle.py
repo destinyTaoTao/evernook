@@ -197,6 +197,32 @@ class LifecycleTests(TestCase):
         self.assertEqual((history["id"], history["state"]), (fact, "historical"))
         self.assertFalse(self.browse("memory_detail", id=fact)["current"])
 
+    def test_expired_conflict_restores_reads_but_does_not_authorize_unsourced_dates(self):
+        slot = "answer_detail"
+        current = self.draft("user", slot, "我喜欢简洁")
+        end = self.now + timedelta(hours=1)
+        conflict = self.draft("user", slot, "我更喜欢详细", expires_at=end.isoformat())
+        self.assertEqual(self.app.context(self.reader, "", egress=False)["user"], [])
+        self.now = end
+        repeat = self.draft("user", slot, "我喜欢简洁", valid_at=(end + timedelta(days=1)).isoformat())
+        self.assertCountEqual(self.app.memory.owner_pending_ids(), [conflict, repeat])
+        self.assertEqual([row["id"] for row in self.app.context(self.reader, "", egress=False)["user"]], [current])
+
+    def test_automatic_preference_cannot_add_an_unstated_expiry(self):
+        key = self.draft("user", "answer_detail", "我喜欢简洁", expires_at=(self.now + timedelta(days=1)).isoformat())
+        self.assertEqual(list(self.app.memory.owner_pending_ids()), [key])
+        self.assertEqual(self.app.context(self.reader, "", egress=False)["user"], [])
+
+    def test_expired_private_proposal_does_not_change_normal_automatic_approval(self):
+        slot = "answer_detail"
+        self.draft("user", slot, "我喜欢简洁")
+        end = self.now + timedelta(hours=1)
+        private = self.draft("user", slot, "我更喜欢详细", expires_at=end.isoformat(), privacy=Privacy.PRIVATE)
+        self.now = end
+        repeat = self.draft("user", slot, "我喜欢简洁")
+        self.assertEqual(list(self.app.memory.owner_pending_ids()), [private])
+        self.assertEqual([row["id"] for row in self.app.context(self.reader, "", egress=True)["user"]], [repeat])
+
     def test_profile_conflict_expiry_refreshes_only_readers_who_saw_the_conflict(self):
         public_end = self.now + timedelta(hours=1)
         private_end = public_end + timedelta(hours=1)

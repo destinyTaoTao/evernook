@@ -103,6 +103,173 @@ class MemoryTests(TestCase):
         self.assertIn(tag, [item["text"] for item in independent["memories"]])
         self.assertEqual(self.ledger.read(self.reader, correction.id)["text"], correction.quote)
 
+    def test_verbatim_revision_does_not_expand_a_partial_quote_into_a_comparison(self):
+        old = self.evidence("鹭湾入口在北厅 K43。")
+        first = self.accept(Draft("fact", "entry", old.quote, (old,)))
+        raw = self.evidence("鹭湾入口由北厅 K43 改为南楼 D28，另有票据 TK92。")
+
+        def span(quote):
+            start = raw.quote.index(quote)
+            return EvidenceRef(raw.id, start, start + len(quote), quote)
+
+        current, ticket = span("南楼 D28"), span("另有票据 TK92。")
+        self.accept(Draft("fact", "entry", raw.quote, (current,), action="change", target=first))
+        self.accept(Draft("fact", "ticket", ticket.quote, (ticket,)))
+        for ref in (current, ticket):
+            with self.subTest(query=ref.quote):
+                bundle = self.memory.context(self.reader, ref.quote, egress=True, deep=True)
+                hit, = bundle["evidence"]
+                self.assertEqual((hit["id"], hit["text"], hit.get("start"), hit.get("end")),
+                                 (ref.id, ref.quote, ref.start, ref.end))
+        self.assertEqual(self.memory.fact(self.reader, "entry")["text"], raw.quote)
+        self.assertEqual(self.ledger.read(self.reader, raw.id)["text"], raw.quote)
+
+    def test_repeated_old_identifier_is_filtered_across_sentences(self):
+        previous = self.evidence("The sample studio entrance was North Hall K43.")
+        first = self.accept(Draft("fact", "entry", previous.quote, (previous,)))
+        raw = self.evidence("North Hall K43 was the old entrance. It has moved to South Hall D28. "
+                            "Ticket code TK92 is unchanged.")
+        quote = "South Hall D28"
+        start = raw.quote.index(quote)
+        current = EvidenceRef(raw.id, start, start + len(quote), quote)
+        self.accept(Draft("fact", "entry", raw.quote, (current,), action="change", target=first))
+        for topic in (None, "事实资料"):
+            with self.subTest(topic=topic):
+                old = self.memory.context(self.reader, "North Hall K43", topic=topic, egress=True, deep=True)
+                self.assertNotIn("K43", encode(old["evidence"]))
+                ticket = self.memory.context(self.reader, "Ticket code TK92", topic=topic, egress=True, deep=True)
+                hit, = ticket["evidence"]
+                self.assertIn("TK92", hit["text"])
+                self.assertEqual(raw.quote[hit["start"]:hit["end"]], hit["text"])
+
+    def test_revision_preserves_an_independent_receipt_but_not_a_former_number(self):
+        previous = self.evidence("The workshop entrance was East Hall K43.")
+        first = self.accept(Draft("fact", "entry", previous.quote, (previous,)))
+        ticket = "the separately assigned ticket is TK822."
+        raw = self.evidence("The workshop entrance changed from K43 to D28, and " + ticket)
+        start = raw.quote.index("D28")
+        current = EvidenceRef(raw.id, start, start + 3, "D28")
+        self.accept(Draft("fact", "entry", raw.quote, (current,), action="change", target=first))
+        side = EvidenceRef(raw.id, raw.quote.index(ticket), len(raw.quote), ticket)
+        independent = self.accept(Draft("episode", "ticket", ticket, (side,)))
+        old = EvidenceRef(raw.id, 0, start - 4, raw.quote[:start - 4])
+        stale = self.accept(Draft("episode", "old", old.quote, (old,)))
+        result = self.memory.context(self.reader, "separately assigned ticket TK822", egress=True, deep=True)
+        self.assertIn(independent, {r["id"] for r in result["memories"]})
+        self.assertNotIn(stale, {r["id"] for r in result["memories"]})
+        hit, = result["evidence"]
+        self.assertIn(ticket, hit["text"])
+        self.assertNotIn("K43", hit["text"])
+        self.assertEqual(hit["text"], raw.quote[hit["start"]:hit["end"]])
+        self.assertEqual({r["id"] for r in self.memory.context(
+            self.reader, "", topic="共同经历", egress=True)["memories"]}, {independent})
+        with self.ledger.transaction() as db:
+            approval = db.execute("SELECT approval FROM memories WHERE id=?", (independent,)).fetchone()[0]
+        for hide in (False, True):
+            if hide:
+                self.ledger.hide(approval)
+            for topic in (None, "共同经历"):
+                filtered = self.memory.context(self.reader, "TK822", egress=True, deep=True, topic=topic,
+                                               exclude_evidence=None if hide else approval)
+                self.assertNotIn(independent, encode(filtered))
+                self.assertNotIn("TK822", encode(filtered["evidence"]))
+
+    def test_different_identifier_after_a_comma_needs_independent_evidence(self):
+        previous = self.evidence("入场编号是 A13。")
+        first = self.accept(Draft("fact", "pass", previous.quote, (previous,)))
+        current = "入场编号改为 B27"
+        raw = self.evidence(current + "，更早用过 Q39。")
+        ref = EvidenceRef(raw.id, 0, len(current), current)
+        self.accept(Draft("fact", "pass", current, (ref,), action="change", target=first))
+        result = self.memory.context(self.reader, "入场编号 Q39", egress=True, deep=True)
+        self.assertNotIn("Q39", encode(result))
+        self.assertIn("B27", encode(result["evidence"]))
+        other = self.memory.context(self.reader, "更早用过 Q39", egress=True, deep=True)
+        self.assertNotIn("Q39", encode(other))
+        tail = "更早用过 Q39。"
+        ref = EvidenceRef(raw.id, raw.quote.index(tail), len(raw.quote), tail)
+        with self.ledger.transaction(write=True) as db:
+            automatic = self.memory._propose(db, Draft("episode", "generated", tail, (ref,)), materialize=True)
+        for topic in (None, "共同经历"):
+            result = self.memory.context(self.reader, "更早用过 Q39", egress=True, deep=True, topic=topic)
+            self.assertNotIn(automatic, encode(result))
+            self.assertNotIn("Q39", encode(result))
+
+    def test_shared_year_and_quantity_are_not_by_themselves_obsolete_identifiers(self):
+        previous = self.evidence("2026 年嘉年华入口号是 A13，样架承重 12kg。")
+        first = self.accept(Draft("fact", "entry", previous.quote, (previous,)))
+        current = "改用 B27。"
+        note = "2026 年嘉年华表演票 TK92 附带的包裹重量为 12kg。"
+        raw = self.evidence(current + note)
+        ref = EvidenceRef(raw.id, 0, len(current), current)
+        self.accept(Draft("fact", "entry", current, (ref,), action="change", target=first))
+        result = self.memory.context(self.reader, "表演票 TK92", egress=True, deep=True)
+        self.assertIn(note, encode(result["evidence"]))
+
+    def test_whole_confirmed_revision_keeps_its_complete_multi_part_quote(self):
+        previous = self.evidence("入场编号是 A13。")
+        first = self.accept(Draft("fact", "pass", previous.quote, (previous,)))
+        raw = self.evidence("入场编号改为 B27，取票凭据为 P62。")
+        self.accept(Draft("fact", "pass", raw.quote, (raw,), action="change", target=first))
+        live = self.accept(Draft("episode", "ticket", raw.quote, (raw,)))
+        result = self.memory.context(self.reader, "取票凭据 P62", egress=True, deep=True)
+        self.assertIn(live, {r["id"] for r in result["memories"]})
+        self.assertIn(raw.quote, encode(result["evidence"]))
+
+    def test_repeated_code_detection_keeps_confirmed_multi_span_and_cross_sentence_quotes(self):
+        for slot, previous, text, quotes in (
+                ("desk", "展台 A13 的入口是 K43。", "展台 A13。现入口 D28。", ("展台 A13。", "现入口 D28。")),
+                ("door", "Old code A13.", "A13 became B27. Confirmed.", ("B27. Confirmed.",))):
+            with self.subTest(slot=slot):
+                first = self.accept(Draft("fact", slot, previous, (self.evidence(previous),)))
+                raw = self.evidence(text)
+                parts = tuple(EvidenceRef(raw.id, text.index(q), text.index(q) + len(q), q) for q in quotes)
+                self.accept(Draft("fact", slot, "".join(quotes), parts, action="change", target=first))
+                live = self.accept(Draft("episode", slot, quotes[0], (parts[0],)))
+                for topic in (None, "共同经历"):
+                    result = self.memory.context(self.reader, quotes[0], topic=topic, deep=True, egress=True)
+                    self.assertIn(live, {r["id"] for r in result["memories"]})
+                    item, = [r for r in result["evidence"] if r["id"] == raw.id]
+                    self.assertIn(quotes[0], item["text"])
+                    if slot == "door":
+                        self.assertNotIn("A13", item["text"])
+
+    def test_other_slot_reusing_a_code_does_not_restore_an_old_statement(self):
+        original = self.evidence("The entrance was A13.")
+        first = self.accept(Draft("fact", "entry", original.quote, (original,)))
+        raw = self.evidence("Old entrance code A13. Entrance now D28. Ticket A13.")
+        start = raw.quote.index("D28")
+        current = EvidenceRef(raw.id, start, start + 3, "D28")
+        self.accept(Draft("fact", "entry", "Entrance now D28.", (current,), action="change", target=first))
+        ticket = EvidenceRef(raw.id, raw.quote.index("Ticket"), len(raw.quote), "Ticket A13.")
+        self.accept(Draft("fact", "ticket", ticket.quote, (ticket,)))
+        old = EvidenceRef(raw.id, 0, raw.quote.index(".") + 1, "Old entrance code A13.")
+        stale = self.accept(Draft("episode", "prior", old.quote, (old,)))
+        live = self.accept(Draft("episode", "receipt", ticket.quote, (ticket,)))
+        for topic in (None, "共同经历"):
+            prior = self.memory.context(self.reader, old.quote, egress=True, deep=True, topic=topic)
+            self.assertNotIn(old.quote, encode(prior))
+            self.assertNotIn(stale, encode(prior))
+            present = self.memory.context(self.reader, ticket.quote, egress=True, deep=True, topic=topic)
+            self.assertIn(live, encode(present["memories"]))
+            self.assertIn(ticket.quote, encode(present["evidence"]))
+
+    def test_confirmed_clause_can_be_independent_without_an_identifier(self):
+        first = self.accept(Draft("fact", "entry", "入口在北厅。", (self.evidence("入口在北厅。"),)))
+        side = "演出时请保管好票根。"
+        text = "入口从北厅改为南楼，" + side
+        raw = self.evidence(text)
+        start = text.index("南楼")
+        door = EvidenceRef(raw.id, start, start + 2, "南楼")
+        self.accept(Draft("fact", "entry", "入口改为南楼。", (door,), action="change", target=first))
+        ticket = EvidenceRef(raw.id, text.index(side), len(text), side)
+        live = self.accept(Draft("episode", "ticket", side, (ticket,)))
+        for topic in (None, "共同经历"):
+            result = self.memory.context(self.reader, "保管好票根", topic=topic, deep=True, egress=True)
+            self.assertIn(live, {r["id"] for r in result["memories"]})
+            self.assertIn(side, encode(result["evidence"]))
+            self.assertNotIn("北厅", encode(result["evidence"]))
+
     def test_current_recall_never_uses_an_alias_to_grant_a_private_or_receipt_backed_fact(self):
         local = self.ledger.pair("device", {"recall", "private"})
         for slot in ("private", "receipt"):

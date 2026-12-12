@@ -204,6 +204,88 @@ class ConsolidationTests(TestCase):
         self.assertEqual([r["id"] for r in self.read("memories")["items"]], [parents[1][0]])
         self.assertEqual(self.read("memories", state="historical")["items"], [])
 
+    def _retire_location(self, source, quote):
+        memory = self.worker.memory
+        old = memory.propose(Draft("fact", "location", quote, (EvidenceRef(source, 0, len(quote), quote),)))
+        memory.owner_decide(old, accept=True)
+        text = "样例索引改到南厅保存。"
+        key = self.ledger.capture(self.token, Event("revision", "second", "user", text))
+        changed = memory.propose(Draft("fact", "location", text, (EvidenceRef(key, 0, len(text), text),),
+                                       action="change", target=old))
+        memory.owner_decide(changed, accept=True)
+
+    def test_dream_filters_superseded_summaries_before_selecting_eight(self):
+        keep = {self.parent(f"keep-{i}", f"样例索引第 {i} 页已校对。")[0] for i in range(8)}
+        old, source = self.parent("old", "样例索引放在东厅。")
+        self._retire_location(source["id"], source["quote"])
+        with self.ledger.transaction(write=True) as db:
+            # Outside the recent window, the original can only arrive through a selected parent.
+            db.execute("UPDATE evidence SET recorded='2001-01-01T00:00:00Z' WHERE id=?", (source["id"],))
+        with patch.object(self.router, "summarize", return_value=[]) as model:
+            self.assertEqual(self.worker.run_dream()["status"], "completed")
+        self.assertEqual({row["id"] for row in model.call_args.kwargs["background"]}, keep)
+        self.assertNotIn(source["id"], {row["id"] for row in model.call_args.args[2]})
+        self.assertEqual(self.read("memory_detail", id=old)["state"], "historical")
+        self.assertEqual(self.ledger.read(self.token, source["id"])["text"], source["quote"])
+
+    def test_revision_during_dream_does_not_archive_independent_parent(self):
+        old = self.parent("old", "样例索引放在东厅。")
+        live = self.parent("live", "样例索引分段校对。")
+
+        def respond(*args, background, **kwargs):
+            self.assertEqual({row["id"] for row in background}, {old[0], live[0]})
+            self._retire_location(old[1]["id"], old[1]["quote"])
+            return [self.merge([old, live])]
+
+        with patch.object(self.router, "summarize", side_effect=respond):
+            self.assertEqual(self.worker.run_dream()["status"], "completed")
+        self.assertTrue(self.read("memory_detail", id=live[0])["current"])
+        self.assertFalse(self.read("memory_detail", id=old[0])["archived"])
+        self.assertEqual(self.worker.status()["recent"][0]["rejected"], 1)
+        with self.ledger.transaction() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM dream_merges").fetchone()[0], 0)
+
+    def test_wider_merge_quote_cannot_retire_two_supported_parents(self):
+        old, valid = "样例索引放在东厅。", "样例索引分段校对。"
+        key = self.ledger.capture(self.token, Event("fixture", "one", "user", old + valid))
+        self._retire_location(key, old)
+        ref = EvidenceRef(key, len(old), len(old + valid), valid)
+        with self.ledger.transaction(write=True) as db:
+            first = self.worker.memory._propose(db, Draft("episode", "one", valid, (ref,), topic="工作项目"),
+                                                materialize=True)
+        second = self.parent("two", "样例索引分段构建。")
+        parents = [(first, {"id": key, "quote": old + valid}), second]
+        self.assertEqual(self.run_daily([self.merge(parents)])["status"], "completed")
+        self.assertEqual({row["id"] for row in self.read("memories", kind="episode")["items"]},
+                         {first, second[0]})
+        self.assertEqual(self.worker.status()["recent"][0]["rejection_reasons"], {"unsupported_merge_parent": 1})
+        self.assertFalse(self.read("memories", state="all", kind="insight")["items"])
+
+    def test_merge_cannot_depend_on_the_parent_it_will_archive(self):
+        memory = self.worker.memory
+        old = "入口是 A13。"
+        source = self.ledger.capture(self.token, Event("door", "old", "user", old))
+        original = memory.propose(Draft("fact", "entry", old, (EvidenceRef(source, 0, len(old), old),)))
+        memory.owner_decide(original, accept=True)
+        ticket = "样例索引凭据是 TK82。"
+        raw = "入口由 A13 改为 B27，" + ticket
+        key = self.ledger.capture(self.token, Event("door", "change", "user", raw))
+        start = raw.index("B27")
+        ref = EvidenceRef(key, start, start + 3, "B27")
+        change = memory.propose(Draft("fact", "entry", "改为 B27。", (ref,), action="change", target=original))
+        memory.owner_decide(change, accept=True)
+        side = EvidenceRef(key, raw.index(ticket), len(raw), ticket)
+        first = memory.propose(Draft("episode", "receipt", ticket, (side,), topic="工作项目"))
+        memory.owner_decide(first, accept=True)
+        second = self.parent("index", "样例索引已经完成校对。")
+        parents = [(first, {"id": key, "quote": ticket}), second]
+        self.assertTrue(self.read("memory_detail", id=first)["current"])
+        self.assertEqual(self.run_daily([self.merge(parents)])["status"], "completed")
+        self.assertEqual({row["id"] for row in self.read("memories", kind="episode")["items"]},
+                         {first, second[0]})
+        self.assertEqual(self.worker.status()["recent"][0]["rejection_reasons"], {"unsupported_merge_parent": 1})
+        self.assertFalse(self.read("memories", state="all", kind="insight")["items"])
+
     def test_historical_approval_text_and_noncurrent_parent_are_excluded(self):
         first = self.parent("one", "样例索引先检查页码")
         second = self.parent("two", "样例索引随后检查色标")

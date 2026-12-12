@@ -7,7 +7,7 @@ import json
 import sqlite3
 from typing import Any
 
-from .citations import CONTROLS, catalog_supports
+from .citations import CONTROLS, LITERAL, PRIOR_JOIN, SOURCE_VISIBLE, catalog_supports
 from .memory import ACTION_KINDS, KINDS, USER_CONFLICT, Memory, _explicit_action
 from .memory import NO_RECEIPTS as NO_RECEIPTS
 from .models import MemoryFailure, encode, timestamp
@@ -199,19 +199,15 @@ def _memory_detail(db: sqlite3.Connection, ceiling: int, key: str) -> dict[str, 
 
 # The head and fact candidates are chosen before applying the reader's visibility.
 # A hidden or Private replacement still prevents the older value becoming current.
-_SOURCE_VISIBLE = """m.privacy<=?1 AND NOT EXISTS (
-    SELECT 1 FROM refs r JOIN evidence e ON e.id=r.evidence
-    LEFT JOIN approval_intents a ON a.evidence=r.evidence
-    WHERE r.memory=m.id AND (e.hidden=1 OR e.privacy>?1 OR a.evidence IS NOT NULL))
-    AND NOT EXISTS (SELECT 1 FROM memory_basis b JOIN evidence e ON e.id=b.evidence
-        WHERE b.memory=m.id AND (e.hidden=1 OR e.privacy>?1))
-    AND NOT EXISTS (SELECT 1 FROM evidence e WHERE e.id=m.approval AND (e.hidden=1 OR e.privacy>?1))"""
+_SOURCE_VISIBLE = SOURCE_VISIBLE
+
+_LATEST_ACTIVE = """m.seq>coalesce((SELECT cutoff FROM memory_blocks WHERE kind=m.kind AND slot=m.slot),0)
+    AND m.seq=(SELECT max(h.seq) FROM memories h WHERE h.kind=m.kind AND h.slot=m.slot AND h.state='active')"""
 
 _VERSION = f"""CASE WHEN m.state='archived' THEN 'historical' WHEN m.state!='active' THEN m.state
     WHEN m.body='' OR m.action IN ('close','retract','dispute') OR m.valid>?2 OR m.expires<=?2 THEN 'historical'
     WHEN m.kind='fact' THEN CASE WHEN m.id IN (SELECT id FROM effective) THEN 'current' ELSE 'historical' END
-    WHEN m.seq<=coalesce((SELECT cutoff FROM memory_blocks WHERE kind=m.kind AND slot=m.slot),0)
-      OR m.seq<>(SELECT max(h.seq) FROM memories h WHERE h.kind=m.kind AND h.slot=m.slot AND h.state='active')
+    WHEN NOT ({_LATEST_ACTIVE})
       OR (m.kind='user' AND EXISTS ({USER_CONFLICT.format(ceiling="?1", now="?2")}))
     THEN 'historical' ELSE 'current' END"""
 
@@ -232,7 +228,9 @@ def _catalog_ctes(db: sqlite3.Connection, *, inclusion: str = "1") -> str:
     deps = ("SELECT item,fact FROM action_facts" if
             db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='action_facts'").fetchone()
             else _LEGACY_DEPENDENCIES)
-    # Rank before source checks. Resolve shared citations once per source, before counts and paging.
+    live = f"({_VERSION})='current' AND {_SOURCE_VISIBLE} AND {_ACTION_VISIBLE} AND ({inclusion})"
+    # A live whole-source assertion cannot restrict the source. If any other
+    # citation can, collect every controlling span before counting or paging.
     return f"""WITH candidates AS (
         SELECT f.id,f.slot,f.action,f.valid,f.decided,f.seq,f.target FROM memories f
         WHERE f.kind='fact' AND f.state='active' AND f.decided<=?2 AND f.seq>coalesce((
@@ -244,18 +242,24 @@ def _catalog_ctes(db: sqlite3.Connection, *, inclusion: str = "1") -> str:
       usable AS (SELECT m.id FROM memories m JOIN effective f ON f.id=m.id
         WHERE m.action NOT IN ('retract','dispute') AND (m.expires IS NULL OR m.expires>?2) AND {_SOURCE_VISIBLE}),
       deps AS ({deps}),
-      controls AS (
-        SELECT r.evidence,json_group_array(json_array(r.start,r.end,
-            CASE WHEN ({_VERSION})='current' AND {_SOURCE_VISIBLE} AND {_ACTION_VISIBLE} AND ({inclusion})
-                 THEN 1 ELSE 0 END,
-            CASE WHEN m.kind IN ('fact','user') AND m.base IS NOT NULL THEN m.body END)) AS spans
-        FROM memories m CROSS JOIN refs r ON r.memory=m.id
+      restricted AS (
+        SELECT DISTINCT r.evidence FROM memories m CROSS JOIN refs r ON r.memory=m.id
         WHERE m.privacy<=?1 AND {CONTROLS} AND EXISTS (
             SELECT 1 FROM refs linked JOIN memories s ON s.id=linked.memory
             WHERE linked.evidence=r.evidence AND s.kind IN ('episode','experience','insight')
               AND s.state='active' AND s.privacy<=?1)
+          AND (({live}) IS NOT TRUE OR (m.kind IN ('fact','user') AND m.base IS NOT NULL
+            AND (r.start<>0 OR r.end<>length(m.body) OR m.body<>(SELECT body FROM evidence WHERE id=r.evidence))))),
+      controls AS (
+        SELECT r.evidence,json_group_array(json_array(r.start,r.end,
+            CASE WHEN {live} THEN 1 ELSE 0 END,
+            CASE WHEN m.kind IN ('fact','user') AND m.base IS NOT NULL THEN m.body END,prior.body,
+            CASE WHEN m.kind IN ('episode','experience','insight') THEN m.body END,m.id)) AS spans
+        FROM restricted CROSS JOIN refs r ON r.evidence=restricted.evidence
+        CROSS JOIN memories m ON m.id=r.memory {PRIOR_JOIN}
+        WHERE m.privacy<=?1 AND (({CONTROLS}) OR ({LITERAL}))
         GROUP BY r.evidence),
-      unsupported AS (
+      unsupported AS MATERIALIZED (
         SELECT r.memory FROM controls c JOIN evidence e ON e.id=c.evidence
         JOIN refs r ON r.evidence=c.evidence JOIN memories s ON s.id=r.memory
         WHERE s.kind IN ('episode','experience','insight') AND s.state='active'

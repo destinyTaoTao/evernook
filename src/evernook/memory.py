@@ -349,6 +349,9 @@ class Memory:
         pattern = SAFE_PREFERENCES.get(draft.slot)
         if draft.kind != "user" or privacy != Privacy.NORMAL or not pattern or len(draft.refs) != 1:
             return False
+        # The literal preference grammar cannot attest to separately supplied dates.
+        if draft.valid_at is not None or draft.expires_at is not None:
+            return False
         quote = draft.refs[0]
         row = db.execute("SELECT role,body FROM evidence WHERE id=?", (quote.id,)).fetchone()
         original = row["body"]
@@ -503,7 +506,7 @@ class Memory:
     def _current_lookup(db: sqlite3.Connection, now: str, ceiling: int, exclude: str | None) -> CurrentLookup:
         """Cache current values only within this authorized read transaction."""
         @lru_cache(maxsize=256)
-        def lookup(kind: str, slot: str) -> sqlite3.Row | None:
+        def direct(kind: str, slot: str) -> sqlite3.Row | None:
             if kind == "fact":
                 row = Memory._fact(db, slot, now, now, ceiling)
             else:
@@ -516,7 +519,12 @@ class Memory:
             if kind != "fact" and not db.execute(
                     f"SELECT 1 FROM memories m WHERE m.id=? AND {NO_RECEIPTS}", (row["id"],)).fetchone():
                 return None
-            if kind in SUMMARY_KINDS and not summary_supported(db, row["id"], lookup, ceiling):
+            return row
+
+        @lru_cache(maxsize=256)
+        def lookup(kind: str, slot: str) -> sqlite3.Row | None:
+            row = direct(kind, slot)
+            if row and kind in SUMMARY_KINDS and not summary_supported(db, row["id"], direct, ceiling):
                 return None
             return row
 
