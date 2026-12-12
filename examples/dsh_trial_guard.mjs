@@ -8,6 +8,8 @@ const fact = "mcp__evernook__read_fact";
 const factKey = /^fact:[a-f0-9]{32}$/u;
 const topic = "mcp__evernook__read_topic";
 const browseTools = ["mcp__evernook__memory_map", topic];
+const memoryTools = [recall, fact, ...browseTools];
+const numberCallNames = [...memoryTools, "recall"];
 const denialCode = "EVERNOOK_TRIAL_TOOLS";
 const denied = {
   reason: "This memory trial only enables EverNook read tools permitted for the current turn.",
@@ -26,6 +28,7 @@ function hostHistory(state) {
 function permissions(state) {
   // Close model tools before dsh assembles the next request. Only the
   // separately admitted host execution may temporarily resolve read_fact.
+  if (state.numberEvidence || state.independentDesign || state.clarification) return [];
   if (hostHistory(state)) return state.hostCall ? [fact] : [];
   const names = state.browsing ? [...browseTools] : [];
   if (!state.stopped) names.push(recall);
@@ -46,6 +49,10 @@ function requestsQuotes(text) {
   });
 }
 
+const historyMarker = /上(?:一)?版|旧版|(?:变更|修改|更改|调整|更新|改动)前|原先|之前|以前|\bprevious\b/iu;
+// A second task may still need tools even when the first is self-contained.
+const additionalRequest = /顺便|另外|此外|另请|同时|一并|还要|再帮我|也请|[，,。！？!?]\s*(?:(?:再|也|还)(?:帮我)?(?:查|找|告诉|确认|核对)|[^，,。！？!?]+[？?])/u;
+
 // Narrow only an explicit request for a single fact's history. Merely seeing
 // a fact in a receipt (or a tool name in a quote) is not a request to trace it.
 function historyRequest(text) {
@@ -54,35 +61,160 @@ function historyRequest(text) {
   const request = text
     .replace(/(?:不需要|不必|不用|不要|无需|别|勿|不)\s*(?:提供|附带|附上|返回|引用|显示|包含|给出|给我|看|带)?\s*(?:原话|原句|原文|引文)/gu, "")
     .replace(/(?:原话|原句|原文|引文)\s*(?:就|也)?(?:不需要|不必|不用|不要|无需)|include_quotes\s*=\s*false/giu, "");
-  const history = /上(?:一)?版|旧版|(?:变更|修改|更改|调整|更新|改动)前|原先|之前|以前|\bprevious\b/iu.exec(request);
+  const history = historyMarker.exec(request);
   if (!history || !/事实键|\bread_fact\b|追溯|(?:查|读|找).*?(?:上一版|旧版本)/iu.test(request)) return;
-  if (/分别|各自|多个|多条|两个|两条|对比|比较|还要查|再查|另查|不|无需|别|勿|禁止|省略|翻译|截至|早于|更早|valid_at|known_at|previous\s*=\s*false/iu.test(request)) return;
+  if (additionalRequest.test(request)
+    || /分别|各自|多个|多条|两个|两条|对比|比较|再查|另查|不|无需|别|勿|禁止|省略|翻译|截至|早于|更早|valid_at|known_at|previous\s*=\s*false/iu.test(request)) return;
   // A conjunction may join two targets even after the temporal expression.
   const before = request.slice(0, history.index).replace(/事实键\s*[和与及]\s*$/u, "");
   const after = request.slice(history.index).replace(/[和与及]\s*(?:当时的?)?(?:原话|原句|原文|引文|事实键)/gu, "");
   if (/[和与及]/u.test(before + after)) return;
-  return { quotes: request === text && requestsQuotes(text) };
+  return { question: text, quotes: request === text && requestsQuotes(text) };
 }
 
 function queryId(args) {
   return JSON.stringify([args.topic ?? null, args.deep === true, args.query.normalize("NFKC").trim().replace(/\s+/gu, " ")]);
 }
 
+// Limit one explicit fact lookup at a time. This is a request budget, not
+// evidence that two differently worded searches would return the same key.
+function historyScope(call, question) {
+  if (call?.type !== "tool-call" || call.name !== recall || typeof call.arguments !== "string") return;
+  let args;
+  try { args = JSON.parse(call.arguments); } catch { return; }
+  const query = args?.query;
+  if (typeof query !== "string" || !/[^\s\p{White_Space}\u001c-\u001f]/u.test(query)
+    || query.includes("\0") || !query.isWellFormed() || Buffer.byteLength(query) > 4096
+    || Object.keys(args).some(key => !["query", "topic", "deep", "format", "budget"].includes(key))
+    || (args.topic != null && (typeof args.topic !== "string" || !args.topic.trim()))
+    || (args.deep !== undefined && typeof args.deep !== "boolean")
+    || (args.format !== undefined && !["markdown", "json"].includes(args.format))
+    || (args.budget !== undefined && (!Number.isInteger(args.budget) || args.budget < 512 || args.budget > 65536))) return;
+  // Compare the whole subject and attribute, not just the first noun.
+  // Only explicit history operators may differ. Never rewrite the query.
+  const compact = text => text.replace(/(?<=\p{sc=Han})\s+(?=\p{sc=Han})/gu, "");
+  const terms = query.trim().split(/\s+/u)
+    .filter(term => !/^(?:事实键|变更记录|变更前|上一版|旧版|原句|原话)$/u.test(term))
+    .map(term => term.replace(/^(?:旧版|上一版|变更前)(?=\p{sc=Han}{2})/u, ""));
+  // A standalone trailing change verb can abbreviate the user's "…前".
+  // Don't strip it from a field name or infer an operation absent from the request.
+  const suffix = terms.at(-1);
+  if (terms.length > 1 && suffix.length > 1 && historyMarker.exec(question)?.[0] === suffix + "前") terms.pop();
+  const target = compact(terms.join(" "));
+  // A substring may name only an attribute shared by several subjects.
+  // Require the entire operand between the user's verb and history marker.
+  const command = /^(?:请)?(?:帮我)?(?:先)?(?:追溯|查出|查找|查询|查|读取|读|找出|找)\s*/u.exec(question);
+  if (!command || target.length < 2) return;
+  const operand = compact(question.slice(command[0].length));
+  if (!operand.startsWith(target)) return;
+  const rest = operand.slice(target.length).split(/[，,。！？!?]/u, 1)[0].trim().replace(/^的\s*/u, "");
+  if (rest !== "事实键") {
+    // "旧版" inside a name is not the end of the requested field.
+    const marker = historyMarker.exec(rest);
+    if (marker?.index !== 0 || !/^(?:的?(?:版本|记录))?(?:[和与及](?:当时的?)?(?:原话|原句|原文|引文))?$/u
+      .test(rest.slice(marker[0].length))) return;
+  }
+  return JSON.stringify([args.topic ?? null, args.deep === true, args.budget ?? 16384, target]);
+}
+
+function firstLookupOnly(frames, types, model, question) {
+  const finish = frames.at(-1);
+  if (finish?.type !== "finish" || finish.reason?.kind !== "tool-calls") return;
+  const ids = new Set();
+  let i = 0, scope, keep;
+  while (frames[i]?.type === "block-start") {
+    const { index, blockType } = frames[i++];
+    if (blockType !== "tool-call" || !Number.isSafeInteger(index) || index < 0 || types.has(index)) return;
+    types.set(index, blockType);
+    const deltas = [];
+    while (frames[i]?.type === "tool-call-delta") deltas.push(frames[i++]);
+    const end = frames[i++];
+    if (end?.type !== "block-end" || end.index !== index) return;
+    const call = end.block;
+    const key = historyScope(call, question);
+    if (!key || (scope && key !== scope) || typeof call.id !== "string" || !call.id.trim() || ids.has(call.id)) return;
+    if (deltas.some(d => d.index !== index || d.id !== call.id || (d.name !== undefined && d.name !== recall)
+      || typeof d.argumentsDelta !== "string")) return;
+    const raw = deltas.map(d => d.argumentsDelta).join("");
+    if (raw && raw !== call.arguments) return;
+    ids.add(call.id);
+    scope = key;
+    keep ??= i;
+  }
+  if (ids.size < 2 || frames.slice(i, -1).some(frame => frame.type !== "usage")) return;
+  const output = [...frames.slice(0, keep), ...frames.slice(i, -1)];
+  const replay = finish.replayState;
+  if (replay === undefined) return [...output, finish];
+  // dsh replays per-block metadata in first-seen order, including signed
+  // reasoning. Never splice an unfamiliar or inconsistent replay format.
+  const { response, blocks } = replay ?? {};
+  if (response?.kind !== "deepseek-messages" || response.version !== 1 || !model || response.model !== model
+    || !Array.isArray(blocks) || blocks.length !== types.size
+    || [...types.values()].some((type, n) => blocks[n]?.type !== type || (blocks[n].signature !== undefined
+      && (type !== "reasoning" || typeof blocks[n].signature !== "string")))) return;
+  const retained = blocks.slice(0, blocks.length - ids.size + 1);
+  return [...output, { ...finish, replayState: { ...replay, blocks: retained } }];
+}
+
+async function* historyLookups(stream, current, model, question) {
+  // Commit a complete proposal before dsh records assistant/message and
+  // schedules the batch. A later tool guard cannot unpublish extra calls.
+  const types = new Map();
+  const tail = [];
+  let eligible = true, reasoning;
+  try {
+    for await (const frame of stream) {
+      if (eligible && !tail.length) {
+        const { type, index } = frame;
+        if (reasoning !== undefined) {
+          if (index !== reasoning) eligible = false;
+          else if (type === "block-end" && frame.block?.type === "reasoning") reasoning = undefined;
+          else if (type !== "reasoning-delta") eligible = false;
+        } else if (type === "block-start" && frame.blockType === "reasoning" && !types.has(index)
+                   && Number.isSafeInteger(index) && index >= 0) {
+          reasoning = index;
+          types.set(index, "reasoning");
+        } else if (type === "block-start" && frame.blockType === "tool-call") {
+          tail.push(frame);
+          continue;
+        } else eligible = false;
+      }
+      if (tail.length) {
+        tail.push(frame);
+        if (tail.length < 4096 && current()) continue;
+        eligible = false;
+        yield* tail;
+        tail.length = 0;
+      } else yield frame;
+    }
+  } catch (error) {
+    yield* tail;
+    throw error;
+  }
+  if (tail.length) {
+    const selected = current() ? firstLookupOnly(tail, types, model, question) : undefined;
+    yield* selected ?? tail;
+  }
+}
+
 // After the last tool is removed, DeepSeek may return a literal call as text.
 // Recognize only a standalone envelope. Never use its arguments as evidence.
-function isCallText(text) {
+function isCallText(text, { verified = false, names = memoryTools } = {}) {
   const normalized = text.trim().replaceAll("｜", "|");
   const start = "<||DSML|| calls>";
   const end = "</||DSML|| calls>";
   if (!normalized.startsWith(start) || !normalized.endsWith(end)) return false;
   const calls = normalized.slice(start.length, -end.length).split("</||DSML|| invoke>");
   if (calls.pop().trim() || !calls.length) return false;
+  // A single literal invocation can name a tool that never existed. Only
+  // replace it when we already have the answer. Empty searches and batches
+  // still require every operation to be a recognized memory tool.
+  const single = verified && calls.length === 1;
   return calls.every(call => {
     const tag = call.trim();
-    const opening = [recall, fact, ...browseTools].map(name => '<||DSML|| invoke name="' + name + '">')
-      .find(prefix => tag.startsWith(prefix));
-    if (!opening) return false;
-    const fields = tag.slice(opening.length).split("</||DSML|| parameter>");
+    const opening = /^<\|\|DSML\|\| invoke name="([^\s"<>\p{Cc}]+)">/u.exec(tag);
+    if (!opening || (!single && !names.includes(opening[1]))) return false;
+    const fields = tag.slice(opening[0].length).split("</||DSML|| parameter>");
     return !fields.pop().trim() && fields.every(field =>
       /^\s*<\|\|DSML\|\| parameter name="[^"<>]+"(?: string="(?:true|false)")?>[^<]*$/u.test(field));
   });
@@ -104,88 +236,215 @@ function historyAnswer(args, history) {
   return ["旧版：" + history.text, ...history.quotes.map(quote => "原话：" + JSON.stringify(quote.text))].join("\n");
 }
 
-function userText(message) {
+function plainText(message) {
   const block = message?.content?.[0];
   return message?.content?.length === 1 && block?.type === "text" && typeof block.text === "string"
-    ? block.text.trim() : "";
+    ? block.text : undefined;
 }
 
-function clarificationContext(messages, messageId) {
-  if (!Array.isArray(messages) || messageId === undefined) return;
-  const [previous, current] = messages.filter(message => message?.role === "user" && message.source?.kind === "user").slice(-2);
-  if (current?.id !== messageId) return;
+function userText(message) {
+  return plainText(message)?.trim() ?? "";
+}
+
+function isUser(message) {
+  return message?.role === "user" && message.source?.kind === "user";
+}
+
+const numberField = String.raw`[\p{sc=Han}]{0,12}?(?:编号|号码|代号|代码|号)`;
+const currentQualifier = /(?:刚(?:换|改|更新)的(?:新)?|最新(?:的)?|新的|当前(?:使用|用)?(?:的)?|现在(?:使用|用)?的|现用(?:的)?)/u.source;
+const numberStatement = new RegExp(String.raw`^(?:我(?:现在|正在|准备|要)(?:去|来|交|领|取|核对|处理)\p{sc=Han}{1,31}[，,]\s*)?${currentQualifier}(${numberField})\s*(?:是|为|[：:])\s*([A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*)(?:[。.,，]\s*|$)`, "u");
+const numberCommand = new RegExp(String.raw`^(?:请)?(?:只|直接)?(?:报|说|回(?:复)?|给(?:出|我)?|告诉我)(?:哪(?:一)?个)?${currentQualifier}?(${numberField})[？?。.]?$`, "u");
+const numberQuestion = new RegExp(String.raw`^${currentQualifier}?(${numberField})是(?:什么|多少|哪个)[？?。.]?$`, "u");
+const uncertainNumber = /不|没|未|旧|之前|以前|原先|更早|另|别(?:的|家|处)|其[他它余]|各自|分别|前者|后者|第[二三四五六七八九十]|和|与|或|以及|如果|假如|假设|示例|样例|例子|举(?:个)?例|比如|例如|转述|复述|引用|演示|模拟|听说|据说|可能|也许|大概|待确认/u;
+const numberReference = String.raw`(?:这(?:一)?个?(?:新(?:的)?)?|刚(?:才)?(?:给|说|报)(?:了)?的(?:这个)?|新(?:的)?|${currentQualifier})(${numberField})`;
+const writeReminder = String.raw`(?:写|拟)(?:一?[个句条])?(?:新(?:的)?|简短(?:的)?)?(?:取件|领取|交接|核对)?提醒`;
+const reminderWithNumber = new RegExp(String.raw`^用${numberReference}${writeReminder}$`, "u");
+const reminderThenNumber = new RegExp(String.raw`^${writeReminder}[，,]\s*(?:把${numberReference}(?:放进去|加进去|写进去|写上)|带上${numberReference})$`, "u");
+
+function suppliedNumber(text) {
+  const match = numberStatement.exec(text);
+  if (!match || match[2].length > 32 || !/[0-9]/u.test(match[2]) || uncertainNumber.test(match[0])) return;
+  return { field: match[1], value: match[2], rest: text.slice(match[0].length) };
+}
+
+function requestedNumber(text) {
+  if (uncertainNumber.test(text)) return;
+  // A short relative location can precede the question. A named destination
+  // can introduce a different referent and stays on the normal lookup path.
+  const question = text.replace(/^(?:我)?(?:刚|已经)?到(?:[这那][里儿]|前台|[前后]门|[前后左右内外上下][侧边面])?了[，,]\s*/u, "")
+    .replace(/[？?。，,]\s*只(?:回(?:复)?|给(?:出)?|报)(?:编号|号码|代号|代码|号)[。.]?$/u, "");
+  return numberCommand.exec(question)?.[1] ?? numberQuestion.exec(question)?.[1];
+}
+
+function reminderNumberField(text) {
+  if (uncertainNumber.test(text)) return;
+  const command = text.replace(/^(?:请(?:你)?)?(?:帮我|给我)?\s*/u, "").replace(/[。.!！]$/u, "");
+  const suffix = reminderThenNumber.exec(command);
+  return reminderWithNumber.exec(command)?.[1] ?? suffix?.[1] ?? suffix?.[2];
+}
+
+function currentNumberEvidence(session, message) {
+  const requestText = plainText(message);
+  if (message.id == null || !requestText?.trim()) return;
+  const text = requestText.trim();
+  let supplied = suppliedNumber(text);
+  const prompt = supplied?.rest ?? text;
+  const reminderReference = reminderNumberField(prompt);
+  const requested = reminderReference ?? requestedNumber(prompt);
+  if (!requested) return;
+  let source = message;
+  if (!supplied) {
+    // The claim has not entered the step yet. Do not look past the latest
+    // genuine user message to find an older matching statement.
+    source = session.deriveMessages?.().findLast(isUser);
+    if (source?.id == null || source.id === message.id) return;
+    supplied = suppliedNumber(userText(source));
+    if (!supplied || (supplied.rest && !/^(?:这条)?只回(?:复)?收到[。.!！]?$/u.test(supplied.rest))) return;
+  }
+  const { field, value } = supplied;
+  const reminder = reminderReference !== undefined;
+  if (requested !== field && !(reminder && /^(?:号|编号|号码)$/u.test(requested))) return;
+  return { requestId: message.id, requestText, sourceId: source.id, sourceText: plainText(source), field, value, reminder };
+}
+
+function hasNumberEvidence(messages, evidence) {
+  if (!Array.isArray(messages)) return false;
+  const users = messages.filter(isUser);
+  const prompt = users.at(-1);
+  const source = evidence.sourceId === evidence.requestId ? prompt : users.at(-2);
+  return prompt?.id === evidence.requestId && plainText(prompt) === evidence.requestText
+    && source?.id === evidence.sourceId && plainText(source) === evidence.sourceText;
+}
+
+const designVerb = "(?:设计|拟定|制定|构思|编排)";
+const designRequest = String.raw`(?:(?:请(?:你)?|麻烦(?:你)?|你能)?(?:帮我)?|我想(?:请你|让你)?|我要你)\s*`;
+const explicitDesign = new RegExp(String.raw`^${designRequest}(?:(?:全新|从零|从头)(?:开始)?(?:来)?${designVerb}|(?:给[^。！？!?，,]{1,40}?\s*)?${designVerb}(?:出)?(?:一?[个套份版条种组段])?全新(?:的)?[^、，,。！？!?]+)`, "u");
+const delegatedDesign = new RegExp(String.raw`^(?:[^\s]{1,20}?)?(?:由你|交给你|你来)(?:自行|自主|自由|临时|全新|从头|从零)(?:来)?(?:${designVerb}|决定)$|^(?:(?:这(?:一)?[张个套份条次项]|本(?:轮|次))[^\s]{0,22}?)?(?:请你|麻烦你|请|你)(?:自己|自行|自主)(?:来)?${designVerb}`, "u");
+
+function independentDesign(text) {
+  // A current list can contain enumeration commas. Look for an explicit
+  // design decision, while keeping independently requested lookups available.
+  const request = text.replace(/(?:^|(?<=[。！!]))\s*(?:请)?(?:不要|不用|不必|无需|别)(?:去|再)?(?:翻(?:看|查)?|查(?:阅|看)?|参考|使用|沿用)(?:(?:以往|以往的|过去的?|以前的?|历史|旧的?)(?:记录|资料|记忆|方案|设计)|(?:旧)?记忆|旧惯例)[，,。！!]\s*/gu, "");
+  // Quotes can be material, but their contents cannot authorize this route.
+  const command = request.replace(/「[^」]*」|『[^』]*』|“[^”]*”|‘[^’]*’|《[^》]*》|"[^"]*"|'[^']*'|`[^`]*`/gu, "▯");
+  if (quoteMark.test(command) || additionalRequest.test(command)
+    || /[；;\n]|翻译|译成|复述|转述|引用|举例|示例|例如|比如|如果|假如|假设|要是|除非|倘若|若|不是|并非|不想|不由|不要|不用|不必|不需要|不能|没(?:有)?让|他让我|她让我|(?:他|她|有人|别人)说/u.test(command)
+    || /对比|比较|根据|参考|沿用|照旧|遵循|偏好|习惯|惯例|约定|往常|以往|过往|过去|以前|之前|原先|原本|常用|上(?:回|次|周|个月|一版)|旧(?:的|版|方案|记录|设计)/u.test(command)
+    || /浏览记忆|(?:先|再|请|帮我|务必)查|查询|查找|查一下|查一查|回顾|回忆|翻(?:查|看|阅)|\bread_fact\b/u.test(command)
+    || /参照|依照|照着|基于|(?:^|[，,。！？!?])\s*(?:请|仍|还是|就|继续|必须)?按/u.test(command)) return false;
+  return command.split(/[，,。！？!?]/u).some(part => {
+    const clause = part.trim();
+    return explicitDesign.test(clause) || delegatedDesign.test(clause);
+  });
+}
+
+const classifier = "[个项条份场件家种位本部笔台封次]";
+const oneWhich = new RegExp(`^哪(?:一)?${classifier}$`, "u");
+const singleReference = new RegExp(`^(?:(?:我)?(?:刚|已经)?到([^，,。！？!?\\n]{0,16})了[，,]\\s*)?(?:这|那)(?:一)?${classifier}[^，,。！？!?\\n]{1,48}[？?]$`, "u");
+const optionName = String.raw`[\p{L}\p{N}][\p{L}\p{N} _·-]{0,39}?`;
+const pairStatement = new RegExp(String.raw`^(?:(?:备选(?:项)?(?:是|有)|(?:有)?两个(?:备选|选项)[：:])\s*)?(${optionName})\s*(?:和|与|或(?:者)?|还是|、|及)\s*(${optionName})(?:都(?:在|位于|是|可选)([^，,。！？!?\n]{0,40}))?[，,。]\s*(?:我)?(?:还|尚)(?:没(?:有)?|未)(?:决定|确定|定|选好|选)(?:先)?(?:去|看|参加|选|用|做|办|拿|取|读|处理)?(?:哪(?:一)?${classifier})?[。.!！]?(?:\s*(?:这条)?只回(?:复)?收到[。.!！]?)?$`, "u");
+const quoteMark = /[「」『』“”‘’《》"'`]/u;
+
+function clarificationContext(previous, message) {
+  if (message.id == null) return;
   const before = userText(previous);
-  const question = userText(current);
-  const undecided = /(?:还|尚)(?:没(?:有)?|未)(?:决定|确定|定|选)/u.exec(before);
-  if (!undecided
-    || /选(?:了|定|好(?:了|的))|就选|改选|定了|决定了/u.test(before.slice(undecided.index + undecided[0].length))
-    || !/^(?:[^，,。！？!?\n]+[，,]\s*)?(?:这|那)(?:一)?[个项条份场件家种位本部笔台封次][^。！？!?\n]+[？?]$/u.test(question)
-    || /翻译|译成|换(?:个|一)?话题|改问|另(?:一个|一件)|两[个项条份场件家种位本部笔台封次]|各自|分别|都(?:要|问|说)|前者|后者|选(?:了|定)|就选|改选/u.test(question)) return;
-  return { before, question };
+  const question = userText(message);
+  const pair = pairStatement.exec(before);
+  const reference = singleReference.exec(question);
+  if (!pair || !reference || quoteMark.test(question)
+    || /翻译|译成|换(?:个|一)?话题|改问|另(?:一个|一件|一场)|两[个项条份场件家种位本部笔台封次]|各自|分别|都(?:要|问|说)|前者|后者|第[一二三四五六七八九十]|最(?:先|后)|首(?:个|场)|选(?:了|定)|就选|改选|对比|比较|如果|假如|假设/u.test(question)) return;
+  const choices = [pair[1].trim(), pair[2].trim()];
+  if (choices.some(choice => /和|与|或|及|还是|(?:^|\s)(?:and|or)(?:$|\s)|^我|想去|要去|已经|没(?:有)?定|如果|例如|比如|翻译|转述|原(?:文|句|话)|理解|文本|引文/u.test(choice))
+    || choices[0].includes(choices[1]) || choices[1].includes(choices[0]) || choices.some(choice => question.includes(choice))) return;
+  const location = pair[3]?.replace(/^(?:这个|那个|同一个|同一处)/u, "").trim();
+  if (reference[1] && reference[1] !== location) return;
+  return { previousId: previous.id, before, question, choices };
 }
 
-function clarifyAnswer(text, { before, question }) {
-  // Only a single explicit clarification can replace the unsupported preamble
-  // or follow-up. Do not infer the choices from the assistant's prose.
-  const parts = text.split(/[？?]/u);
-  if (parts.length !== 2) return;
-  const ask = parts[0].split(/[。！!\n]/u).at(-1).trim();
-  const cue = /^(?:请问[，,]?\s*)?你(?:指的是|说的是|想问的是)(?:哪(?:一)?[个项条份场件家种位本部笔台封次][，,：:])?/u.exec(ask);
-  if (!cue) return;
-  const choices = ask.slice(cue[0].length).split("还是").map(item =>
-    item.trim().replace(/^[“‘「『"']|[”’」』"']$/gu, ""));
-  if (choices.length !== 2 || choices.some(item => !item || question.includes(item) || !before.includes(item))) return;
-  const [first, second] = choices;
-  if (first.includes(second) || second.includes(first)) return;
-  const [left, right] = choices.sort((a, b) => before.indexOf(a) - before.indexOf(b));
-  const between = before.slice(before.indexOf(left) + left.length, before.indexOf(right));
-  if (!/^[\s”’」』"']*(?:和|与|或(?:者)?|还是|、|及)[\s“‘「『"']*$/u.test(between)) return;
-  return `你指的是「${first}」还是「${second}」？`;
+function groundedQuestion(text, choices) {
+  // A model may phrase the same two choices in either order. Validate the
+  // whole visible response, including anything outside the question itself.
+  const trimmed = text.trim();
+  if (!/[？?]$/u.test(trimmed)) return false;
+  const parts = trimmed.slice(0, -1).replace(/^(?:请问[，,]?\s*)?你(?:指的是|说的是|想问的是|指|说的)(?:哪(?:一)?[个项条份场件家种位本部笔台封次][，,：:])?\s*/u, "")
+    .split(/[？?：:，,]\s*/u);
+  if (parts.length === 2 && oneWhich.test(parts[0])) parts.shift();
+  if (parts.length !== 1) return false;
+  const mentioned = parts[0].split("还是").map(choice => choice.trim().replace(/^[“‘「『"']|[”’」』"']$/gu, ""));
+  return mentioned.length === 2 && choices.every(choice => mentioned.includes(choice));
 }
 
-async function* filterAnswer(stream, current, fallback, clarification) {
+function clarificationAnswer(text, choices, normalizeOnly = false) {
+  if (normalizeOnly) {
+    // With no restored prior turn, the model must already have asked about
+    // both full options before any surrounding material can be stripped.
+    const parts = text.split(/[？?]/u);
+    if (parts.length !== 2 || !groundedQuestion(parts[0].split(/[。！!\n]/u).at(-1) + "？", choices)) return;
+  } else if (groundedQuestion(text, choices)) return;
+  return `你指的是「${choices[0]}」还是「${choices[1]}」？`;
+}
+
+async function* filterAnswer(stream, current, replace, markupOnly = false) {
   // Web renders deltas immediately and persists the completed block separately.
-  // Hold only the possible markup or clarification text until the provider completes.
+  // Hold a candidate text block so both surfaces receive the same answer.
+  let index, completed, finish, opening;
+  let eligible = true;
   const pending = [];
-  let opening = "";
-  let passThrough = false;
-  for await (const chunk of stream) {
-    const finalText = chunk.type === "block-end" && chunk.block.type === "text";
-    if (chunk.type === "block-start" && (chunk.blockType === "tool-call" || pending.length)) passThrough = true;
-    if (!clarification && !passThrough && chunk.type === "text-delta" && !opening) {
-      opening = chunk.text.trimStart()[0] ?? "";
-      if (opening && opening !== "<") passThrough = true;
-    }
-    if (passThrough || (!pending.length && chunk.type !== "text-delta" && !finalText)) {
-      yield* pending;
-      pending.length = 0;
-      yield chunk;
-      continue;
-    }
-    if (chunk.type !== "finish") {
-      pending.push(chunk);
-      continue;
-    }
-    const completed = pending.find(part => part.type === "block-end" && part.block.type === "text");
-    let text;
-    if (chunk.reason.kind === "stop" && current() && completed) {
-      if (fallback && isCallText(completed.block.text)) text = fallback;
-      else if (clarification) text = clarifyAnswer(completed.block.text, clarification);
-    }
-    if (text !== undefined) {
-      for (const part of pending) {
-        if (part === completed) {
-          yield { type: "text-delta", index: part.index, text };
-          yield { ...part, block: { ...part.block, text } };
-        } else if (part.type !== "text-delta") yield part;
+  const deltas = [];
+  try {
+    for await (const chunk of stream) {
+      if (eligible && chunk.type === "block-start" && chunk.blockType !== "reasoning") {
+        if (index === undefined && chunk.blockType === "text") index = chunk.index;
+        else eligible = false;
       }
-    } else {
-      yield* pending;
+      if (eligible && chunk.type === "text-delta") {
+        if (chunk.index !== index || completed) eligible = false;
+        if (markupOnly && !opening) {
+          opening = chunk.text.trimStart()[0];
+          if (opening && opening !== "<") eligible = false;
+        }
+        deltas.push(chunk.text);
+      }
+      if (eligible && chunk.type === "block-end" && chunk.block.type !== "reasoning") {
+        if (chunk.block.type === "text" && chunk.index === index && !completed) completed = chunk;
+        else eligible = false;
+      }
+      if (chunk.type === "finish") {
+        if (finish) eligible = false;
+        finish = chunk;
+      }
+      if (!eligible || index === undefined) {
+        yield* pending;
+        pending.length = 0;
+        yield chunk;
+      } else pending.push(chunk);
     }
-    yield chunk;
+  } catch (error) {
+    yield* pending;
+    throw error;
+  }
+  const text = completed?.block.text;
+  if (!eligible || finish?.reason.kind !== "stop" || typeof text !== "string"
+    || !text.trim() || (deltas.length && deltas.join("") !== text)) {
+    yield* pending;
     return;
   }
-  yield* pending;
+  // The consumer can cancel while receiving the block start. Check the
+  // request again immediately before publishing any replacement text.
+  const firstText = pending.findIndex(chunk => chunk.type === "text-delta" || chunk === completed);
+  yield* pending.slice(0, firstText);
+  const remaining = pending.slice(firstText);
+  const answer = current() ? replace(text) : undefined;
+  if (answer === undefined) {
+    yield* remaining;
+    return;
+  }
+  for (const chunk of remaining) {
+    if (chunk === completed) {
+      yield { type: "text-delta", index, text: answer };
+      yield { ...completed, block: { ...completed.block, text: answer } };
+    } else if (chunk.type !== "text-delta") yield chunk;
+  }
 }
 
 export function apply(ctx) {
@@ -204,9 +463,21 @@ export function apply(ctx) {
     agent.ctx.on("session/event", (session, event) => {
       if (session !== agent.session) return;
       if (event.type === "turn/start") restrict(agent, request(event.data.turn));
-      if (event.type === "turn/end" && event.data.turn === states.get(agent)?.state.turn) {
-        restrict(agent, request());
+      const state = states.get(agent)?.state;
+      if (!state || state.turn !== event.data.turn) return;
+      if (event.type === "assistant/message" && !event.data.interrupted) {
+        // dsh commits the whole batch before executing it. One receipt
+        // cannot prove uniqueness if other calls are still to come.
+        const calls = event.data.message.content.filter(block => block.type === "tool-call");
+        if (calls.length > 1) {
+          if (state.history && !state.history.started) state.history = undefined;
+          // A step may already have read_fact for a different key. Snapshot
+          // the authorized keys too, independently of its tool-name mask.
+          state.batch = { step: event.data.step, keys: new Set(state.keys) };
+        }
       }
+      if (event.type === "step/end" && state.batch?.step === event.data.step) delete state.batch;
+      if (event.type === "turn/end") restrict(agent, request());
     });
   });
   ctx.on("agent/status", ({ agent, status }) => {
@@ -215,21 +486,31 @@ export function apply(ctx) {
   // Claims precede tool assembly. A new user input invalidates outstanding receipts.
   ctx.on("agent/inbox/claimed", ({ agent, message, turn }) => {
     const current = states.get(agent)?.state;
-    if (!current || current.turn !== turn || message.role !== "user" || message.source?.kind !== "user") return;
-    const block = message.content?.[0];
-    const text = message.content?.length === 1 && block?.type === "text" && typeof block.text === "string"
-      ? block.text : "";
-    const browsing = !current.seenUser && /^浏览记忆[：:]/u.test(text);
+    if (!current || current.turn !== turn || !isUser(message)) return;
+    const text = userText(message);
+    const browsing = !current.seenUser && /^浏览记忆[：:]/u.test(message.content?.[0]?.text ?? "") && !!text;
     // Separate list items may need independent searches even if an earlier item is absent.
-    const multiple = text.trim().split(/[;；、\n]/u).filter(part => part.trim()).length > 1;
+    const multiple = text.split(/[;；、\n]/u).filter(part => part.trim()).length > 1;
     const history = !current.seenUser && !browsing && !multiple ? historyRequest(text) : undefined;
-    restrict(agent, { ...request(turn, browsing, multiple), history, seenUser: true, messageId: message.id });
+    const direct = !current.seenUser && !browsing && !history;
+    const numberEvidence = direct && !multiple ? currentNumberEvidence(agent.session, message) : undefined;
+    const design = direct && !numberEvidence && independentDesign(text);
+    let clarification, unsavedPrior;
+    if (direct && !multiple && !numberEvidence && !design && singleReference.test(text)) {
+      const previous = agent.session.deriveMessages?.().findLast(isUser);
+      clarification = clarificationContext(previous, message);
+      unsavedPrior = !previous;
+    }
+    restrict(agent, {
+      ...request(turn, browsing, multiple), history, numberEvidence, independentDesign: design,
+      clarification, unsavedPrior, seenUser: true, messageId: message.id,
+    });
   });
   ctx.tools.guard(({ name, agent, callId, arguments: args, signal, toolSet, token }) => {
     const state = states.get(agent)?.state;
     if (state?.turn === undefined || signal?.aborted || (toolSet && !toolSet.view(agent).has(name))) return denied;
     if (!permissions(state).includes(name)) return denied;
-    if (name === fact && !state.keys.has(args?.slot)) return denied;
+    if (name === fact && (!state.keys.has(args?.slot) || (state.batch && !state.batch.keys.has(args.slot)))) return denied;
     if (hostHistory(state) && (callId !== state.hostCall || !toolSet || toolSet !== state.hostTools
       || args.previous !== true || args.include_quotes !== state.history.quotes)) return denied;
     // Include Python's strip() whitespace so blank queries cannot list a topic's contents.
@@ -317,20 +598,53 @@ export function apply(ctx) {
     if (!options.sessionId || options.purpose) return next();
     const agent = ctx.agents.get(options.sessionId);
     const state = states.get(agent)?.state;
-    if (!state?.seenUser) return next();
-    let fallback;
+    if (!state?.seenUser || state.independentDesign) return next();
+    const active = () => !options.signal?.aborted && states.get(agent)?.state === state;
+    if (state.history && !state.history.started && state.messageId != null) {
+      const { question } = state.history;
+      const current = () => {
+        const user = Array.isArray(options.messages) && options.messages.findLast(isUser);
+        return active() && !state.pending.size && !state.keys.size && !state.stopped && state.history?.question === question
+          && options.tools?.length === 1 && options.tools[0]?.name === recall
+          && user?.id === state.messageId && userText(user) === question;
+      };
+      if (current()) return historyLookups(next(), current, options.model, question);
+    }
+    if (state.numberEvidence) {
+      const evidence = state.numberEvidence;
+      const current = () => active() && !options.tools?.length && hasNumberEvidence(options.messages, evidence);
+      if (!current()) return next();
+      return filterAnswer(next(), current, text => {
+        if (!isCallText(text, { verified: true, names: numberCallNames })) return;
+        return evidence.reminder ? `提醒一下，${evidence.field}是 ${evidence.value}。` : evidence.value;
+      }, true);
+    }
+    if (state.clarification) {
+      if (!active() || options.tools?.length || !Array.isArray(options.messages)) return next();
+      const [previous, current] = options.messages.filter(isUser).slice(-2);
+      const { previousId, before, question, choices } = state.clarification;
+      if (previous?.id !== previousId || current?.id !== state.messageId
+        || userText(previous) !== before || userText(current) !== question) return next();
+      return filterAnswer(next(), active, text => clarificationAnswer(text, choices));
+    }
     if (!options.tools?.length && !state.pending.size) {
-      if (state.stopped && !state.otherResult && !state.keys.size) fallback = "没找到。";
       const reply = state.history?.reply;
       if (reply && options.messages?.some(message => message.id === reply.contextId && message.role === "user"
         && message.source?.kind === "evernook-history" && message.source.callId === reply.callId)) {
-        fallback = reply.answer;
+        return filterAnswer(next(), active, text => isCallText(text, { verified: true }) ? reply.answer : undefined, true);
+      }
+      if (state.stopped && !state.otherResult && !state.keys.size) {
+        return filterAnswer(next(), active, text => isCallText(text) ? "没找到。" : undefined, true);
       }
     }
-    const clarification = !state.multiple && !state.browsing && !state.otherResult && !state.keys.size
-      ? clarificationContext(options.messages, state.messageId) : undefined;
-    if (!fallback && !clarification) return next();
-    return filterAnswer(next(), () => !options.signal?.aborted && states.get(agent)?.state === state, fallback, clarification);
+    if (state.unsavedPrior && !state.otherResult && !state.keys.size && Array.isArray(options.messages)) {
+      const [previous, current] = options.messages.filter(isUser).slice(-2);
+      if (current?.id === state.messageId && current) {
+        const context = clarificationContext(previous, current);
+        if (context) return filterAnswer(next(), active, text => clarificationAnswer(text, context.choices, true));
+      }
+    }
+    return next();
   }, { prepend: true });
   ctx.inject(["systemPrompt"], ({ systemPrompt }) => {
     systemPrompt.section({

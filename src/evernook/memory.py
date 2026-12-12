@@ -14,7 +14,8 @@ from uuid import uuid4
 
 from . import topics
 from .ledger import Ledger
-from .lexical import excerpt_bounds, han_bigrams, index_terms, normalize, query_expression, query_grams, weak_profile_matches
+from .lexical import (excerpt_bounds, han_bigrams, index_terms, normalize, query_expression, query_grams,
+                      weak_original_matches, weak_profile_matches, weak_profile_source_matches)
 from .models import EvidenceRef, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
 from .providers import redact_for_egress, source_span
 from .safety import credential_signal
@@ -603,6 +604,13 @@ class Memory:
                         rows, skipped_sources = self._select_profiles(db, query, rows)
                 for row in rows:
                     self._add(bundle, layer, self._item(db, row), preface_budget, limit, egress=egress)
+            profile_sources: dict[str, set[str]] = {}
+            originals: dict[str, str] | None = None
+            if matched_profiles:
+                originals = {}
+                for item in bundle["user"]:
+                    for ref in item["sources"]:
+                        profile_sources.setdefault(ref["id"], set()).add(item["text"])
             recent = timestamp((datetime.now(UTC) - timedelta(days=2)).isoformat())
             care = [row for row in self._current(db, "care", now, ceiling, exclude_evidence) if row["known"] >= recent]
             for row in care[:3]:
@@ -615,7 +623,7 @@ class Memory:
                           egress=egress)
             if exact and expression:
                 self._add_originals(db, bundle, query, expression, ceiling, exclude_evidence, budget, budget // 2, egress,
-                                    skipped_sources)
+                                    skipped_sources, originals=originals, profile_sources=profile_sources)
             candidates = self._memory_candidates(db, matching_memories, vector_ids, ceiling)
             for row in self._rank(db, candidates):
                 if not self._visible(db, row, ceiling, exclude_evidence) or (row["expires"] and row["expires"] <= now):
@@ -627,7 +635,9 @@ class Memory:
                 self._add(bundle, "memories", self._item(db, row), budget, budget, egress=egress)
             if expression and (deep or len(bundle["memories"]) < 2 or exact and not bundle["evidence"]):
                 self._add_originals(db, bundle, query, expression, ceiling, exclude_evidence, budget, budget, egress,
-                                    skipped_sources)
+                                    skipped_sources, originals=originals, profile_sources=profile_sources)
+            if profile_sources and originals:
+                self._filter_profile_sources(db, bundle, query, originals, profile_sources, now, ceiling, exclude_evidence)
             # Give original evidence priority. Add navigation only in the remaining budget.
             bundle["topic_index"] = []
             if len(encode(bundle).encode()) >= budget:
@@ -684,13 +694,16 @@ class Memory:
 
     @staticmethod
     def _add_originals(db: sqlite3.Connection, bundle: dict[str, Any], query: str, expression: str, ceiling: int,
-                       exclude: str | None, budget: int, limit: int, egress: bool, skipped_sources: set[str]) -> None:
+                       exclude: str | None, budget: int, limit: int, egress: bool, skipped_sources: set[str],
+                       *, originals: dict[str, str] | None, profile_sources: dict[str, set[str]]) -> None:
         rows = db.execute("""SELECT e.id,e.role,e.body,e.entry,e.session,e.branch,e.occurred,e.privacy
             FROM original_search s JOIN evidence e ON e.id=s.id WHERE original_search MATCH ?
             AND e.hidden=0 AND e.privacy<=? AND e.id IS NOT ? ORDER BY rank,e.recorded DESC LIMIT 12""",
             (expression, ceiling, exclude))
         skip = {item["id"] for item in bundle["evidence"]}
         for row in rows:
+            if originals is not None:
+                originals[row["id"]] = row["body"]
             if row["id"] in skip:
                 continue
             if row["id"] in skipped_sources:
@@ -701,6 +714,37 @@ class Memory:
                 if not literal and len(han_bigrams(query) & han_bigrams(body)) < 2:
                     continue
             Memory._add_original_match(bundle, row, query, budget, limit, egress)
+        if originals is not None:
+            # Compare only text actually packed, including a prior exact pass.
+            packed = [item for item in bundle["evidence"] if not item["pinned"] and item["id"] in originals]
+            weak = weak_original_matches(query, [(originals[item["id"]], item["text"]) for item in packed])
+            Memory._omit_originals(bundle, {packed[index]["id"] for index in weak} - profile_sources.keys())
+
+    @staticmethod
+    def _filter_profile_sources(db: sqlite3.Connection, bundle: dict[str, Any], query: str, originals: dict[str, str],
+                                profiles: dict[str, set[str]], now: str, ceiling: int, exclude: str | None) -> None:
+        texts = {item["id"]: (originals[item["id"]], item["text"]) for item in bundle["evidence"]
+                 if not item["pinned"] and item["id"] in originals}
+        protected = {ref["id"] for layer in ("soul", "active", "care", "memories")
+                     for item in bundle[layer] for ref in item["sources"]}
+        weak = weak_profile_source_matches(query, texts, profiles) - protected
+        if not weak:
+            return
+        # Drive the lookup from packed original IDs, independent of the profile candidate window.
+        names = {f"evidence{i}": key for i, key in enumerate(sorted(weak))}
+        values = ",".join(f"(:{name})" for name in names)
+        rejected = {row[0] for row in db.execute(f"""WITH candidates(evidence) AS (VALUES {values})
+            SELECT c.evidence FROM candidates c WHERE EXISTS (
+                SELECT 1 FROM refs r INDEXED BY refs_evidence CROSS JOIN memories m ON m.id=r.memory
+                WHERE r.evidence=c.evidence AND m.kind='user' AND m.state='active'
+                  AND m.privacy<=:ceiling AND {_ELIGIBLE_USER})""",
+            {**names, "now": now, "ceiling": ceiling, "exclude": exclude})}
+        Memory._omit_originals(bundle, rejected)
+
+    @staticmethod
+    def _omit_originals(bundle: dict[str, Any], rejected: set[str]) -> None:
+        if rejected:
+            bundle["evidence"] = [item for item in bundle["evidence"] if item["id"] not in rejected]
 
     @staticmethod
     def _add_original_match(bundle: dict[str, Any], row: sqlite3.Row, query: str,

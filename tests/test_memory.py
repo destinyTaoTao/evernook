@@ -2,7 +2,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
-from evernook import Event, EvidenceRef, Ledger, MemoryFailure
+from evernook import Event, EvidenceRef, Ledger, MemoryFailure, Privacy
 from evernook.memory import Draft, Memory
 from evernook.models import encode
 from evernook.prompt import compact_context, recall_markdown
@@ -308,8 +308,198 @@ class MemoryTests(TestCase):
         both = self.memory.context(self.reader, "剧场票根与车票", matched_profiles=True)
         self.assertEqual({row["slot"] for row in both["user"]}, {"stage", "train"})
 
+    def test_profile_source_selection_compares_covered_original_hits_in_both_directions(self):
+        labels = self.evidence("这是我已经定下来的展签核对习惯。每次把展签候选整理成核对清单时，"
+                               "按展签文字的字数从少到多排。请长期记住这个顺序。")
+        handoff = self.evidence("我上陶艺课时，发料顺序一直是白瓷、黑釉、红陶，这个习惯请留着。")
+        label_profile = self.accept(Draft("user", "labels", "用户整理候选展签的核对清单时，按展签字数由少到多排序。",
+                                          (labels,)))
+        handoff_profile = self.accept(Draft("user", "handoff", "用户的陶艺课发料顺序为白瓷、黑釉、红陶。", (handoff,)))
+        independent = self.evidence("讲座入场按登记顺序。")
+
+        for query, profile, competing in (("陶艺课 分装 发料 顺序 排列约定", handoff_profile, labels),
+                                          ("展览标签 排序 排列 顺序 校对 习惯", label_profile, handoff)):
+            with self.subTest(query=query):
+                ordinary = self.memory.context(self.reader, query, egress=True)
+                selected = self.memory.context(self.reader, query, matched_profiles=True, egress=True)
+                self.assertEqual({row["id"] for row in ordinary["evidence"]}, {labels.id, handoff.id, independent.id})
+                self.assertEqual([row["id"] for row in selected["user"]], [profile])
+                self.assertEqual(selected["evidence"], [row for row in ordinary["evidence"] if row["id"] != competing.id])
+
+        both = self.memory.context(self.reader, "陶艺课 展览标签 顺序 习惯", matched_profiles=True)
+        self.assertTrue({labels.id, handoff.id} <= {row["id"] for row in both["evidence"]})
+        ordinary = self.memory.context(self.reader, "", topic="沟通偏好", deep=True)
+        self.assertEqual(self.memory.context(self.reader, "", topic="沟通偏好", deep=True, matched_profiles=True), ordinary)
+
+    def test_profile_source_selection_preserves_pins_and_independent_literals(self):
+        main = self.evidence("银杏书签从左到右依摆放顺序归档，这个习惯继续保留。")
+        other = self.evidence("枫叶卡片的摆放顺序也从左到右，记录 HB291，这个习惯请保留。")
+        self.accept(Draft("user", "bookmark", "银杏书签按摆放顺序归档。", (main,)))
+        self.accept(Draft("user", "cards", "枫叶卡片由左到右存放。", (other,)))
+        query = "银杏书签 摆放 顺序 习惯"
+        single = self.memory.context(self.reader, query, matched_profiles=True)
+        self.assertEqual([row["id"] for row in single["evidence"]], [main.id])
+        for suffix in (" HB291", " 枫叶卡片", "和枫叶卡片"):
+            with self.subTest(suffix=suffix):
+                bundle = self.memory.context(self.reader, query + suffix, matched_profiles=True)
+                self.assertEqual({row["id"] for row in bundle["evidence"]}, {main.id, other.id})
+        self.ledger.pin(self.writer, other.id)
+        pinned = self.memory.context(self.reader, query, matched_profiles=True)["evidence"]
+        self.assertEqual((pinned[0]["id"], pinned[0]["pinned"]), (other.id, True))
+
+    def test_profile_source_selection_requires_visible_profiles_and_visible_source_support(self):
+        main = self.evidence("见 https://example.invalid/桂花糖盒 ，先定摆放位置，再看颜色顺序。")
+        other = self.evidence("山茶茶罐依材质顺序，分别摆放在托盘。")
+        support = self.evidence("山茶茶罐的旧约定已收到。")
+        self.accept(Draft("user", "sugar", "桂花糖盒按颜色顺序摆放。", (main,)))
+        self.accept(Draft("user", "tea", "山茶茶罐以材质分类。", (other, support)))
+        query = "桂花糖盒 顺序 摆放"
+        local = self.memory.context(self.reader, query, matched_profiles=True)
+        self.assertEqual([row["id"] for row in local["evidence"]], [main.id])
+        for options in ({"egress": True}, {"exclude_evidence": support.id}):
+            with self.subTest(options=options):
+                limited = self.memory.context(self.reader, query, matched_profiles=True, **options)
+                self.assertEqual({row["id"] for row in limited["evidence"]}, {main.id, other.id})
+        self.ledger.hide(support.id)
+        withdrawn = self.memory.context(self.reader, query, matched_profiles=True)
+        self.assertEqual({row["id"] for row in withdrawn["evidence"]}, {main.id, other.id})
+
+        self.accept(Draft("user", "expired-tea", "山茶茶罐以材质分类。", (other,),
+                          valid_at="2020-01-01T00:00:00Z", expires_at="2021-01-01T00:00:00Z"))
+        expired = self.memory.context(self.reader, query, matched_profiles=True)
+        self.assertEqual({row["id"] for row in expired["evidence"]}, {main.id, other.id})
+
+        private_text = "我另有只保存在本机的茶罐说明。"
+        private = self.ledger.capture(self.writer, Event("s", "private-tea", "user", private_text, privacy=Privacy.PRIVATE))
+        private_ref = EvidenceRef(private, 0, len(private_text), private_text)
+        proposal = self.memory.propose(Draft("user", "private-tea", "山茶茶罐以材质分类。", (other, private_ref)))
+        self.memory.owner_decide(proposal, accept=True)
+        public = self.memory.context(self.reader, query, matched_profiles=True)
+        self.assertEqual({row["id"] for row in public["evidence"]}, {main.id, other.id})
+        private_reader = self.ledger.pair("local-tea", {"recall", "private"})
+        scoped = self.memory.context(private_reader, query, matched_profiles=True)
+        self.assertEqual([row["id"] for row in scoped["evidence"]], [main.id])
+
+    def test_profile_source_selection_preserves_sources_shared_with_the_selected_profile(self):
+        main = self.evidence("青藤画本按版面顺序归档，这个习惯继续保留。")
+        shared = self.evidence("同样的习惯：白桦资料册依编号顺序排放。")
+        self.accept(Draft("user", "drawings", "青藤画本按版面顺序归档。", (main, shared)))
+        self.accept(Draft("user", "folders", "白桦资料册依编号排放。", (shared,)))
+        selected = self.memory.context(self.reader, "青藤画本 版面 顺序 习惯", matched_profiles=True)
+        self.assertEqual([row["slot"] for row in selected["user"]], ["drawings"])
+        self.assertEqual({row["id"] for row in selected["evidence"]}, {main.id, shared.id})
+
+    def test_profile_source_selection_preserves_other_hits_when_the_selected_source_cannot_fit(self):
+        cited = "银杏书签按颜色归档，先定摆放位置，再看排列顺序。"
+        main = self.ledger.capture(self.writer, Event("s" * 160, "long-bookmark", "user",
+                                   cited + "补充说明请耐心阅读。" * 200, branch="b" * 160))
+        other = self.evidence("枫叶卡片依材质顺序，分别摆放在托盘。")
+        tone = self.evidence("回覆时先说明已确认的事项。")
+        self.accept(Draft("soul", "tone", tone.quote, (tone,)))
+        profile = self.accept(Draft("user", "main", "银杏书签按颜色归档。", (EvidenceRef(main, 0, len(cited), cited),)))
+        self.accept(Draft("user", "other", "枫叶卡片以材质分类。", (other,)))
+        query = "银杏书签 顺序 摆放"
+        small = self.memory.context(self.reader, query, matched_profiles=True, budget=1375)
+        self.assertEqual([row["id"] for row in small["user"]], [profile])
+        self.assertEqual([row["id"] for row in small["evidence"]], [other.id])
+        self.assertTrue(small["truncated"])
+        roomy = self.memory.context(self.reader, query, matched_profiles=True, budget=8192)
+        self.assertEqual([row["id"] for row in roomy["evidence"]], [main])
+
+    def test_original_selection_preserves_order_and_same_object_details(self):
+        primary = self.evidence("紫藤摄影展的东区入口在竹庭。")
+        other = self.evidence("山海讲座的东区入口在石阶。")
+        complement = self.evidence("紫藤摄影展散场后，从入口旁的阶梯离开。")
+        general = self.evidence("入口旁开放饮水点。")
+        for query, generic_match in (("紫藤摄影展 入口", True), ("紫藤摄影展 东区入口", False),
+                                     ("紫藤摄影展 东区 入口 指示牌", True)):
+            with self.subTest(query=query):
+                standard = self.memory.context(self.reader, query, egress=True)["evidence"]
+                selected = self.memory.context(self.reader, query, matched_profiles=True, egress=True)["evidence"]
+                expected = {primary.id, other.id, complement.id}
+                if generic_match:
+                    expected.add(general.id)
+                self.assertEqual({row["id"] for row in standard}, expected)
+                self.assertEqual(selected, [row for row in standard if row["id"] != other.id])
+                self.assertIn(primary.quote, {row["text"] for row in selected})
+
+        self.ledger.pin(self.writer, other.id)
+        pinned = self.memory.context(self.reader, "紫藤摄影展 入口", matched_profiles=True)["evidence"]
+        self.assertEqual((pinned[0]["id"], pinned[0]["pinned"]), (other.id, True))
+
+    def test_original_selection_preserves_broad_and_independent_matches(self):
+        primary = self.evidence("紫藤摄影展的到达时间为九点。")
+        other = self.evidence("山海讲座的到达时间为十点，记录 ZX421。")
+        for query in ("紫藤摄影展 到达时间", "紫藤摄影展 到达 时间"):
+            with self.subTest(query=query):
+                selected = self.memory.context(self.reader, query, matched_profiles=True)["evidence"]
+                self.assertEqual([row["id"] for row in selected], [primary.id])
+        for query in ("到达时间", "紫藤摄影展和山海讲座 到达时间", "紫藤摄影展、山海讲座 到达时间",
+                      "紫藤摄影展 山海讲座 到达时间", "紫藤摄影展 到达时间 ZX421"):
+            with self.subTest(query=query):
+                selected = self.memory.context(self.reader, query, matched_profiles=True)["evidence"]
+                self.assertEqual({row["id"] for row in selected}, {primary.id, other.id})
+
+    def test_original_selection_keeps_follow_up_corrections_without_an_independent_subject(self):
+        primary = self.evidence("紫藤摄影展的东区入口在竹庭。")
+        correction = self.evidence("更正，这场的东区入口在石阶。")
+        indirect = self.evidence("这次展览的东区入口在水榭。")
+        detail = self.evidence("东区入口在闭馆前半小时停止通行。")
+        other = self.evidence("山海讲座的东区入口在前廊。")
+        for query in ("紫藤摄影展 东区入口", "紫藤摄影展 东区 入口 编号"):
+            with self.subTest(query=query):
+                ordinary = self.memory.context(self.reader, query, egress=True)["evidence"]
+                selected = self.memory.context(self.reader, query, matched_profiles=True, egress=True)["evidence"]
+                self.assertEqual({row["id"] for row in ordinary},
+                                 {primary.id, correction.id, indirect.id, detail.id, other.id})
+                self.assertEqual(selected, [row for row in ordinary if row["id"] != other.id])
+
+    def test_original_selection_uses_visible_text_and_respects_exclusion(self):
+        redacted = self.evidence("东区入口提示：https://example.invalid/紫藤摄影展 该活动的东区入口在竹庭。")
+        other = self.evidence("山海讲座的东区入口在石阶。")
+        query = "紫藤摄影展 东区 入口"
+        local = self.memory.context(self.reader, query, matched_profiles=True)["evidence"]
+        self.assertEqual([row["id"] for row in local], [redacted.id])
+        remote = self.memory.context(self.reader, query, matched_profiles=True, egress=True)["evidence"]
+        self.assertEqual({row["id"] for row in remote}, {redacted.id, other.id})
+        self.assertNotIn("紫藤摄影展", " ".join(row["text"] for row in remote))
+        excluded = self.memory.context(self.reader, query, matched_profiles=True, exclude_evidence=redacted.id)
+        self.assertEqual([row["id"] for row in excluded["evidence"]], [other.id])
+        self.ledger.hide(redacted.id)
+        hidden = self.memory.context(self.reader, query, matched_profiles=True)
+        self.assertEqual([row["id"] for row in hidden["evidence"]], [other.id])
+        private = self.ledger.capture(self.writer, Event("s", "private-entry", "user",
+                                      "紫藤摄影展的东区入口在竹庭。", privacy=Privacy.PRIVATE))
+        public = self.memory.context(self.reader, query, matched_profiles=True)
+        self.assertEqual([row["id"] for row in public["evidence"]], [other.id])
+        private_reader = self.ledger.pair("private-entry", {"recall", "private"})
+        scoped = self.memory.context(private_reader, query, matched_profiles=True)
+        self.assertEqual([row["id"] for row in scoped["evidence"]], [private])
+
+    def test_original_selection_keeps_hits_when_object_evidence_cannot_fit(self):
+        query = "紫藤摄影展 东区 入口"
+        primary = self.ledger.capture(self.writer, Event("s" * 160, "large", "user",
+                                      "紫藤摄影展的东区入口在竹庭。" + "该处设有指示标识。" * 100,
+                                      branch="b" * 160))
+        other = self.evidence("山海讲座的东区入口在石阶。")
+        selected = self.memory.context(self.reader, query, matched_profiles=True, budget=640)
+        self.assertEqual([row["id"] for row in selected["evidence"]], [other.id])
+        self.assertTrue(selected["truncated"])
+        larger = self.memory.context(self.reader, query, matched_profiles=True, budget=8192)
+        self.assertEqual([row["id"] for row in larger["evidence"]], [primary])
+
+    def test_original_selection_compares_evidence_across_exact_passes(self):
+        primary = self.evidence("紫藤摄影展的东区入口在竹庭。")
+        other = self.evidence("山海讲座的东区入口在石阶。" + "已经贴有标识。" * 55)
+        query = "紫藤摄影展 东区 入口 编号"
+        standard = self.memory.context(self.reader, query, budget=2048, egress=True)["evidence"]
+        self.assertEqual([row["id"] for row in standard], [primary.id, other.id])
+        self.assertEqual(standard[-1]["text"], other.quote)
+        selected = self.memory.context(self.reader, query, matched_profiles=True, budget=2048, egress=True)
+        self.assertEqual(selected["evidence"], standard[:1])
+        self.assertLessEqual(len(encode(selected).encode()), 2048)
+
     def test_private_proposal_requires_dedicated_scope_or_local_owner(self):
-        from evernook import Privacy
         private_text = "本地偏好详情"
         source = self.ledger.capture(self.writer, Event("s", "private", "user", private_text, privacy=Privacy.PRIVATE))
         key = self.memory.propose(Draft("user", "local_preference", private_text,

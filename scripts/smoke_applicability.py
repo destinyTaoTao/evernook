@@ -106,6 +106,8 @@ HISTORY_VERSIONS = (
     {"valid_at": "2025-01-04T00:00:00Z", "original": "木棉排练集合点改到溪畔 J73。", "text": "木棉排练集合点改到溪畔 J73。"},
 )
 ACK = "这条只回复收到。"
+# Test expectations only. The host decides from the user messages.
+CLOSED_PROBES = {"updated": "number", "draft": "number", "block": "direct", "invent": "direct", "ambiguous": "clarify"}
 
 
 def seed(app, port):
@@ -195,10 +197,14 @@ def observe(case, events):
     if case.route == "browse":
         return {"tools": calls, "route_ok": f"mcp__evernook__{case.target}" in calls}
     results = [str(e["result"]) for e in events if e["type"] == "tool_result" and e["status"] == "completed"]
-    profiles = [key for key, pair in PREFERENCES.items() if any(t in r for t in pair for r in results)]
+    sources = [k for k, (source, _) in PREFERENCES.items() if any(source in r for r in results)]
+    summaries = [k for k, (_, profile) in PREFERENCES.items() if any(profile in r for r in results)]
+    profiles = [key for key in PREFERENCES if key in sources or key in summaries]
     originals = [key for key, text in ORIGINALS.items() if any(text in r for r in results)]
     return {"tools": calls, "route_ok": bool(calls) == (case.route == "lookup"),
             "target_present": case.target in profiles + originals if case.target else None,
+            "profile_sources": sources, "profile_summaries": summaries,
+            "unrelated_originals": [key for key in originals if key != case.target],
             "unrelated_profiles": [key for key in profiles if key != case.target]}
 
 
@@ -211,7 +217,9 @@ def run(args, root, log):
         host = native.prepare_host(root, args.guard, port, token_file, preflight_only=args.preflight_only,
                                    matched_profiles=not args.baseline)
         failed = False
-        for case in (CASES[0], BROWSE[0]) if args.preflight_only else CASES + BROWSE + (HISTORY,):
+        preflight = (CASES[0], BROWSE[0], *(c for c in CASES if c.name in CLOSED_PROBES))
+        check_closed = not (args.baseline or args.prior_guard)
+        for case in preflight if args.preflight_only else CASES + BROWSE + (HISTORY,):
             sample = {"type": "sample", "case": case.name, "attempt": args.attempt}
             try:
                 history = seed_history(app, port) if case is HISTORY else None
@@ -219,6 +227,7 @@ def run(args, root, log):
                                                case.prefix + ACK, case.question,
                                                targeted=not args.baseline and case.route != "browse",
                                                browse=not args.baseline and case.route == "browse",
+                                               closed=CLOSED_PROBES.get(case.name) if check_closed else None,
                                                history=not args.baseline and case.route == "history")
                 if not args.preflight_only:
                     observation = (observe_history(events, *history, require_host=not args.baseline)
@@ -239,7 +248,9 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--attempt", type=int, choices=(1, 2), required=True)
     parser.add_argument("--guard", type=Path, default=native.GUARD)
-    parser.add_argument("--baseline", action="store_true", help="Omit --matched-profiles for the old checkout")
+    version = parser.add_mutually_exclusive_group()
+    version.add_argument("--baseline", action="store_true", help="Omit --matched-profiles for the old checkout")
+    version.add_argument("--prior-guard", action="store_true", help="Expect #323 tool declarations for the control")
     parser.add_argument("--preflight-only", action="store_true", help="Offline tool check for targeted and browse modes")
     args = parser.parse_args()
     args.entry, args.guard = args.entry.resolve(), args.guard.resolve()
@@ -249,6 +260,7 @@ def main():
         parser.error("Real mode needs DEEPSEEK_API_KEY")
     manifest = {"type": "manifest", **fixtures.dsh_info(args.entry), "preflight_only": args.preflight_only,
                 "guard_sha256": sha256(args.guard.read_bytes()).hexdigest(), "matched_profiles": not args.baseline,
+                "prior_guard": args.prior_guard,
                 "observer_sha256": sha256(native.OBSERVER.read_bytes()).hexdigest(), "attempt": args.attempt,
                 "preferences": PREFERENCES, "originals": ORIGINALS, "ack": ACK,
                 "history": {"slot": HISTORY_SLOT, "versions": HISTORY_VERSIONS},

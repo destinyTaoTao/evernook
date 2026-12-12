@@ -28,7 +28,9 @@ GUARD = REPO / "examples" / "dsh_trial_guard.mjs"
 OBSERVER = Path(__file__).resolve().with_name("dsh_profile_observer.mjs")
 OBSERVATION = b"EVERNOOK_NATIVE_OBSERVATION "
 HISTORY_OBSERVATION = b"EVERNOOK_NATIVE_HISTORY "
+HISTORY_PROPOSALS = b"EVERNOOK_NATIVE_HISTORY_PROPOSALS "
 RAW_ANSWER_SHA256 = b"EVERNOOK_NATIVE_RAW_ANSWER_SHA256 "
+CLOSED_ACCESS = {"direct", "clarify", "number"}
 HISTORY_CALL_ID = re.compile(r"evernook-history-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 HISTORY_STATUSES = {"dispatched", "completed", "invalid_dispatch", "rejected", "unmatched_result", "error", "empty_result"}
 FACT_KEY = re.compile(r"fact:[0-9a-f]{32}")
@@ -148,7 +150,7 @@ def step_position(data):
     return None
 
 
-def dsh_events(stdout, *, tolerate_malformed=False, history=False):
+def dsh_events(stdout, *, tolerate_malformed=False, history=False, history_attempts=None):
     step = None
     position = None
 
@@ -162,6 +164,9 @@ def dsh_events(stdout, *, tolerate_malformed=False, history=False):
         if kind == "tool_call":
             tool = event.get("tool")
             call_id = event.get("callId")
+            if history_attempts is not None:
+                total, recalls = history_attempts.get(position, (0, 0))
+                history_attempts[position] = total + 1, recalls + (tool == RECALL)
             if history and isinstance(tool, str) and tool in TOOLS and (
                     tool != RECALL or "origin" in event
                     or isinstance(call_id, str) and call_id.startswith("evernook-history-")):
@@ -278,6 +283,61 @@ def tool_observations(stderr, *, tolerate_malformed=False):
     yield from project_records(records, project, tolerate_malformed=tolerate_malformed)
 
 
+def history_proposal_observations(stderr, session, step_ends, native_attempts):
+    """Join the provider and dsh observations for each complete step."""
+    streams = {}
+    last_stream = defaultdict(int)
+    invalid = False
+    for line in stderr.splitlines():
+        if not line.startswith(HISTORY_PROPOSALS):
+            continue
+        try:
+            marker = json.loads(line[len(HISTORY_PROPOSALS):])
+            position = step_position(marker)
+            stage, stream_attempt = marker["stage"], marker["stream_attempt"]
+            if (marker["sessionId"] != session or position is None or stage not in {"raw", "attempted"}
+                    or type(stream_attempt) is not int or stream_attempt < 1):
+                raise ValueError
+            total, recalls = f"{stage}_tool_calls", f"{stage}_recall_calls"
+            if (type(marker[total]) is not int or type(marker[recalls]) is not int
+                    or not 0 <= marker[recalls] <= marker[total]):
+                raise ValueError
+            values = {total: marker[total], recalls: marker[recalls]}
+            if stage == "raw" or marker[total]:
+                key = "raw_completed" if stage == "raw" else "first_call_matches"
+                if type(marker[key]) is not bool:
+                    raise ValueError
+                values[key] = marker[key]
+            row = streams.setdefault((position, stream_attempt), {"turn": position[0], "step": position[1]})
+            if total in row:
+                raise ValueError
+            row.update(values)
+            last_stream[position] = max(last_stream[position], stream_attempt)
+        except PROTOCOL_ERRORS:
+            invalid = True
+
+    verified = set()
+    for (position, stream_attempt), row in streams.items():
+        actual_attempts = native_attempts.get(position, (0, 0))
+        if last_stream[position] > 1:
+            row["stream_attempt"] = stream_attempt
+        if stream_attempt > 1 and (position, stream_attempt - 1) not in streams:
+            invalid = True
+        if stream_attempt < last_stream[position]:
+            if row.get("raw_completed") is not False or "attempted_tool_calls" in row:
+                invalid = True
+        elif (position not in step_ends or not {"raw_tool_calls", "attempted_tool_calls"} <= row.keys()
+                or row["attempted_tool_calls"] > row["raw_tool_calls"]
+                or row["attempted_recall_calls"] > row["raw_recall_calls"]
+                or (row["attempted_tool_calls"], row["attempted_recall_calls"]) != actual_attempts):
+            invalid = True
+        else:
+            verified.add(position)
+            if row["raw_completed"]:
+                row["unattempted_recall_calls"] = row["raw_recall_calls"] - row["attempted_recall_calls"]
+    return list(streams.values()), invalid or not native_attempts.keys() <= verified
+
+
 def history_events(events, stderr, session):
     """Place the separate host execution between the matching native model steps."""
     boundaries = [(index, event.pop("_history_position", None)) for index, event in enumerate(events)
@@ -364,19 +424,35 @@ def turn(entry, root, patch, env, prompt, case, attempt, phase, log, session=Non
     selected = []
     observed = []
     malformed = False
-    history = env.get("EVERNOOK_OBSERVER_ACCESS") == "history"
+    access = env.get("EVERNOOK_OBSERVER_ACCESS")
+    history = access == "history"
+    live = phase == "followup" and env.get("EVERNOOK_OBSERVER_OFFLINE") != "1"
+    history_attempts = {} if history and live else None
     try:
         observed.extend(tool_observations(stderr, tolerate_malformed=timed_out))
-        selected.extend(dsh_events(stdout, tolerate_malformed=timed_out, history=history))
+        selected.extend(dsh_events(stdout, tolerate_malformed=timed_out, history=history,
+                                   history_attempts=history_attempts))
     except PROTOCOL_ERRORS:
         malformed = True
+    proposals = []
+    invalid_proposals = False
+    if history_attempts is not None:
+        step_ends = {row.get("_history_position") for row in selected if row["type"] == "step_end"}
+        proposals, invalid_proposals = history_proposal_observations(stderr, session, step_ends, history_attempts)
+        if proposals or invalid_proposals:
+            process["history_proposals"] = proposals
+        if invalid_proposals:
+            process["history_proposals_invalid"] = True
     if history:
         selected = history_events(selected, stderr, session)
-        if (phase == "followup" and returncode == 0 and not malformed and env.get("EVERNOOK_OBSERVER_OFFLINE") != "1"
-                and any(row["type"] == "tool_result" and row.get("origin") == "host" for row in selected)):
-            hashes = [line[len(RAW_ANSWER_SHA256):] for line in stderr.splitlines() if line.startswith(RAW_ANSWER_SHA256)]
-            if len(hashes) == 1 and re.fullmatch(rb"[0-9a-f]{64}", hashes[0]):
-                process["raw_answer_sha256"] = hashes[0].decode("ascii")
+    host_read = history and any(row["type"] == "tool_result" and row.get("origin") == "host" for row in selected)
+    if live and returncode == 0 and not malformed and (host_read or access in CLOSED_ACCESS):
+        hashes = [line[len(RAW_ANSWER_SHA256):] for line in stderr.splitlines() if line.startswith(RAW_ANSWER_SHA256)]
+        if len(hashes) == 1 and re.fullmatch(rb"[0-9a-f]{64}", hashes[0]):
+            process["raw_answer_sha256"] = hashes[0].decode("ascii")
+            if access == "number":
+                process["raw_number_call"] = bool(process.get("raw_dsml")) and stderr.splitlines().count(
+                    b"EVERNOOK_NATIVE_NUMBER_CALL") == 1
     for event in [*observed, *selected]:
         log.write(json.dumps({"case": case, "attempt": attempt, "phase": phase, **event}, ensure_ascii=False) + "\n")
     log.write(json.dumps({"case": case, "attempt": attempt, "phase": phase, **process}, ensure_ascii=False) + "\n")
@@ -398,6 +474,22 @@ def turn(entry, root, patch, env, prompt, case, attempt, phase, log, session=Non
     if (not isinstance(final["sessionId"], str) or not final["sessionId"] or not isinstance(final["text"], str)
             or any(row["sessionId"] != final["sessionId"] for row in observed)):
         raise RuntimeError(f"dsh response and observation do not share a session for {case}/{phase}")
+    if any(row.get("raw_tool_calls", 0) > row.get("raw_recall_calls", 0) for row in proposals):
+        raise RuntimeError(f"Model proposed a tool outside the allowlist for {case}/{phase}")
+    attempted = [row for row in proposals if "attempted_tool_calls" in row]
+    if invalid_proposals or any(row["raw_completed"] is not True for row in attempted):
+        raise RuntimeError(f"Incomplete history proposal observation for {case}/{phase}")
+    if any(row["raw_recall_calls"] and row.get("first_call_matches") is not True for row in attempted):
+        raise RuntimeError(f"dsh did not preserve the first recall proposal for {case}/{phase}")
+    if live and access in CLOSED_ACCESS:
+        raw = process.get("raw_answer_sha256")
+        if not raw:
+            raise RuntimeError(f"Unable to confirm a single model answer for {case}/{phase}")
+        changed = raw != sha256(final["text"].encode()).hexdigest()
+        if access == "direct" and changed:
+            raise RuntimeError(f"Unable to confirm unmodified model answer for {case}/{phase}")
+        if access == "number" and changed != process["raw_number_call"]:
+            raise RuntimeError(f"Number fallback and raw model answer disagree for {case}/{phase}")
     return selected[-1], selected
 
 
@@ -428,7 +520,8 @@ def prepare_host(root, guard_path, port, token_file, *, preflight_only, matched_
 
 
 def session(entry, root, setup, recall, env, name, attempt, log, prefix, question, *,
-            targeted, browse=False, history=False):
+            targeted, browse=False, history=False, closed=None):
+    env = env.copy()
     env["DSH_HOME"] = str(root / f"{name}-{attempt}")
     env["EVERNOOK_OBSERVER_ACCESS"] = "setup"
     first, first_events = turn(entry, root, setup, env, prefix, name, attempt, "setup", log)
@@ -436,6 +529,10 @@ def session(entry, root, setup, recall, env, name, attempt, log, prefix, questio
             or any(cue in first["text"] for cue in ("展签", "字数", "排序", "评分", "清单"))):
         raise RuntimeError(f"Unexpected setup response for {name}")
     env["EVERNOOK_OBSERVER_ACCESS"] = "browse" if browse else "history" if history else "targeted" if targeted else "all"
+    if closed in CLOSED_ACCESS:
+        env["EVERNOOK_OBSERVER_ACCESS"] = closed
+        env["EVERNOOK_PRIOR_SHA256"] = sha256(prefix.encode()).hexdigest()
+        env["EVERNOOK_QUESTION_SHA256"] = sha256(question.encode()).hexdigest()
     final, events = turn(entry, root, recall, env, question, name, attempt, "followup", log, first["sessionId"])
     if final["sessionId"] != first["sessionId"]:
         raise RuntimeError(f"Follow-up did not resume the setup session for {name}")

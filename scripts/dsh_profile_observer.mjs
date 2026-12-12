@@ -14,6 +14,56 @@ const factKey = /^fact:[0-9a-f]{32}$/u;
 const evernookNames = tools => tools.map(tool => tool.name).filter(name => name.startsWith(prefix)).sort();
 const textContent = content => content?.filter(block => block.type === "text").map(block => block.text).join("");
 
+// Independent, whole-body check on the provider side of the guard. Never
+// include the model's call arguments in the observation.
+const parameter = /<DSML parameter name="[^"<>]+"(?: string="(?:true|false)")?>[^<]*<\/DSML parameter>/u.source;
+const invocation = name => `<DSML invoke name="${name}">(?:\\s*${parameter})*\\s*</DSML invoke>`;
+const single = invocation(/[^\s"<>\p{Cc}]+/u.source);
+const memory = invocation("(?:recall|mcp__evernook__(?:recall|read_fact|read_topic|memory_map))");
+const callBody = new RegExp(`^<DSML calls>\\s*(?:${single}|${memory}(?:\\s*${memory})+)\\s*</DSML calls>$`
+  .replaceAll("DSML", /\|\|DSML\|\|/u.source), "u");
+
+function proposalMarker(sessionId, { turn, step }, streamAttempt, stage, fields) {
+  process.stderr.write("EVERNOOK_NATIVE_HISTORY_PROPOSALS " + JSON.stringify({
+    sessionId, turn, step, stream_attempt: streamAttempt, stage, ...fields,
+  }) + "\n");
+}
+
+async function* observeHistoryProposals(options, step, stream) {
+  const streamAttempt = (step.proposals?.streamAttempt ?? 0) + 1;
+  const proposals = { streamAttempt, attempted: 0, recalls: 0 };
+  step.proposals = proposals;
+  let tools = 0;
+  let recalls = 0;
+  let finishes = 0;
+  let completed = false;
+  try {
+    for await (const chunk of stream) {
+      if (chunk.type === "block-end" && chunk.block.type === "tool-call") {
+        const { name, id, arguments: args } = chunk.block;
+        tools++;
+        if (name === recall) {
+          recalls++;
+          if (tools === 1 && typeof id === "string" && id && typeof args === "string") {
+            proposals.first = { id, args };
+          }
+        }
+      } else if (chunk.type === "finish") {
+        finishes++;
+        completed = finishes === 1 && ["stop", "tool-calls"].includes(chunk.reason.kind);
+      }
+      yield chunk;
+    }
+  } catch (error) {
+    completed = false;
+    throw error;
+  } finally {
+    proposalMarker(options.sessionId, step, streamAttempt, "raw", {
+      raw_tool_calls: tools, raw_recall_calls: recalls, raw_completed: completed && !options.signal?.aborted,
+    });
+  }
+}
+
 // This side channel observes only the synthetic history follow-up. The native
 // headless tool events represent model calls, so a host call never writes there.
 function observeHistory(ctx, agents) {
@@ -27,10 +77,27 @@ function observeHistory(ctx, agents) {
     if (state?.agent.session !== session) return;
     const { turn, step } = event.data;
     if (event.type === "step/start") state.active = { turn, step, calls: new Set() };
-    if (event.type === "tool/call" && event.data.name === recall &&
-        state.active?.turn === turn && state.active.step === step) state.active.calls.add(event.data.callId);
-    if (event.type === "step/end" && state.active?.turn === turn && state.active.step === step) {
-      state.ended = state.active;
+    const active = state.active;
+    if (!active || active.turn !== turn || active.step !== step) return;
+    const { proposals } = active;
+    if (event.type === "tool/call") {
+      const { name, callId, arguments: args } = event.data;
+      if (name === recall) active.calls.add(callId);
+      if (proposals) {
+        proposals.attempted++;
+        if (name === recall) proposals.recalls++;
+        if (proposals.attempted === 1) {
+          proposals.match = name === recall && !!proposals.first &&
+            proposals.first.id === callId && proposals.first.args === args;
+        }
+      }
+    }
+    if (event.type === "step/end") {
+      if (proposals) proposalMarker(session.id, active, proposals.streamAttempt, "attempted", {
+        attempted_tool_calls: proposals.attempted, attempted_recall_calls: proposals.recalls,
+        first_call_matches: proposals.match,
+      });
+      state.ended = active;
       state.active = undefined;
     }
   });
@@ -85,6 +152,7 @@ function observeHistory(ctx, agents) {
 
 export function apply(ctx) {
   const mode = process.env.EVERNOOK_OBSERVER_ACCESS;
+  const closed = mode === "direct" || mode === "clarify" || mode === "number";
   const offline = process.env.EVERNOOK_OBSERVER_OFFLINE === "1";
   const agents = new Map();
   ctx.on("agent/inbox/claimed", ({ agent, message }) => {
@@ -110,8 +178,8 @@ export function apply(ctx) {
     }
     const registered = evernookNames(ctx.tools.definitions());
     const declared = evernookNames(options.tools ?? []);
-    const { agent, key, stopped, host } = agents.get(options.sessionId) ?? {};
-    const expected = mode === "setup" ? [] : mode === "all" ? allowed : allowed.filter(name => {
+    const { agent, key, stopped, host, active } = agents.get(options.sessionId) ?? {};
+    const expected = mode === "setup" || closed ? [] : mode === "all" ? allowed : allowed.filter(name => {
       if (name === fact) return !!key && mode !== "history";
       if (name === recall) return !stopped && !(mode === "history" && key);
       return mode === "browse";
@@ -130,7 +198,16 @@ export function apply(ctx) {
       (!key || (host?.text !== undefined && options.messages.some(message =>
         message.role === "user" && message.source?.kind === "evernook-history" && message.source.form === "recall" &&
         message.source.callId === host.id && textContent(message.content) === host.text))));
-    const ready = !!agent && guard && guardPrompt && permitted && historyReady && registered.join() === (mode === "setup" ? "" : allowed.join())
+    // Verify both user turns in the actual model request. A missing MCP
+    // registration or a lost conversation must never count as a deliberate skip.
+    const turns = closed && options.messages.filter(message =>
+      message.role === "user" && message.source?.kind === "user");
+    const closedReady = !closed || ((options.tools?.length ?? 0) === 0 && turns.length === 2 &&
+      turns.every((turn, i) => turn.content.length === 1 && turn.content[0].type === "text" &&
+        createHash("sha256").update(turn.content[0].text, "utf8").digest("hex") ===
+          (i ? process.env.EVERNOOK_QUESTION_SHA256 : process.env.EVERNOOK_PRIOR_SHA256)));
+    const ready = !!agent && guard && guardPrompt && permitted && historyReady && closedReady &&
+      registered.join() === (mode === "setup" ? "" : allowed.join())
       && declared.join() === expected.join();
     process.stderr.write("EVERNOOK_NATIVE_OBSERVATION " + JSON.stringify({
       sessionId: options.sessionId, guard, guard_prompt: guardPrompt, registered, declared, ready,
@@ -138,12 +215,18 @@ export function apply(ctx) {
     if (!ready) throw new Error("EVERNOOK_NATIVE_TOOLS_UNAVAILABLE");
     if (!offline) {
       // The guard wraps this observer. Count raw protocol text without logging it.
-      let singleAnswer = mode === "history" && host?.text !== undefined && !expected.length;
+      let singleAnswer = closed || (mode === "history" && host?.text !== undefined && !expected.length);
       let answerHash;
-      for await (const chunk of next()) {
+      let numberCall = false;
+      const stream = next();
+      const observed = mode === "history" && active && declared.length === 1 && declared[0] === recall
+        ? observeHistoryProposals(options, active, stream) : stream;
+      for await (const chunk of observed) {
         if (chunk.type === "block-end" && chunk.block.type === "text") {
-          if (chunk.block.text.replaceAll("｜", "|").includes("<||DSML|| calls>")) {
+          const normalized = chunk.block.text.replaceAll("｜", "|");
+          if (normalized.includes("<||DSML|| calls>")) {
             process.stderr.write("EVERNOOK_NATIVE_DSML\n");
+            numberCall = mode === "number" && callBody.test(normalized.trim());
           }
           if (answerHash) singleAnswer = false;
           if (singleAnswer) answerHash = createHash("sha256").update(chunk.block.text, "utf8").digest("hex");
@@ -152,6 +235,7 @@ export function apply(ctx) {
         } else if (chunk.type === "finish" && chunk.reason.kind === "stop" &&
             !options.signal?.aborted && singleAnswer && answerHash) {
           process.stderr.write(`EVERNOOK_NATIVE_RAW_ANSWER_SHA256 ${answerHash}\n`);
+          if (numberCall) process.stderr.write("EVERNOOK_NATIVE_NUMBER_CALL\n");
         }
         yield chunk;
       }

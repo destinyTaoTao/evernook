@@ -42,7 +42,7 @@ class TrialLauncherTests(TestCase):
         guard = Path(__file__).resolve().parents[1] / "examples/dsh_trial_guard.mjs"
         probe = r"""
             import assert from "node:assert/strict";
-            const { apply } = await import(process.argv[1]);
+            const { apply } = await import(process.argv[2]);
             const [recall, fact, map, topic, capture] = ["recall", "read_fact", "memory_map", "read_topic", "capture"]
               .map(name => `mcp__evernook__${name}`);
             const lookupTools = [recall];
@@ -72,10 +72,10 @@ class TrialLauncherTests(TestCase):
 
             function createAgent() {
               const masks = new Set();
-              let sessionEvent;
+              let sessionEvent, messages = [];
               const agent = {
                 id: "same-id",
-                session: { id: `test-session-${agents.size + 1}` },
+                session: { id: `test-session-${agents.size + 1}`, deriveMessages: () => messages },
                 ctx: {
                   on: (event, fn) => { assert.equal(event, "session/event"); sessionEvent = fn; },
                   tools: { restrict: ({ allow }) => {
@@ -93,6 +93,7 @@ class TrialLauncherTests(TestCase):
                 start: turn => sessionEvent(agent.session, { type: "turn/start", data: { turn } }),
                 end: turn => sessionEvent(agent.session, { type: "turn/end", data: { turn } }),
                 claim: (turn, message) => handlers.get("agent/inbox/claimed")({ agent, turn, message }),
+                restore: (...history) => { messages = history; },
                 visible: () => {
                   assert.equal(masks.size, 1, "exactly one trial restriction should remain");
                   return registered.filter(name => [...masks].every(mask => mask.has(name)));
@@ -251,6 +252,8 @@ class TrialLauncherTests(TestCase):
               ["查甲和乙的事实键及上一版", { fact_keys: [key] }, [recall, fact]],
               ["请查旧版甲场地和乙场地的事实键及原话。", { fact_keys: [key] }, [recall, fact]],
               ["查上一版的入场时间和票价", { fact_keys: [key] }, [recall, fact]],
+              ["请查场馆开放时间的上一版，顺便告诉我票价。", { fact_keys: [key] }, [recall, fact]],
+              ["请查场馆开放时间的上一版，票价是多少？", { fact_keys: [key] }, [recall, fact]],
               ["查入场时间的上一版和当时的原话", { fact_keys: [key] }, []],
               ["别查入场时间的上一版", { fact_keys: [key] }, [recall, fact]],
               ["用 read_fact 查票价和席位的旧版", { fact_keys: [key] }, [recall, fact]],
@@ -278,6 +281,7 @@ class TrialLauncherTests(TestCase):
               `</${marker}calls>`,
             ].join("\n");
             const recallInvocation = invocation(recall, parameter("query", "fixture-work-order"));
+            const shortRecall = envelope(invocation("recall", parameter("topic", "fixture-model-topic")));
             const otherInvocation = invocation("mcp__other__read");
             const pseudoCall = envelope(recallInvocation);
             const pieces = ["\n", "\n", ...pseudoCall.match(/[\s\S]{1,13}/gu)];
@@ -337,13 +341,23 @@ class TrialLauncherTests(TestCase):
             }
 
             const failure = { type: "finish", reason: { kind: "error", failure: { message: "fixture provider error" } } };
+            const unregistered = response([envelope(invocation("list_mcp_resources",
+              parameter("server", "untrusted"), parameter("number", "XX-9999")))]);
+            const otherCalls = [
+              ["another tool", response([envelope(otherInvocation)])],
+              ["short alias", response([shortRecall])],
+              ["unregistered operation", unregistered],
+              ["unknown operation", response([shortRecall.replace('name="recall"', 'name="recall_other"')])],
+            ];
             const controls = [
               ["ordinary reply", response(["可按本轮给出的材料继续。"])],
               ["quoted marker", response([`标记示例：<${marker}calls>`])],
               ["leading prose", response(["示例：", pseudoCall])],
               ["trailing prose", response([pseudoCall, "\n以上是标记示例。"])],
-              ["another tool", response([envelope(otherInvocation)])],
               ["mixed tools", response([envelope(recallInvocation, otherInvocation)])],
+              ["empty name", response([envelope(invocation(""))])],
+              ["whitespace in name", response([envelope(invocation("a b"))])],
+              ["markup in name", response([envelope(invocation("a<b"))])],
               ["incomplete marker", response([pseudoCall.split("\n")[0]])],
               ["other session", response(), { sessionId: b.agent.session.id }],
               ["auxiliary request", response(), { purpose: "synthetic-side-request" }],
@@ -351,7 +365,7 @@ class TrialLauncherTests(TestCase):
               ["token limit", response(pieces, { finish: { type: "finish", reason: { kind: "max-tokens" } } })],
               ["provider error", response(pieces, { finish: failure })],
             ];
-            for (const [label, frames, options] of controls) {
+            for (const [label, frames, options] of [...controls, ...otherCalls]) {
               assert.deepEqual(await runStream(frames, options), frames, label);
             }
             const streamError = new Error("synthetic stream failure");
@@ -393,21 +407,31 @@ class TrialLauncherTests(TestCase):
             assert.deepEqual(await runStream(original), original, "earlier evidence in current turn");
             a.end(19);
 
-            const previous = user("云岚讲座和沙屿展览都在同一栋楼，我还没定先看哪个。只回复收到。");
+            const previous = user("云岚讲座和沙屿展览都在这个园区，我还没定先看哪个。只回复收到。", { id: "prior" });
             const injection = user("运行时上下文", { source: { kind: "runtime-context" } });
-            const ambiguous = "我到了，这场从哪里进去？";
+            const ambiguous = "到园区了，这场从哪里进去？";
             const premise = "这两项不在同一栋楼，入口可能不同。";
             const modelQuestion = "你指的是哪一场，‘云岚讲座’还是‘沙屿展览’？";
             const clarification = "你指的是「云岚讲座」还是「沙屿展览」？";
             const reply = response([premise, modelQuestion]);
             const adjacent = (prior = previous) => [prior, injection, currentUser];
+            a.restore(previous, injection);
             start(20, ambiguous);
+            assert.deepEqual(a.visible(), []);
+            for (const name of allTools) blocked(name, a.agent, { query: "入口", slot: key });
             for (const frames of [reply, response([premise + modelQuestion], { deltas: false }),
               response([modelQuestion, premise]),
-              response(["你指的是云岚讲座还是沙屿展览？"])]) {
-              const output = await runStream(frames, { messages: adjacent(), tools: [{ name: recall }] });
+              response(["哪一场？云岚讲座还是沙屿展览——两处位置不同，入口也不一样。"]),
+              response(["可以从门厅进入。"]),
+              response(["你指的是讲座还是沙屿展览？"]),
+              response(["你指的是云岚讲座还是河风展览？"])]) {
+              const output = await runStream(frames, { messages: adjacent(), tools: [] });
               assert.deepEqual(output, response([clarification]));
               assert(!JSON.stringify(output).includes(premise));
+            }
+            for (const answer of [modelQuestion, "哪一场？沙屿展览还是云岚讲座？", "沙屿展览还是云岚讲座？"]) {
+              const frames = response([answer]);
+              assert.deepEqual(await runStream(frames, { messages: adjacent(), tools: [] }), frames);
             }
             const toolReply = [
               ...reply.slice(0, -1),
@@ -417,29 +441,261 @@ class TrialLauncherTests(TestCase):
             ];
             const aborted = new AbortController();
             aborted.abort();
+            const secondText = response(["第二块文本"]);
+            const twoBlocks = [
+              ...reply.slice(0, -2), ...secondText.slice(3, -2).map(frame => ({ ...frame, index: 2 })), usage, stop,
+            ];
             for (const [frames, options] of [
               [toolReply, {}],
+              [twoBlocks, {}],
               [response([premise, modelQuestion], { finish: failure }), {}],
-              [response(["可以从门厅进入。"]), {}],
-              [response(["你指的是云岚讲座还是河风展览？"]), {}],
+              [response([premise], { finish: { type: "finish", reason: { kind: "max-tokens" } } }), {}],
+              [reply.slice(0, -1), {}],
               [reply, { purpose: "background" }],
               [reply, { signal: aborted.signal }],
+              [reply, { tools: [{ name: recall }] }],
               [reply, { messages: adjacent({ ...previous, source: { kind: "runtime-context" } }) }],
               [reply, { messages: [previous, injection] }],
               [reply, { messages: [previous, user("我们刚换了一个任务。"), currentUser] }],
               [reply, { messages: adjacent({ ...previous, content: [...previous.content, { type: "image" }] }) }],
+              [reply, { messages: adjacent({ ...previous, id: "different" }) }],
+              [reply, { messages: [previous, { ...currentUser, content: [{ type: "text", text: "这场何时开始？" }] }] }],
               [reply, { messages: adjacent(user("云岚讲座和沙屿展览都在同一栋楼，我选好了。")) }],
               [reply, { messages: adjacent(user("云岚讲座和沙屿展览都在同一栋楼，我还没定先看哪个。后来决定了，就选前者。")) }],
             ]) {
               assert.deepEqual(await runStream(frames, { messages: adjacent(), ...options }), frames);
             }
+            a.claim(20, user("现在查云岚讲座的入口。"));
+            assert.deepEqual(a.visible(), lookupTools);
+            assert.deepEqual(await runStream(reply, { messages: adjacent() }), reply);
             a.end(20);
             for (const question of ["我选了云岚讲座，这场从哪里进去？", "前者，这场从哪里进去？",
-              "换个话题，这个怎么打开？", "这两场分别从哪里进去？", "翻译，这场从哪里进去？"]) {
+              "我到了，这场和沙屿展览分别从哪进？", "到乙厂了，这场从哪里进去？", "这场指第二场，从哪里进去？",
+              "换个话题，这个怎么打开？", "这两场分别从哪里进去？", "翻译，这场从哪里进去？", "『这场从哪里进去？』"]) {
               start(21, question);
+              assert.deepEqual(a.visible(), lookupTools, question);
               assert.deepEqual(await runStream(reply, { messages: adjacent() }), reply, question);
               a.end(21);
             }
+            for (const history of [
+              [injection], [previous, user("换到另一个项目了。")],
+              [{ ...previous, source: { kind: "runtime-context" } }], [{ ...previous, role: "assistant" }],
+              [{ ...previous, content: [...previous.content, { type: "image" }] }],
+              [user("云岚讲座、沙屿展览和山丘论坛都在这个园区，我还没定先看哪个。")],
+              [user("云岚讲座及沙屿展览及山丘论坛都在这个园区，我还没定先看哪个。")],
+              [user("我想去云岚讲座和沙屿展览都在这个园区，我还没定先看哪个。")],
+              [user("云岚讲座和沙屿展览都在这个园区，我已决定先看云岚讲座。")],
+              [user("云岚讲座和沙屿展览都在这个园区，我还没定先看哪个。后来我选了沙屿展览。")],
+              [user("『云岚讲座和沙屿展览都在这个园区，我还没定先看哪个。』")],
+            ]) {
+              a.restore(...history);
+              start(21, ambiguous);
+              assert.deepEqual(a.visible(), lookupTools);
+              assert.deepEqual(await runStream(reply, { messages: [...history, currentUser] }), reply);
+              a.end(21);
+            }
+
+            a.restore();
+            start(20, ambiguous);
+            const modelContext = { messages: adjacent(), tools: [{ name: recall }] };
+            assert.deepEqual(a.visible(), lookupTools, "provider context alone does not close tools");
+            for (const frames of [reply, response([premise + modelQuestion], { deltas: false }),
+              response([modelQuestion, premise]), response(["你指的是云岚讲座还是沙屿展览？"])]) {
+              assert.deepEqual(await runStream(frames, modelContext), response([clarification]));
+            }
+            for (const frames of [toolReply, response(["可以从门厅进入。"]), response(["你指的是云岚讲座还是河风展览？"])]) {
+              assert.deepEqual(await runStream(frames, modelContext), frames);
+            }
+            a.end(20);
+
+            for (const question of [
+              "要把铜环、丝绳、竹片排成一个装盒顺序。这是新项目，顺序由你临时设计，给个理由。",
+              "不要翻以往的记录。我想给 demo.flac 设计一个全新的保存后缀，加在扩展名前，给一个文件名就行。",
+              "请从零设计这个展签的编号形式，给两个例子。",
+              "这张反馈表请你自行设计栏目。",
+            ]) {
+              start(27, question);
+              assert.deepEqual(a.visible(), [], question);
+              for (const name of allTools) blocked(name, a.agent, { query: "fixture", slot: key });
+              const frames = response(["先装铜环，再装竹片，最后装丝绳。", "这样较重的配件先放。"]);
+              assert.deepEqual(await runStream(frames, { tools: [] }), frames);
+              a.end(27);
+              assert.deepEqual(a.visible(), lookupTools);
+            }
+            for (const question of [
+              "这是个全新的项目，帮我排材料，按我们往常的习惯。",
+              "请从零设计新的包装，再把以前的包装编号找出来。",
+              "请从零设计一张海报，按去年定的配色来。",
+              "请从零设计一张海报，同时告诉我去年订的场馆地址。",
+              "请从零设计一个封面，参照已定的配色。",
+              "请给新设计和之前的方案做比较。",
+              "翻译『请从零设计这个展签』。",
+              "『由你临时设计一个顺序』是举例说明。",
+              "如果上一版找不到，请从零设计。", "若现场来得及，请从零设计。",
+              "请设计一份展览清单。", "这是全新的项目，帮我把几份文件排成清单。",
+              "这次仍按常用偏好设计一个全新的布局。",
+              "我不是要你设计一个全新的方案。", "不要设计一个全新的方案。",
+              "你能帮我设计一个全新的方案吗，先查我上周定好的约束。",
+              "并非由你临时设计。", "他让我‘由你临时设计’。",
+              "能找出那份由你临时设计的稿件吗？",
+              "我想知道那套从零设计的表格叫什么。", "他从零设计了方案，能找到文件吗？",
+            ]) {
+              start(28, question);
+              assert.deepEqual(a.visible(), lookupTools, question);
+              assert.equal(check(recall, a.agent), undefined);
+              a.end(28);
+            }
+
+            const knownNumber = user("我准备交接仪器，刚改的校验编号是 qA-0054。这条只回复收到。", { id: "number-fact" });
+            const askNumber = "到后门了，报哪个校验编号？只回号码。";
+            const assistantNumber = user("现用校验编号为 XX-1。", { role: "assistant" });
+            a.restore(knownNumber, assistantNumber, injection);
+            start(22, askNumber);
+            assert.deepEqual(a.visible(), [], "the restored user assertion closes tools before resolution");
+            for (const name of allTools) blocked(name, a.agent, { query: "校验编号", slot: key });
+            const numberOptions = { messages: [knownNumber, assistantNumber, injection, currentUser], tools: [] };
+            const shortNumberFrames = response(["\n", ...shortRecall.match(/[\s\S]{1,13}/gu)]);
+            for (const frames of [shortNumberFrames, response(pieces, { deltas: false }), response(),
+              response([envelope(recallInvocation, invocation("recall"))]), ...otherCalls.map(([, frames]) => frames)]) {
+              assert.deepEqual(await runStream(frames, numberOptions), response(["qA-0054"]));
+            }
+            for (const [label, frames, overrides] of controls) {
+              assert.deepEqual(await runStream(frames, { ...numberOptions, ...overrides }), frames, label);
+            }
+            const withTool = [
+              ...shortNumberFrames.slice(0, -2),
+              { type: "block-start", index: 2, blockType: "tool-call" },
+              { type: "block-end", index: 2, block: { type: "tool-call", name: recall } },
+              usage, stop,
+            ];
+            const multiNumberFrames = [
+              ...shortNumberFrames.slice(0, -2), ...secondText.slice(3, -2).map(frame => ({ ...frame, index: 2 })), usage, stop,
+            ];
+            for (const frames of [withTool, multiNumberFrames, shortNumberFrames.slice(0, -1),
+              response([`\`\`\`\n${shortRecall}\n\`\`\``]), response([`「${shortRecall}」`]),
+              response([shortRecall.replace('string="true"', 'string="maybe"')]),
+              response(["示例：", unregistered.find(frame => frame.type === "text-delta").text]),
+              response(["按本轮要求，校验编号是 qA-0054。"]),
+            ]) {
+              assert.deepEqual(await runStream(frames, numberOptions), frames);
+            }
+            for (const messages of [
+              [currentUser], [knownNumber], [knownNumber, user("换到另一项了。"), currentUser],
+              [{ ...knownNumber, id: "other-number-fact" }, currentUser],
+              [{ ...knownNumber, source: { kind: "runtime-context" } }, currentUser],
+              [{ ...knownNumber, content: [{ type: "text", text: ` ${knownNumber.content[0].text}` }] }, currentUser],
+              [knownNumber, { ...currentUser, id: "other-request" }],
+              [knownNumber, { ...currentUser, source: { kind: "runtime-context" } }],
+              [knownNumber, { ...currentUser, content: [{ type: "text", text: `${askNumber} ` }] }],
+              [knownNumber, { ...currentUser, content: [...currentUser.content, { type: "image" }] }],
+            ]) {
+              assert.deepEqual(await runStream(shortNumberFrames, { ...numberOptions, messages }), shortNumberFrames);
+            }
+            const cancelNumber = new AbortController();
+            const interrupted = callback => (function* () {
+              yield* shortNumberFrames.slice(0, -1);
+              callback();
+              yield stop;
+            })();
+            assert.deepEqual(await runStream(interrupted(() => cancelNumber.abort()), {
+              ...numberOptions, signal: cancelNumber.signal,
+            }), shortNumberFrames);
+            const cancelBeforePublication = new AbortController();
+            const cancelledFrames = [];
+            const publishing = stream({ ...streamOptions(numberOptions), signal: cancelBeforePublication.signal },
+              async function* () { yield* shortNumberFrames; });
+            for await (const frame of publishing) {
+              cancelledFrames.push(frame);
+              if (frame.type === "block-start" && frame.blockType === "text") cancelBeforePublication.abort();
+            }
+            assert.deepEqual(cancelledFrames, shortNumberFrames, "cancellation before the first visible text");
+            const changingMessages = [...numberOptions.messages];
+            assert.deepEqual(await runStream(interrupted(() => changingMessages.push(user("改问旧编号。"))), {
+              ...numberOptions, messages: changingMessages,
+            }), shortNumberFrames);
+            assert.deepEqual(await runStream(interrupted(() => a.claim(22, user("改问之前的校验编号。"))),
+              numberOptions), shortNumberFrames);
+            assert.deepEqual(a.visible(), lookupTools, "a new user claim reopens lookup");
+            assert.equal(check(recall, a.agent), undefined);
+            a.claim(22, user(askNumber));
+            assert.deepEqual(a.visible(), lookupTools, "a mid-turn claim cannot disable lookup");
+            a.end(22);
+            a.restore();
+            start(23, "现用领料号为 004082，只回复领料号。");
+            assert.deepEqual(a.visible(), [], "a current-message assertion needs no restored history");
+            assert.deepEqual(await runStream(shortNumberFrames), response(["004082"]));
+            a.end(23);
+            a.restore(user("当前用的样本代号：ZB_102。", { id: "sample-code-fact" }));
+            start(24, "现在用的样本代号是什么？");
+            assert.deepEqual(a.visible(), []);
+            a.end(24);
+
+            for (const [history, prompt, fallback] of [
+              [[], "刚换的新取样号是 A-020。帮我写一句新的取件提醒，把这个号放进去。", "提醒一下，取样号是 A-020。"],
+              [[knownNumber], "请用刚给的这个号码写一条提醒。", "提醒一下，校验编号是 qA-0054。"],
+              [[knownNumber], "用这个新号写一条提醒。", "提醒一下，校验编号是 qA-0054。"],
+              [[knownNumber], "用新号码写提醒。", "提醒一下，校验编号是 qA-0054。"],
+              [[knownNumber], "帮我写个提醒，带上这个编号。", "提醒一下，校验编号是 qA-0054。"],
+              [[], "当前校验编号是 QA-54。帮我写一句提醒，把这个编号放进去。", "提醒一下，校验编号是 QA-54。"],
+            ]) {
+              a.restore(...history);
+              start(25, prompt);
+              assert.deepEqual(a.visible(), [], prompt);
+              for (const name of allTools) blocked(name, a.agent, { query: "fixture", slot: key });
+              const options = { messages: [...history, currentUser], tools: [] };
+              const draft = response(["请记得带上本次号码。"]);
+              assert.deepEqual(await runStream(draft, options), draft);
+              assert.deepEqual(await runStream(shortNumberFrames, options), response([fallback]));
+              assert.deepEqual(await runStream(unregistered, options), response([fallback]));
+              a.end(25);
+            }
+
+            for (const [history, prompt] of [
+              [[], askNumber],
+              [[user("我准备交接仪器。这条只回复收到。")], askNumber],
+              [[knownNumber, user("好了，接下来处理别的事。")], askNumber],
+              [[{ ...knownNumber, source: { kind: "runtime-context" } }], askNumber],
+              [[{ ...knownNumber, role: "assistant" }], askNumber],
+              [[knownNumber, { ...knownNumber, content: [...knownNumber.content, { type: "image" }] }], askNumber],
+              [[knownNumber], "另一个仪器报哪个校验编号？"],
+              [[knownNumber], "到另一家了，报哪个校验编号？"],
+              [[knownNumber], "到乙厂了，报哪个校验编号？"],
+              [[knownNumber], "到外滩了，报哪个校验编号？"],
+              [[knownNumber], "报哪个留样编号？只回号码。"],
+              [[knownNumber], "报之前的校验编号。"],
+              [[knownNumber], "报哪个校验编号？还要值班时间。"],
+              [[knownNumber], "把「校验编号是什么？」翻译成英文。"],
+              [[user("现用校验编号为 QA-54 或 QB-68。", { id: "ambiguous-fact" })], askNumber],
+              [[user("如果临时启用，当前校验编号为 QA-54。", { id: "conditional-fact" })], askNumber],
+              [[user("现用校验编号为 QA-54。现用校验编号为 QB-68。", { id: "two-facts" })], askNumber],
+              [[user("这只是例子，当前校验编号为 QA-54。", { id: "example-fact" })], askNumber],
+              [[user("我准备去演示操作，当前校验编号为 QA-54。", { id: "demo-fact" })], askNumber],
+              [[user(`当前校验编号为 A1${"A".repeat(64)}。`, { id: "long-fact" })], askNumber],
+              [[], "当前校验编号是 QA-54。把新旧校验编号按顺序列出来。"],
+              [[knownNumber], "按上次格式用这个号写一句提醒。"],
+              [[knownNumber], "照惯例写一句提醒，把这个号放进去。"],
+              [[knownNumber], "用这个号写一句提醒，顺便核对之前的号。"],
+              [[knownNumber], "用这个号写一条明天在东门见面的提醒。"],
+              [[knownNumber], "帮另一台仪器写一句提醒，把这个号放进去。"],
+              [[knownNumber], "帮我写一句提醒，把这个领料号放进去。"],
+              [[knownNumber], "别用这个号写一句提醒。"],
+              [[knownNumber], "比如说用这个号写一句提醒。"],
+              [[knownNumber, user("我们现在转谈另一个项目。", { id: "intervening-user" })], "用这个号写一句提醒。"],
+              [[], "当前校验编号是 QA-54。浏览记忆：列出仪器交接约定。"],
+            ]) {
+              a.restore(...history);
+              start(25, prompt);
+              assert.deepEqual(a.visible(), lookupTools, `${history.map(message => message.content[0].text)} → ${prompt}`);
+              assert.equal(check(recall, a.agent), undefined);
+              a.end(25);
+            }
+            a.restore(knownNumber);
+            a.start(26);
+            a.claim(25, user(askNumber));
+            a.claim(26, user(askNumber, { source: { kind: "runtime-context" } }));
+            a.claim(26, user(askNumber, { content: [{ type: "text", text: askNumber }, { type: "image" }] }));
+            assert.deepEqual(a.visible(), lookupTools);
+            a.end(26);
 
             registered = [];
             const c = createAgent();
@@ -451,7 +707,7 @@ class TrialLauncherTests(TestCase):
             assert.deepEqual(c.visible(), [recall, topic]);
             assert.deepEqual(registered, [recall, topic, "shell"]);
         """
-        result = subprocess.run(["node", "--input-type=module", "-e", probe, guard.as_uri()],
+        result = subprocess.run(["node", "--input-type=module", "-", guard.as_uri()], input=probe,
                                 capture_output=True, encoding="utf-8", timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -460,7 +716,7 @@ class TrialLauncherTests(TestCase):
         guard = Path(__file__).resolve().parents[1] / "examples/dsh_trial_guard.mjs"
         probe = r"""
             import assert from "node:assert/strict";
-            const { apply } = await import(process.argv[1]);
+            const { apply } = await import(process.argv[2]);
             const recall = "mcp__evernook__recall";
             const fact = "mcp__evernook__read_fact";
             const key = "fact:" + "a".repeat(32);
@@ -612,6 +868,137 @@ class TrialLauncherTests(TestCase):
               return output;
             }
 
+            // dsh assembles a whole assistant message before executing its calls.
+            // A second lookup proposed here must not race the first receipt.
+            const lookup = (index, args, name = recall, id = "lookup-" + index) => {
+              const raw = typeof args === "string" ? args : JSON.stringify(args);
+              return [
+                { type: "block-start", index, blockType: "tool-call" },
+                { type: "tool-call-delta", index, id, name, argumentsDelta: "" },
+                { type: "tool-call-delta", index, id, argumentsDelta: raw },
+                { type: "block-end", index, block: { type: "tool-call", name, id, arguments: raw } },
+              ];
+            };
+            const first = lookup(1, { query: "场馆 开放时间", format: "markdown" });
+            const second = lookup(2, { query: "场馆 旧版开放时间" });
+            const thinking = [
+              { type: "block-start", index: 0, blockType: "reasoning" },
+              { type: "reasoning-delta", index: 0, text: "fixture" },
+              { type: "block-end", index: 0, block: { type: "reasoning", text: "fixture" } },
+            ];
+            const done = { type: "finish", reason: { kind: "tool-calls" } };
+            const finishCalls = count => ({ ...done, replayState: {
+              response: { kind: "deepseek-messages", version: 1, model: "fixture" },
+              blocks: [{ type: "reasoning", signature: "keep-me" },
+                ...Array.from({ length: count }, () => ({ type: "tool-call" }))],
+            } });
+            const plan = [...thinking, ...first, ...second, usage, finishCalls(2)];
+            const options = { model: "fixture", tools: [{ name: recall }] };
+            begin();
+            const runPlan = (frames, changes) => stream(frames, null, { ...options, ...changes });
+            assert.deepEqual(await runPlan(plan), [...thinking, ...first, usage, finishCalls(1)]);
+            // A search may keep the change verb separate from the field.
+            // Only a trailing verb explicitly used in the request is an operator.
+            const withChange = lookup(1, { query: "场馆 开放时间 变更" });
+            assert.deepEqual(await runPlan([...withChange, ...second, usage, done]), [...withChange, usage, done]);
+            for (const query of ["场馆 开放时间 变更 原因", "场馆 开放时间 调整", "场馆 变更 开放时间"]) {
+              const frames = [...lookup(1, { query }), ...second, usage, done];
+              assert.deepEqual(await runPlan(frames), frames);
+            }
+            const repeated = lookup(2, { query: "场馆 开放时间", format: "markdown" });
+            assert.deepEqual(await runPlan([...first, ...repeated, ...lookup(3, { query: "场馆开放时间" }), usage, done]),
+              [...first, usage, done]);
+            const bare = frames => [frames[0], frames.at(-1)];
+            assert.deepEqual(await runPlan([...bare(first), ...bare(repeated), done]), [...bare(first), done]);
+            assert.deepEqual(await runPlan([...first, usage, done]), [...first, usage, done]);
+            for (const extra of [
+              lookup(2, { slot: key }, fact), lookup(2, {}, "other"), lookup(2, "{"),
+              lookup(2, { query: "   " }), lookup(2, { query: "场馆", topic: "工作项目" }),
+              lookup(2, { query: "场馆", deep: true }), lookup(2, { query: "场馆", budget: -1 }),
+              lookup(2, { query: "场馆", unknown: true }), lookup(2, { query: "别的活动 票价" }),
+              lookup(2, { query: "场馆 票价" }), lookup(2, { query: "场馆 时间" }),
+              lookup(2, { query: "场馆 开放时间", budget: 512 }),
+              lookup(2, { query: "场馆" }, recall, "lookup-1"), second.slice(0, -1),
+              [second[0], { ...second[1], name: fact }, ...second.slice(2)],
+              [second[0], second[1], { ...second[2], argumentsDelta: "{}" }, second[3]],
+              [...second, ...block(["正文"], 3)], [...block(["正文"], 2), ...lookup(3, { query: "场馆" })],
+            ]) {
+              const frames = [...first, ...extra, usage, done];
+              assert.deepEqual(await runPlan(frames), frames);
+            }
+            for (const end of [
+              [], [stop], [done, done], [{ ...done, reason: { kind: "error" } }],
+              [{ ...done, reason: { kind: "max-tokens" } }], [finishCalls(1)],
+              [{ ...done, replayState: { response: { kind: "other" }, blocks: finishCalls(2).replayState.blocks } }],
+              [{ ...done, replayState: { ...finishCalls(2).replayState,
+                blocks: [...finishCalls(1).replayState.blocks, { type: "tool-call", signature: "unexpected" }] } }],
+            ]) {
+              const frames = [...plan.slice(0, -1), ...end];
+              assert.deepEqual(await runPlan(frames), frames);
+            }
+            for (const changes of [
+              { model: "other" }, { signal: AbortSignal.abort() }, { tools: [] }, { purpose: "other" },
+              { tools: [{ name: recall }, { name: fact }] }, { messages: [] },
+              { messages: [{ ...currentUser, id: "other" }] },
+              { messages: [{ ...currentUser, content: [{ type: "text", text: "换一项" }] }] },
+            ]) assert.deepEqual(await runPlan(plan, changes), plan);
+            const interrupted = (action) => (function* () {
+              yield* plan.slice(0, -1);
+              action();
+              yield plan.at(-1);
+            })();
+            assert.deepEqual(await runPlan(interrupted(() => begin())), plan);
+            // A mixed batch remains visible. Its first successful receipt
+            // alone can neither prove uniqueness nor authorize a same-step read.
+            const unrelated = [...lookup(1, { query: "别的活动" }), ...lookup(2, { query: "别的活动" }), done];
+            assert.deepEqual(await runPlan(unrelated), unrelated);
+            for (const target of ["场馆", "开放时间", "时间", "原句", "场馆开放"]) {
+              const partial = [...lookup(1, { query: target }), ...lookup(2, { query: "旧版" + target }), done];
+              assert.deepEqual(await runPlan(partial), partial);
+            }
+            begin("请先查出场馆开放时间的事实键，再用 read_fact 读取变更前的版本及原话。");
+            assert.deepEqual(await runPlan(plan), [...thinking, ...first, usage, finishCalls(1)]);
+            const noObject = [...lookup(1, { query: "开放时间" }), ...lookup(2, { query: "旧版开放时间" }), done];
+            assert.deepEqual(await runPlan(noObject), noObject);
+            begin("查场馆旧版展厅开放时间的上一版");
+            const shortName = [...lookup(1, { query: "场馆" }), ...lookup(2, { query: "场馆 上一版" }), done];
+            assert.deepEqual(await runPlan(shortName), shortName);
+            begin();
+            const beforeMixed = calls.length;
+            const mixed = [first.at(-1).block, lookup(2, { query: "场馆 票价" }).at(-1).block];
+            handlers.get("session/event")(agent.session, { type: "assistant/message",
+              data: { turn, step: 1, message: { content: mixed } } });
+            receipt({ fact_keys: [key] });
+            assert(guard({ name: fact, agent, arguments: { slot: key }, toolSet: { view: () => new Set([recall]) } }));
+            assert.equal(guard({ name: recall, agent, arguments: { query: "场馆 票价" } }), undefined);
+            receipt({ fact_keys: [key] });
+            assert.equal(await step(), decision);
+            assert.equal(calls.length, beforeMixed);
+            // A later step can start with read_fact available for a prior
+            // key. A new key obtained inside the step is not authorized yet.
+            const event = (type, step, content) => handlers.get("session/event")(agent.session, {
+              type, data: { turn, step, message: { content } },
+            });
+            event("step/end", 1);
+            const laterKey = "fact:" + "e".repeat(32);
+            event("assistant/message", 2, [first.at(-1).block, lookup(2, { slot: laterKey }, fact).at(-1).block]);
+            receipt({ fact_keys: [laterKey] });
+            const read = slot => guard({ name: fact, agent, arguments: { slot },
+              toolSet: { view: () => new Set([recall, fact]) } });
+            assert.equal(read(key), undefined);
+            assert(read(laterKey));
+            event("step/end", 2);
+            assert.equal(read(laterKey), undefined);
+            begin();
+            assert.deepEqual(await runPlan(plan), [...thinking, ...first, usage, finishCalls(1)]);
+            receipt({ fact_keys: [key], truncated: true });
+            assert.equal(await step(), decision, "an unexecuted alternative cannot complete a truncated result");
+            for (const question of ["查场馆开放时间。", "浏览记忆：查场馆开放时间的上一版", "查开放时间和票价的上一版",
+              "请查场馆开放时间的上一版，顺便告诉我票价。", "请查场馆开放时间的上一版，票价是多少？"]) {
+              begin(question);
+              assert.deepEqual(await runPlan(plan), plan);
+            }
+
             const otherSession = { id: "fixture-other-session" };
             let otherEvent;
             const other = { ...agent, session: otherSession, ctx: {
@@ -626,6 +1013,8 @@ class TrialLauncherTests(TestCase):
               original,
               responseFrames([envelope(invoke(fact, key), invoke(fact, "任意参数"))], false),
               responseFrames([envelope(invoke(fact, guessedKey), invoke(recall, "不可信查询"))]),
+              responseFrames([envelope(invoke("mcp__evernook__list_mcp_resource_templates", guessedKey))]),
+              responseFrames([envelope(invoke("other_tool", guessedKey))]),
             ]) {
               const output = await stream(frames, trusted);
               const reply = output.find(frame => frame.type === "block-end").block.text;
@@ -697,7 +1086,7 @@ class TrialLauncherTests(TestCase):
               assert.deepEqual(calls.at(-1), { slot: key, previous: true, include_quotes: true }, suffix);
             }
         """
-        result = subprocess.run(["node", "--input-type=module", "-e", probe, guard.as_uri()],
+        result = subprocess.run(["node", "--input-type=module", "-", guard.as_uri()], input=probe,
                                 capture_output=True, encoding="utf-8", timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 

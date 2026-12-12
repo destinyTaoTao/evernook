@@ -29,6 +29,10 @@ def _first_matches(part: str, covered: set[str]) -> set[str]:
     return set()
 
 
+def _han_support(text: str, direct: set[str], possible: set[str]) -> set[str]:
+    return (possible & han_bigrams(text)) | (direct & han_bigrams(text, skipped=True))
+
+
 def weak_profile_matches(query: str, bodies: Sequence[str]) -> set[int]:
     """Find isolated trailing matches when another profile has independent support.
 
@@ -42,11 +46,7 @@ def weak_profile_matches(query: str, bodies: Sequence[str]) -> set[int]:
         return set()
     terms = [term for term in query_grams(query) if not _HAN_RUN.search(term)]
     possible = direct | han_bigrams(query, skipped=True)
-    support: list[set[str]] = []
-    for body in bodies:
-        hits = possible & han_bigrams(body)
-        hits.update(direct & han_bigrams(body, skipped=True))
-        support.append(hits)
+    support = [_han_support(body, direct, possible) for body in bodies]
     if not any(len(hits) > 1 for hits in support):
         return set()
     covered = set[str]().union(*support)
@@ -59,6 +59,104 @@ def weak_profile_matches(query: str, bodies: Sequence[str]) -> set[int]:
             body = normalize(bodies[i])
             if not any(term in body for term in terms):
                 weak.add(i)
+    return weak
+
+
+def weak_profile_source_matches(query: str, texts: dict[str, tuple[str, str]],
+                                profiles: dict[str, set[str]]) -> set[str]:
+    """Find original hits covered by a displayed source and its selected profile."""
+    profile_keys = texts.keys() & profiles.keys()
+    if len(texts) < 2 or not profile_keys:
+        return set()
+    query = normalize(query)
+    words = re.findall(r"\w+", query)
+    if len(words) < 2 or re.search(r"[、，,；;\n和与及]|或者|还是|分别|还有", query):
+        return set()
+    direct = han_bigrams(query)
+    if not direct:
+        return set()
+    possible = direct | han_bigrams(query, skipped=True)
+    pairs = {key: _han_support(raw, direct, possible) for key, (raw, _) in texts.items()}
+    covered = set[str]().union(*pairs.values())
+    head = next((word for word in words if _first_matches(word, covered)), "")
+    if not head:
+        return set()
+    object_pairs = han_bigrams(head) | han_bigrams(head, skipped=True)
+    terms = set(query_grams(query)) | set(words)
+    literals = {term for term in terms if not _HAN_RUN.fullmatch(term)}
+    anchors: list[tuple[set[str], set[str]]] = []
+    for key in profile_keys:
+        shown = normalize(texts[key][1])
+        shown_pairs = _han_support(shown, direct, possible)
+        if any(object_pairs & shown_pairs & _han_support(body, direct, possible) for body in profiles[key]):
+            anchors.append((shown_pairs, {term for term in terms if term in shown}))
+    if not anchors:
+        return set()
+    weak: set[str] = set()
+    for key in texts.keys() - profiles.keys():
+        if not pairs[key].isdisjoint(object_pairs):
+            continue
+        raw, shown = map(normalize, texts[key])
+        hits = {term for term in terms if term in raw}
+        if (hits and hits.isdisjoint(literals) and all(term in shown for term in hits)
+                and any(pairs[key] <= anchor_pairs and hits <= anchor_hits for anchor_pairs, anchor_hits in anchors)):
+            weak.add(key)
+    return weak
+
+
+def _han_contexts(text: str, pairs: set[str]) -> set[str]:
+    # A single query pair needs additional context to distinguish shared attributes.
+    contexts = set()
+    for run in _HAN_RUN.findall(text):
+        for start in range(len(run) - 3):
+            phrase = run[start:start + 4]
+            support = {phrase[:2], phrase[1:3], phrase[2:]} & pairs
+            if len(support) >= 2:
+                contexts.add(phrase)
+            longer = run[start:start + 5]
+            if len(longer) == 5 and (support or longer[-2:] in pairs):
+                contexts.add(longer)
+    return contexts
+
+
+def weak_original_matches(query: str, texts: Sequence[tuple[str, str]]) -> set[int]:
+    """Find weak overlaps using (original, displayed) text for a segmented query."""
+    query = normalize(query).strip()
+    if (len(texts) < 2 or not re.fullmatch(r"\w+(?:[ \t]+\w+)+", query)
+            or re.search(r"和|与|及|或者|还是|分别|还有", query)):
+        return set()
+    head, *tail = query.split()
+    if len(head) < 3 or not _HAN_RUN.fullmatch(head):
+        return set()
+    tail_pairs = han_bigrams(" ".join(tail))
+    if not tail_pairs:
+        return set()
+    shown = [normalize(displayed) for _, displayed in texts]
+    anchors = [body for body in shown if head in body]
+    if not anchors:
+        return set()
+    terms = query_grams(query)
+    protected = han_bigrams(head) | {term for term in terms if not _HAN_RUN.fullmatch(term)}
+    support = [({term for term in terms if term in body}, _han_contexts(body, tail_pairs)) for body in anchors]
+    weak = set()
+    for index, ((original, _), displayed) in enumerate(zip(texts, shown)):
+        body = normalize(original)
+        # An excerpt may omit useful matches. Only the displayed text can prove redundancy.
+        if any(term in body for term in protected):
+            continue
+        # A shared predicate is also common in follow-ups and corrections.
+        # Require a separate, visible subject before discounting a competing hit.
+        subject, marker, _ = body.lstrip().partition("的")
+        if (not marker or len(subject) < 3 or not _HAN_RUN.fullmatch(subject)
+                or subject.startswith(("这", "那", "该", "本次", "同一", "上述", "刚才", "更正", "补充"))
+                or not displayed.lstrip().startswith(subject + marker)):
+            continue
+        hits = {term for term in terms if term in body}
+        longer_terms = [word for word in tail if len(word) > 2 and word in body]
+        phrases = {phrase for phrase in _han_contexts(displayed, tail_pairs)
+                   if all(word in phrase for word in longer_terms)}
+        if hits and any(hits <= anchor_hits and not phrases.isdisjoint(contexts) for anchor_hits, contexts in support):
+            weak.add(index)
     return weak
 
 

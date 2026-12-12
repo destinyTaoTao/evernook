@@ -32,6 +32,13 @@ class ProfileUseTest(TestCase):
         self.assertTrue(observed["route_ok"])
         self.assertTrue(observed["target_present"])
         self.assertEqual(observed["unrelated_profiles"], ["decoy"])
+        self.assertEqual(observed["profile_summaries"], ["labels"])
+        self.assertEqual(observed["profile_sources"], ["decoy"])
+        venue = next(case for case in applicability.CASES if case.name == "venue")
+        events.append({"type": "tool_result", "status": "completed",
+                       "result": applicability.ORIGINALS["venue"] + applicability.ORIGINALS["other"]})
+        self.assertEqual(applicability.observe(venue, events)["unrelated_originals"], ["other"])
+        self.assertEqual(applicability.observe(direct, events)["unrelated_originals"], ["venue", "other"])
         browse_map, browse_topic = applicability.BROWSE
         self.assertTrue(applicability.observe(browse_map, events)["route_ok"])
         self.assertFalse(applicability.observe(browse_topic, events)["route_ok"])
@@ -238,6 +245,121 @@ class ProfileUseTest(TestCase):
             self.assertEqual(diagnostic["call_index"], 1)
             self.assertNotIn("untrusted-", out.getvalue())
 
+    def test_tool_free_probes_require_one_digest_and_authorized_replacements(self):
+        session = "fixture-resumed"
+        final = {"type": "final", "sessionId": session, "reason": {"kind": "completed"}, "text": "AB-909"}
+        observed = {"sessionId": session, "guard": True, "guard_prompt": True, "registered": sorted(native.TOOLS),
+                    "declared": [], "ready": True}
+        digest = sha256(final["text"].encode()).hexdigest().encode()
+        marker = native.RAW_ANSWER_SHA256 + digest + b"\n"
+
+        def probe(extra, access="direct"):
+            stderr = native.OBSERVATION + json.dumps(observed).encode() + b"\n" + extra
+            process = CompletedProcess([], 0, json.dumps(final).encode() + b"\n", stderr)
+            with patch.object(native, "run_process", return_value=process):
+                return native.turn(Path("bin.js"), Path("."), Path("patch.json"), {"EVERNOOK_OBSERVER_ACCESS": access},
+                                   "fixture", "case", 1, "followup", StringIO(), session=session)
+
+        self.assertEqual(probe(marker)[0], final)
+        changed = marker.replace(digest, b"0" * 64)
+        with self.assertRaisesRegex(RuntimeError, "unmodified model answer"):
+            probe(changed)
+        self.assertEqual(probe(changed, "clarify")[0], final)
+        for access in ("direct", "number", "clarify"):
+            for bad in (b"", marker * 2, marker.replace(digest, b"X" * 64)):
+                with self.assertRaisesRegex(RuntimeError, "single model answer"):
+                    probe(bad, access)
+        literal = b"EVERNOOK_NATIVE_DSML\n"
+        pure = b"EVERNOOK_NATIVE_NUMBER_CALL\n"
+        self.assertEqual(probe(marker, "number")[0], final)
+        self.assertEqual(probe(literal + changed + pure, "number")[0], final)
+        for bad in (changed, literal + changed, changed + pure, literal + marker + pure, literal + changed + pure * 2):
+            with self.assertRaisesRegex(RuntimeError, "Number fallback"):
+                probe(bad, "number")
+
+    @skipUnless(which("node"), "the dsh trial observer requires Node.js")
+    def test_number_probe_distinguishes_pure_call_from_quoted_or_mixed_model_output(self):
+        probe = r"""
+            const { apply } = await import(process.argv[2]);
+            const handlers = new Map();
+            apply({ on: (name, fn) => handlers.set(name, fn), tools: {
+              definitions: () => ["memory_map", "read_fact", "read_topic", "recall"].map(name => ({ name: "mcp__evernook__" + name })),
+              checkGuards: () => ({ code: "EVERNOOK_TRIAL_TOOLS" }),
+            } });
+            const user = text => ({ role: "user", source: { kind: "user" }, content: [{ type: "text", text }] });
+            const agent = { session: { id: "fixture" } };
+            handlers.get("agent/inbox/claimed")({ agent, message: user("second") });
+            const system = { role: "system", content: [{ type: "text", text: "用户明确推迟或取消的事项略去。" }] };
+            const options = { sessionId: agent.session.id, messages: [system, user("first"), user("second")], tools: [] };
+            for (const text of JSON.parse(process.argv[3])) {
+              const stream = handlers.get("llm/stream")(options, async function* () {
+                yield { type: "block-end", index: 0, block: { type: "text", text } };
+                yield { type: "finish", reason: { kind: "stop" } };
+              });
+              for await (const chunk of stream) {}
+            }
+        """
+        call = ('\n<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="recall">\n'
+                '<｜｜DSML｜｜ parameter name="query" string="true">untrusted-arg</｜｜DSML｜｜ parameter>\n'
+                '</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>')
+        invocation = call.split(" calls>\n")[1].split("</｜｜DSML｜｜ calls>")[0]
+        multiple = call.replace(invocation, invocation + invocation.replace("recall", native.RECALL))
+        pure = [call, call.replace("recall", native.RECALL).replace("｜", "|"), multiple,
+                call.replace("recall", "other"), call.replace("recall", "list_mcp_resources")]
+        controls = ["例子" + call, call + "正文", call[:-1], call.replace("｜｜DSML｜｜ parameter", "DSML parameter"),
+                    multiple.replace(native.RECALL, "other"), call.replace("recall", ""), call.replace("recall", "a b"),
+                    call.replace("recall", "a<b")]
+        texts = pure + controls
+        env = dict(os.environ, EVERNOOK_OBSERVER_ACCESS="number", EVERNOOK_OBSERVER_OFFLINE="0",
+                   EVERNOOK_PRIOR_SHA256=sha256(b"first").hexdigest(), EVERNOOK_QUESTION_SHA256=sha256(b"second").hexdigest())
+        result = run(["node", "--input-type=module", "-", native.OBSERVER.as_uri(), json.dumps(texts)],
+                     input=probe.encode(), capture_output=True, env=env, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertNotIn(b"untrusted-arg", result.stderr)
+        outputs = result.stderr.split(native.OBSERVATION)[1:]
+        self.assertEqual([b"EVERNOOK_NATIVE_NUMBER_CALL" in output for output in outputs],
+                         [True] * len(pure) + [False] * len(controls))
+
+    @skipUnless(which("node"), "the dsh trial observer requires Node.js")
+    def test_tool_free_observer_requires_both_real_inputs_and_enforced_denial(self):
+        probe = r"""
+            const { apply } = await import(process.argv[2]);
+            const handlers = new Map();
+            const tools = ["memory_map", "read_fact", "read_topic", "recall"].map(name => ({ name: "mcp__evernook__" + name }));
+            const agent = { session: { id: "fixture" } };
+            const user = text => ({ role: "user", source: { kind: "user" }, content: [{ type: "text", text }] });
+            const system = { role: "system", content: [{ type: "text", text: "用户明确推迟或取消的事项略去。" }] };
+            let registered = tools, deny = true;
+            apply({ on: (name, fn) => handlers.set(name, fn), tools: {
+              definitions: () => registered,
+              checkGuards: ({ name }) => deny || !name.endsWith("__recall") ? { code: "EVERNOOK_TRIAL_TOOLS" } : undefined,
+            } });
+            const [a, b] = [user("first"), user("second")];
+            handlers.get("agent/inbox/claimed")({ agent, message: b });
+            async function check(turns, declared = []) {
+              const options = { sessionId: agent.session.id, messages: [system, ...turns], tools: declared };
+              try { await handlers.get("llm/stream")(options).next(); }
+              catch (e) { if (e.message !== "EVERNOOK_NATIVE_TOOLS_UNAVAILABLE") throw e; }
+            }
+            await check([a, b]);
+            await check([b]);
+            await check([b, a]);
+            await check([a, user("other")]);
+            await check([{ ...a, source: { kind: "plugin" } }, b]);
+            await check([a, b], tools);
+            deny = false;
+            await check([a, b]);
+            deny = true;
+            registered = [];
+            await check([a, b]);
+        """
+        env = dict(os.environ, EVERNOOK_OBSERVER_ACCESS="direct", EVERNOOK_OBSERVER_OFFLINE="1",
+                   EVERNOOK_PRIOR_SHA256=sha256(b"first").hexdigest(), EVERNOOK_QUESTION_SHA256=sha256(b"second").hexdigest())
+        result = run(["node", "--input-type=module", "-", native.OBSERVER.as_uri()],
+                     input=probe.encode(), capture_output=True, env=env, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertEqual([e["ready"] for e in native.tool_observations(result.stderr)], [True] + [False] * 7)
+
     def test_native_history_places_only_the_confirmed_host_execution_between_steps(self):
         session = "history-fixture"
         key = "fact:" + "a" * 32
@@ -257,8 +379,17 @@ class ProfileUseTest(TestCase):
                      "input": args, "result": "历史原话"}
         observation = {"sessionId": session, "guard": True, "guard_prompt": True,
                        "registered": sorted(native.TOOLS), "declared": [], "ready": True}
+        proposal = {"sessionId": session, **first, "stream_attempt": 1, "stage": "raw", "raw_tool_calls": 2,
+                    "raw_recall_calls": 2, "raw_completed": True}
+        attempt = {"sessionId": session, **first, "stream_attempt": 1, "stage": "attempted", "attempted_tool_calls": 1,
+                   "attempted_recall_calls": 1, "first_call_matches": True}
 
-        def process(stdout, markers, diagnostics=b""):
+        def proposal_lines(*observations):
+            return b"".join(native.HISTORY_PROPOSALS + json.dumps(row).encode() + b"\n" for row in observations)
+
+        def process(stdout, markers, diagnostics=None):
+            if diagnostics is None:
+                diagnostics = proposal_lines(proposal, attempt)
             return CompletedProcess([], 0, b"\n".join(json.dumps(row).encode() for row in stdout) + b"\n",
                                     b"\n".join([native.OBSERVATION + json.dumps(observation).encode(), *(
                                         native.HISTORY_OBSERVATION + json.dumps(marker).encode() for marker in markers
@@ -284,6 +415,8 @@ class ProfileUseTest(TestCase):
             (native.RAW_ANSWER_SHA256 + b"untrusted-diagnostic\n", False, None), (marker * 2, False, None),
         ):
             out = StringIO()
+            if not offline:
+                diagnostics += proposal_lines(proposal, attempt)
             run_result = process(events, [dispatched, completed], b"EVERNOOK_NATIVE_DSML\n" + diagnostics)
             with patch.object(native, "run_process", return_value=run_result):
                 self.assertEqual(observed(out, offline=offline), (actual_final, rows))
@@ -291,6 +424,86 @@ class ProfileUseTest(TestCase):
             self.assertEqual(entry.get("raw_answer_sha256"), expected)
             self.assertIs(entry["raw_dsml"], True)
             self.assertNotIn("untrusted-", out.getvalue())
+
+        out = StringIO()
+        run_result = process(events, [dispatched, completed], proposal_lines(proposal, attempt))
+        with patch.object(native, "run_process", return_value=run_result):
+            self.assertEqual(observed(out), (actual_final, rows))
+        telemetry, = json.loads(out.getvalue().splitlines()[-1])["history_proposals"]
+        self.assertEqual(telemetry, {**first, "raw_tool_calls": 2, "raw_recall_calls": 2, "raw_completed": True,
+                                     "attempted_tool_calls": 1, "attempted_recall_calls": 1,
+                                     "first_call_matches": True, "unattempted_recall_calls": 1})
+
+        for label, markers in (
+            ("both observations missing", ()),
+            ("both observations moved to the answer step", ({**proposal, **second}, {**attempt, **second})),
+            ("more attempts than native calls", (proposal, {**attempt, "attempted_tool_calls": 2,
+                                                            "attempted_recall_calls": 2})),
+            ("wrong recall attempt count", (proposal, {**attempt, "attempted_recall_calls": 0})),
+        ):
+            out = StringIO()
+            run_result = process(events, [dispatched, completed], proposal_lines(*markers))
+            with self.subTest(label), patch.object(native, "run_process", return_value=run_result):
+                with self.assertRaisesRegex(RuntimeError, "proposal observation"):
+                    observed(out)
+                logged = [json.loads(line) for line in out.getvalue().splitlines()]
+                self.assertIs(logged[-1]["history_proposals_invalid"], True)
+                self.assertTrue(any(row.get("type") == "tool_result" and row.get("callId") == call["callId"]
+                                    for row in logged))
+
+        for raw, executed, error in (
+            ({**proposal, "raw_recall_calls": 1, "tool": "untrusted-tool"}, attempt, "outside the allowlist"),
+            (proposal, {**attempt, "first_call_matches": False, "args": "untrusted-args"}, "first recall proposal"),
+            (proposal, {**attempt, **second}, "proposal observation"),
+            (proposal, {**attempt, "sessionId": "untrusted-session"}, "proposal observation"),
+            ({**proposal, "raw_completed": False}, attempt, "proposal observation"),
+        ):
+            out = StringIO()
+            run_result = process(events, [dispatched, completed], proposal_lines(raw, executed))
+            with self.subTest(error=error), patch.object(native, "run_process", return_value=run_result), \
+                    self.assertRaisesRegex(RuntimeError, error):
+                observed(out)
+            self.assertNotIn("untrusted-", out.getvalue())
+
+        out = StringIO()
+        run_result = process(events, [dispatched, completed], proposal_lines(
+            {**proposal, "raw_completed": False, "raw_recall_calls": 1, "tool": "untrusted-tool"},
+            {**proposal, "stream_attempt": 2}, {**attempt, "stream_attempt": 2},
+        ))
+        with patch.object(native, "run_process", return_value=run_result), \
+                self.assertRaisesRegex(RuntimeError, "outside the allowlist"):
+            observed(out)
+        before_retry, after_retry = json.loads(out.getvalue().splitlines()[-1])["history_proposals"]
+        self.assertEqual((before_retry["stream_attempt"], before_retry["raw_completed"],
+                          before_retry["raw_recall_calls"]), (1, False, 1))
+        self.assertNotIn("attempted_tool_calls", before_retry)
+        self.assertEqual((after_retry["stream_attempt"], after_retry["first_call_matches"]), (2, True))
+        self.assertNotIn("untrusted-", out.getvalue())
+
+        out = StringIO()
+        run_result = process(events, [dispatched, completed], proposal_lines(
+            {**proposal, "raw_completed": False}, {**proposal, "stream_attempt": 2}, {**attempt, "stream_attempt": 2},
+        ))
+        with patch.object(native, "run_process", return_value=run_result):
+            self.assertEqual(observed(out), (actual_final, rows))
+        self.assertNotIn("history_proposals_invalid", json.loads(out.getvalue().splitlines()[-1]))
+
+        denied = "untrusted-extra-call"
+        rejected = [{**call, "callId": denied, "input": {"query": "untrusted-query"}},
+                    {**receipt, "callId": denied, "status": "error", "result": "untrusted-error",
+                     "error": {"code": "EVERNOOK_TRIAL_TOOLS"}}]
+        attempts = proposal_lines(proposal, {**attempt, "attempted_tool_calls": 2, "attempted_recall_calls": 2})
+        for diagnostics, expected in ((attempts, '"unattempted_recall_calls": 0'),
+                                      (b"", '"history_proposals_invalid": true')):
+            out = StringIO()
+            run_result = process(events[:3] + rejected + events[3:], [dispatched, completed], diagnostics)
+            with (self.subTest(diagnostics=bool(diagnostics)),
+                  patch.object(native, "run_process", return_value=run_result)):
+                with self.assertRaisesRegex(RuntimeError, "EverNook tool call did not complete"):
+                    observed(out)
+                self.assertIn('"error_code": "EVERNOOK_TRIAL_TOOLS"', out.getvalue())
+                self.assertIn(expected, out.getvalue())
+                self.assertNotIn("untrusted-", out.getvalue())
 
         unknown = {"callId": "untrusted-id", "input": {"extra": "untrusted-arg"}, "result": "untrusted-result"}
         failures = (
@@ -403,6 +616,75 @@ class ProfileUseTest(TestCase):
         self.assertEqual(markers[1]["result"], "fixture history")
         hashes = [line[len(native.RAW_ANSWER_SHA256):] for line in lines if line.startswith(native.RAW_ANSWER_SHA256)]
         self.assertEqual(hashes, [sha256(" untrusted-answer 北厅。\n".encode("utf-8")).hexdigest().encode("ascii")])
+
+    @skipUnless(which("node"), "the dsh trial observer requires Node.js")
+    def test_native_history_observer_counts_raw_and_attempted_calls_independently(self):
+        probe = r"""
+            const { apply } = await import(process.argv[2]);
+            const handlers = new Map();
+            const recall = "mcp__evernook__recall";
+            const first = { type: "tool-call", id: "untrusted-first", name: recall, arguments: '{"query":"first"}' };
+            const extra = { ...first, id: "untrusted-extra", arguments: '{"query":"untrusted-arg"}' };
+            apply({
+              on: (event, fn) => handlers.set(event, [...(handlers.get(event) ?? []), fn]),
+              tools: {
+                definitions: () => ["memory_map", "read_fact", "read_topic", "recall"].map(name => ({ name: `mcp__evernook__${name}` })),
+                checkGuards: ({ name }) => (name === recall ? undefined : { code: "EVERNOOK_TRIAL_TOOLS" }),
+              },
+            });
+            const emit = (event, ...args) => handlers.get(event).forEach(fn => fn(...args));
+            const agent = { session: { id: "fixture" } };
+            emit("agent/inbox/claimed", { agent, message: { source: { kind: "user" } } });
+            const signal = new AbortController().signal;
+            const [observe] = handlers.get("llm/stream");
+            const options = { sessionId: agent.session.id, tools: [{ name: recall }], signal, messages: [
+              { role: "system", content: [{ type: "text", text: "用户明确推迟或取消的事项略去。" }] },
+            ] };
+            const runModel = async (blocks, kind) => {
+              const streamFrames = blocks.map((block, index) => ({ type: "block-end", index, block }));
+              streamFrames.push({ type: "finish", reason: { kind } });
+              const frames = [];
+              for await (const frame of observe(options, async function* () { yield* streamFrames; })) {
+                frames.push(frame);
+                if (frame.type === "finish") break;
+              }
+              if (frames.some((frame, index) => frame !== streamFrames[index])) throw new Error("mutated stream");
+            };
+            const modelStep = async (step, blocks, attempted, kind = "tool-calls", retry) => {
+              const position = { turn: 2, step };
+              emit("session/event", agent.session, { type: "step/start", data: position });
+              await runModel(blocks, retry ? "error" : kind);
+              if (retry) await runModel(retry, kind);
+              for (const block of attempted) {
+                emit("session/event", agent.session, { type: "tool/call", data: { ...position,
+                  name: block.name, callId: block.id, arguments: block.arguments } });
+              }
+              emit("session/event", agent.session, { type: "step/end", data: position });
+            };
+            await modelStep(1, [first, extra], [first]);
+            await modelStep(2, [first, extra], [extra]);
+            await modelStep(3, [first, extra], [{ ...first, arguments: extra.arguments }]);
+            const unknown = { ...extra, name: "untrusted-tool" };
+            await modelStep(4, [unknown, first], [unknown, first], "error");
+            await modelStep(5, [unknown], [first], "tool-calls", [first, extra]);
+        """
+        env = dict(os.environ, EVERNOOK_OBSERVER_ACCESS="history", EVERNOOK_OBSERVER_OFFLINE="0")
+        result = run(["node", "--input-type=module", "-", native.OBSERVER.as_uri()],
+                     input=probe.encode(), capture_output=True, env=env, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertNotIn(b"untrusted-", result.stderr)
+        prefix = b"EVERNOOK_NATIVE_HISTORY_PROPOSALS "
+        markers = [json.loads(line[len(prefix):]) for line in result.stderr.splitlines() if line.startswith(prefix)]
+        raw = [row for row in markers if row["stage"] == "raw"]
+        attempted = [row for row in markers if row["stage"] == "attempted"]
+        self.assertEqual([(row["step"], row["stream_attempt"], row["raw_tool_calls"], row["raw_recall_calls"],
+                           row["raw_completed"]) for row in raw],
+                         [(1, 1, 2, 2, True), (2, 1, 2, 2, True), (3, 1, 2, 2, True),
+                          (4, 1, 2, 1, False), (5, 1, 1, 0, False), (5, 2, 2, 2, True)])
+        self.assertEqual([(row["step"], row["stream_attempt"], row["attempted_tool_calls"], row["attempted_recall_calls"],
+                           row["first_call_matches"]) for row in attempted],
+                         [(1, 1, 1, 1, True), (2, 1, 1, 1, False), (3, 1, 1, 1, False),
+                          (4, 1, 2, 1, False), (5, 2, 1, 1, True)])
 
     def test_native_timeout_preserves_complete_events_and_keeps_the_next_case(self):
         final = {"type": "final", "sessionId": "fixture", "reason": {"kind": "completed"}, "text": "收到。"}
