@@ -1,10 +1,11 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 from evernook import Event, EvidenceRef, Ledger, MemoryFailure, Privacy
 from evernook.memory import Draft
-from evernook.models import encode
+from evernook.models import encode, timestamp
 from evernook.service import Application
 
 
@@ -256,3 +257,91 @@ class TopicTests(TestCase):
         result = self.app.context(self.reader, "蓝盒子 ALPINE-5720", topic="工作项目")
         self.assertEqual(result["memories"][0]["id"], target)
         self.assertEqual(self.app.context(self.reader, "？", topic="工作项目")["memories"], [])
+
+    def test_topic_query_keeps_only_current_scoped_hits_across_retrieval_paths(self):
+        topic = "工作项目"
+        occurred = timestamp("2026-01-01T00:00:00Z")
+        originals = {}
+
+        def publish(source, text, *, slot=None, action="assert", target=None, assigned=topic,
+                    privacy=Privacy.NORMAL, quote=None):
+            body = quote or text
+            raw = self.ledger.capture(self.writer, Event("sample", source, "user", body, occurred, privacy))
+            key = self.app.memory.propose(Draft("fact" if slot else "episode", slot or source, text,
+                                               (EvidenceRef(raw, 0, len(body), body),),
+                                               action=action, target=target, topic=assigned))
+            self.app.memory.owner_decide(key, accept=True)
+            originals[key] = {"id": raw, "kind": "original", "role": "user", "text": body,
+                              "occurred_at": occurred, "pinned": False, "privacy": int(privacy)}
+            return key
+
+        old = publish("old", "saffron", slot="gate")
+        current = publish("current", "Use east gate", slot="gate", action="change", target=old)
+        moved = publish("moved", "saffron", slot="moved")
+        publish("moved-new", "Use west gate", slot="moved", action="change", target=moved, assigned="日常生活")
+        foreign = publish("foreign", "saffron", slot="foreign", assigned="日常生活")
+        publish("foreign-new", "Use north gate", slot="foreign", action="change", target=foreign)
+        hidden = publish("hidden", "saffron", slot="hidden")
+        publish("hidden-new", "Use south gate", slot="hidden", action="change", target=hidden)
+        self.ledger.hide(originals[hidden]["id"])
+        retired = publish("retired", "saffron", slot="retired")
+        publish("retired-new", "Closed", slot="retired", action="retract", target=retired)
+        private_old = publish("private-old", "violet", slot="private", privacy=Privacy.PRIVATE)
+        private = publish("private-new", "Use green gate", slot="private", action="change", target=private_old,
+                          privacy=Privacy.PRIVATE)
+        first = publish("first", "saffron")
+        second = publish("second", "saffron")
+        source_only = publish("source-only", "Outdoor map", quote="saffron")
+        semantic = publish("semantic", "Check the signs")
+        public_reader = self.ledger.pair("public-reader", {"recall"})
+
+        def assert_pack(hit_ids, original_ids=(), *, reader=self.reader, query="saffron", egress=True, **filters):
+            navigation = self.app.read_topic(reader, topic, egress=egress)["items"]
+            items = {item["id"]: item for item in navigation}
+            local_fields = {} if egress else {"entry": "writer", "session": "sample", "branch": "main"}
+            actual = self.app.memory.context(reader, query, topic=topic, egress=egress, **filters)
+            self.assertEqual(actual, {
+                "budget_unit": "utf8_bytes", "soul": [], "user": [], "active": [], "care": [],
+                "memories": [items[key] for key in hit_ids],
+                "evidence": [{**originals[key], **local_fields} for key in original_ids],
+                "truncated": False, "retrieval": "hybrid" if filters.get("vector_ids") else "lexical",
+            })
+
+        assert_pack([second, first, current])
+        assert_pack([second, first, source_only, current], [second, first, source_only, current], deep=True)
+        assert_pack([second, first], exclude_evidence=originals[old]["id"])
+        assert_pack([second, first], exclude_evidence=originals[current]["id"])
+        assert_pack([second, first, semantic, source_only, current], [second, first, semantic, source_only, current],
+                    deep=True, vector_ids=(semantic, foreign, hidden, private, old, first))
+        assert_pack([], query="violet", deep=True)
+        assert_pack([], query="violet", deep=True, egress=False, reader=public_reader)
+        assert_pack([private], [private], query="violet", deep=True, egress=False)
+
+    def test_topic_query_ranks_vector_only_hits_when_terms_are_empty(self):
+        topic = "工作项目"
+        first, _ = self.add("first", "Check the map", topic)
+        newer, _ = self.add("newer", "Check the signs", topic)
+        outside, _ = self.add("outside", "Check the plan", "日常生活")
+        items = {item["id"]: item for item in self.app.read_topic(self.reader, topic)["items"]}
+        with patch.object(self.app.vectors, "search", return_value=[first, outside, newer]):
+            result = self.app.context(self.reader, "？", topic=topic)
+        self.assertEqual(result, {
+            "budget_unit": "utf8_bytes", "soul": [], "user": [], "active": [], "care": [],
+            "memories": [items[first], items[newer]], "evidence": [], "truncated": False, "retrieval": "hybrid",
+        })
+
+    def test_topic_query_keeps_aliases_within_effective_and_expiry_boundaries(self):
+        base = "2026-01-01T00:00:00Z"
+        start = "2026-01-02T00:00:00Z"
+        end = "2026-01-03T00:00:00Z"
+        with patch("evernook.memory.timestamp", side_effect=lambda value=None: timestamp(value or base)):
+            old, _ = self.add("pass", "旧标记 saffron", "工作项目", kind="fact")
+            raw = self.ledger.capture(self.writer, Event("sample", "new-pass", "user", "新标记 violet"))
+            current = self.app.memory.propose(Draft("fact", "pass", "新标记 violet",
+                (EvidenceRef(raw, 0, len("新标记 violet"), "新标记 violet"),),
+                action="change", target=old, valid_at=start, expires_at=end, topic="工作项目"))
+            self.app.memory.owner_decide(current, accept=True)
+        for instant, expected in ((base, [old]), (start, [current]), (end, [])):
+            with self.subTest(instant=instant), patch("evernook.memory.timestamp", return_value=timestamp(instant)):
+                result = self.app.memory.context(self.reader, "saffron", topic="工作项目")
+                self.assertEqual([item["id"] for item in result["memories"]], expected)

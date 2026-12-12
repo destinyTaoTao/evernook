@@ -80,33 +80,37 @@ def index(db: sqlite3.Connection, ceiling: int, now: str, exclude: str | None = 
 def items(db: sqlite3.Connection, ceiling: int, now: str, topic: str, *, query: str = "", expression: str = "",
           deep: bool = False, vector_ids: Sequence[str] = (), exclude: str | None = None) -> Iterable[sqlite3.Row]:
     values = _params(ceiling, now, exclude)
-    sql = _current(db, exclude=exclude) + ", scoped AS (SELECT * FROM current_topics WHERE topic=?) "
+    sql = _current(db, exclude=exclude)
     values.append(validate(topic))
     if not expression and not vector_ids:
         if query.strip():
             return ()
-        return db.execute(sql + "SELECT * FROM scoped ORDER BY decided DESC,seq DESC", values)
+        return db.execute(sql + "SELECT * FROM current_topics WHERE topic=? ORDER BY decided DESC,seq DESC", values)
 
+    # Share authorization checks across the lexical ranking paths without copying memory bodies.
+    materialized = " MATERIALIZED" if expression else ""
+    sql += f", scoped AS{materialized} (SELECT id,kind,slot,seq,topic FROM current_topics WHERE topic=?)"
     # Rank within the topic before the caller caps its candidates. Recency breaks ties.
     hits = []
     if expression:
         from .catalog import _SOURCE_VISIBLE
         from .memory import FACT_ALIAS
-        hits.append("""SELECT s.id, row_number() OVER (ORDER BY f.rank,s.seq DESC) AS pos
-                       FROM memory_search f JOIN scoped s ON s.id=f.id WHERE memory_search MATCH ?""")
+        sql += ", lexical AS MATERIALIZED (SELECT id,rank FROM memory_search WHERE memory_search MATCH ?)"
         values.append(expression)
+        hits.append("""SELECT s.id, row_number() OVER (ORDER BY f.rank,s.seq DESC)
+                       FROM lexical f JOIN scoped s ON s.id=f.id""")
         # Old wording may locate a short correction. Both versions must be
         # readable within this topic, and only the effective ID enters ranking.
+        # Bind the old version before probing the scoped (kind, slot) index.
         omitted = "" if exclude is None else """AND m.approval IS NOT ?3 AND NOT EXISTS (
             SELECT 1 FROM refs WHERE memory=m.id AND evidence=?3
             UNION ALL SELECT 1 FROM memory_basis WHERE memory=m.id AND evidence=?3)"""
         hits.append(f"""SELECT s.id, row_number() OVER (ORDER BY f.rank,s.seq DESC)
-            FROM memory_search f JOIN memories m ON m.id=f.id
-            JOIN scoped s ON s.kind='fact' AND s.slot=m.slot AND s.id<>m.id
+            FROM lexical f CROSS JOIN memories m ON m.id=f.id
+            CROSS JOIN scoped s ON s.kind='fact' AND s.slot=m.slot AND s.id<>m.id
             JOIN memory_topics t ON t.memory=m.id AND t.topic=s.topic
-            WHERE memory_search MATCH ? AND m.kind='fact' AND m.state='active'
+            WHERE m.kind='fact' AND m.state='active'
             AND {FACT_ALIAS.format(now="?2")} AND {_SOURCE_VISIBLE} {omitted}""")
-        values.append(expression)
         if deep:
             hits.append("""SELECT s.id, row_number() OVER (ORDER BY f.rank,s.seq DESC)
                            FROM original_search f JOIN refs r ON r.evidence=f.id JOIN scoped s ON s.id=r.memory
@@ -115,10 +119,10 @@ def items(db: sqlite3.Connection, ceiling: int, now: str, topic: str, *, query: 
     if vector_ids:
         hits.extend("SELECT ?, " + str(pos) for pos, _ in enumerate(vector_ids, 1))
         values.extend(vector_ids)
-    sql += ", hits AS (" + " UNION ALL ".join(hits) + """), topic_rank AS (
+    sql += ", hits(id,pos) AS (" + " UNION ALL ".join(hits) + """), topic_rank AS (
         SELECT id,min(pos) AS best FROM hits GROUP BY id)
-        SELECT s.* FROM topic_rank r JOIN scoped s ON s.id=r.id
-        ORDER BY (instr(lower(s.body),lower(?))>0) DESC,r.best,s.decided DESC,s.seq DESC"""
+        SELECT m.*,s.topic FROM topic_rank r JOIN scoped s ON s.id=r.id JOIN memories m ON m.id=s.id
+        ORDER BY (instr(lower(m.body),lower(?))>0) DESC,r.best,m.decided DESC,m.seq DESC"""
     return db.execute(sql, [*values, query])
 
 
