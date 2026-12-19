@@ -50,6 +50,8 @@ function requestsQuotes(text) {
 }
 
 const historyMarker = /上(?:一)?版|旧版|(?:变更|修改|更改|调整|更新|改动)前|原先|之前|以前|\bprevious\b/iu;
+const explicitDepth = /\b(?:deep|shallow)\b|(?:[深浅](?:度|层|入)?|简单|粗略)\s*(?:查|搜|检索|召回)/iu;
+const explicitTopic = /topic|主题/iu;
 // A second task may still need tools even when the first is self-contained.
 const additionalRequest = /顺便|另外|此外|另请|同时|一并|还要|再帮我|也请|[，,。！？!?]\s*(?:(?:再|也|还)(?:帮我)?(?:查|找|告诉|确认|核对)|[^，,。！？!?]+[？?])/u;
 
@@ -188,8 +190,40 @@ function historyScope(call, question) {
       .test(rest.slice(marker[0].length))) return;
   }
   const topic = args.topic ?? null;
-  return { key: JSON.stringify([topic, args.budget ?? 16384, target]), topic,
+  return { key: JSON.stringify([topic, args.budget ?? 16384, target]), topic, target, args,
     deep: args.deep === true, keyOnly: rest === "事实键" };
+}
+
+// A scoped and an unscoped search are not interchangeable. Execute both
+// proposals. Only the server can establish that one topic did not exist.
+function historyPair(state, calls) {
+  const history = state.history;
+  if (!history || history.started || state.attempted || state.batch || calls.length !== 2
+    || explicitTopic.test(history.question) || explicitDepth.test(history.question)
+    || calls.some(c => typeof c.id !== "string" || !c.id.trim()) || calls[0].id === calls[1].id) return;
+  const [a, b] = calls.map(call => historyScope(call, history.question));
+  if (!a || !b || (a.topic === null) === (b.topic === null) || a.target !== b.target
+    || a.deep !== b.deep || (a.args.budget ?? 16384) !== (b.args.budget ?? 16384)) return;
+  return { history, plans: new Map([[calls[0].id, a], [calls[1].id, b]]) };
+}
+
+function sameLookup(plan, args) {
+  return args && Object.keys(args).length === Object.keys(plan.args).length
+    && Object.entries(plan.args).every(([key, value]) => args[key] === value);
+}
+
+function checkPair(batch, name, callId, token, args, receipt) {
+  const plan = batch.pair.plans.get(callId);
+  if (!plan || name !== recall || plan.token !== token || !sameLookup(plan, args)
+    || receipt.truncated || plan.completed) return false;
+  const keys = receipt.fact_keys;
+  if (plan.topic !== null) {
+    if (receipt.empty_reason !== "invalid_topic" || receipt.exhausted !== false
+      || keys !== undefined || receipt.current_item !== undefined) return false;
+  } else if (receipt.empty_reason !== undefined || receipt.exhausted !== undefined
+    || !Array.isArray(keys) || keys.length !== 1 || typeof keys[0] !== "string" || !factKey.test(keys[0])) return false;
+  plan.completed = true;
+  return true;
 }
 
 function firstLookupOnly(frames, types, model, question) {
@@ -199,8 +233,6 @@ function firstLookupOnly(frames, types, model, question) {
   // For an explicit key lookup the host gets history and quotes from
   // read_fact, so even a shallow first call can serve that one purpose.
   // Topic deep recall can change the candidates themselves.
-  const explicitDepth = /\b(?:deep|shallow)\b|(?:[深浅](?:度|层|入)?|简单|粗略)\s*(?:查|搜|检索|召回)/iu;
-  const explicitTopic = /\btopic\b|主题\s*[:：=]|(?:指定|限定)主题|(?:在|从|限于|仅限)[^，,。！？!?]*主题/iu;
   const implicitScope = !explicitDepth.test(question) && !explicitTopic.test(question);
   const ids = new Set();
   let i = 0, scope, keep;
@@ -284,7 +316,7 @@ async function* historyLookups(stream, current, model, question) {
 
 // After the last tool is removed, DeepSeek may return a literal call as text.
 // Recognize only a standalone envelope. Never use its arguments as evidence.
-function isCallText(text, { verified = false, memoryNamespace = false, names = memoryTools } = {}) {
+function isCallText(text, { verified = false, memoryNamespace = false, empty = false, names = memoryTools } = {}) {
   const normalized = text.trim().replaceAll("｜", "|");
   const start = "<||DSML|| calls>";
   const end = "</||DSML|| calls>";
@@ -298,6 +330,7 @@ function isCallText(text, { verified = false, memoryNamespace = false, names = m
     const opening = /^<\|\|DSML\|\| invoke name="([^\s"<>\p{Cc}]+)">/u.exec(tag);
     if (!opening) return false;
     const name = opening[1];
+    if (empty && single && name === "list_mcp_resources" && tag === opening[0]) return true;
     if (!(single && verified) && !names.includes(name)
       && !(memoryNamespace && /^mcp__evernook__[A-Za-z0-9_-]+$/u.test(name))) return false;
     const fields = tag.slice(opening[0].length).split("</||DSML|| parameter>");
@@ -569,13 +602,22 @@ export function apply(ctx) {
         // cannot prove uniqueness if other calls are still to come.
         const calls = event.data.message.content.filter(block => block.type === "tool-call");
         if (calls.length > 1) {
+          const pair = historyPair(state, calls);
           if (state.history && !state.history.started) state.history = undefined;
           // A step may already have read_fact for a different key. Snapshot
           // the authorized keys too, independently of its tool-name mask.
-          state.batch = { step: event.data.step, keys: new Set(state.keys) };
+          state.batch = { step: event.data.step, keys: new Set(state.keys), pair };
         }
       }
-      if (event.type === "step/end" && state.batch?.step === event.data.step) delete state.batch;
+      if (event.type === "step/end" && state.batch && state.batch.step === event.data.step) {
+        const { pair } = state.batch;
+        delete state.batch;
+        if (pair && !event.data.interrupted && !state.pending.size && state.keys.size === 1
+          && [...pair.plans.values()].every(plan => plan.completed)) {
+          state.history = pair.history;
+          restrict(agent, state);
+        }
+      }
       if (event.type === "turn/end") restrict(agent, request());
     });
   });
@@ -616,7 +658,16 @@ export function apply(ctx) {
     // Include Python's strip() whitespace so blank queries cannot list a topic's contents.
     if (name === recall && (typeof args?.query !== "string"
       || !/[^\s\p{White_Space}\u001c-\u001f]/u.test(args.query) || state.empty.has(queryId(args)))) return denied;
-    if (token && (name === recall || name === topic)) state.pending.add(token);
+    // Permission probes carry no execution token.
+    if (token && (name === recall || name === topic)) {
+      state.attempted = true;
+      if (state.batch?.pair) {
+        const plan = state.batch.pair.plans.get(callId);
+        if (!plan || plan.token || !sameLookup(plan, args)) delete state.batch.pair;
+        else plan.token = token;
+      }
+      state.pending.add(token);
+    }
     return undefined;
   });
   ctx.on("tools/result", ({ agent, name, token, arguments: args, signal, callId }, result) => {
@@ -625,12 +676,14 @@ export function apply(ctx) {
     // Only the MCP server's structured fields are authoritative, never text or quotes.
     const receipt = result.value?.structuredContent;
     if (signal?.aborted || result.isError !== false || !receipt) {
+      if (state.batch) delete state.batch.pair;
       state.otherResult = true;
       // A parallel failure leaves the apparent unique key inconclusive.
       // A failed standalone lookup may still be retried before any key exists.
       if (state.pending.size || state.keys.size) state.history = undefined;
       return;
     }
+    if (state.batch?.pair && !checkPair(state.batch, name, callId, token, args, receipt)) delete state.batch.pair;
     const empty = receipt.exhausted === true && receipt.empty_reason === "no_visible_results" && !receipt.truncated;
     const hadOtherResult = state.otherResult;
     if (!empty && receipt?.empty_reason !== "invalid_topic") state.otherResult = true;
@@ -751,7 +804,8 @@ export function apply(ctx) {
           isCallText(text, { memoryNamespace: true }) ? currentReply.answer : undefined, true);
       }
       if (state.stopped && !state.otherResult && !state.keys.size) {
-        return filterAnswer(next(), active, text => isCallText(text, { memoryNamespace: true }) ? "没找到。" : undefined, true);
+        return filterAnswer(next(), active, text =>
+          isCallText(text, { memoryNamespace: true, empty: true }) ? "没找到。" : undefined, true);
       }
     }
     if (state.unsavedPrior && !state.otherResult && !state.keys.size && Array.isArray(options.messages)) {

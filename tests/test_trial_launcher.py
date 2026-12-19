@@ -455,7 +455,9 @@ class TrialLauncherTests(TestCase):
             }
             start(15);
             emptyRecall();
+            const bareList = envelope(invocation("list_mcp_resources", ""));
             for (const frames of [response(), response(pieces, { deltas: false }),
+              response([bareList]), response([bareList.replaceAll("｜", "|")], { deltas: false }),
               response([envelope(invocation(fact, parameter("slot", key)))]), response([envelope(invocation(map))])]) {
               const output = await runStream(frames);
               assert.deepEqual(output.slice(0, 3), reasoning);
@@ -485,12 +487,16 @@ class TrialLauncherTests(TestCase):
               ["another tool", response([envelope(otherInvocation)])],
               ["short alias", response([shortRecall])],
               ["unregistered operation", unregistered],
+              ["other enumeration", response([envelope(invocation("list_mcp_prompts"))])],
               ["unknown operation", response([shortRecall.replace('name="recall"', 'name="recall_other"')])],
               ["similar server name", response([resourceCall.replace("mcp__evernook__", "mcp__evernook_extra__")])],
               ["empty operation", response([envelope(invocation("mcp__evernook__"))])],
               ["invalid operation name", response([envelope(invocation("mcp__evernook__read/fixture"))])],
             ];
             const controls = [
+              ["resource enumeration with prose", response(["示例", bareList])],
+              ["more than one enumeration", response([envelope(invocation("list_mcp_resources"),
+                invocation("list_mcp_resources"))])],
               ["ordinary reply", response(["可按本轮给出的材料继续。"])],
               ["quoted marker", response([`标记示例：<${marker}calls>`])],
               ["leading prose", response(["示例：", pseudoCall])],
@@ -525,6 +531,7 @@ class TrialLauncherTests(TestCase):
             assert.deepEqual(await runStream(original), original, "prior turn's empty receipt");
             const originalResourceCall = response([resourceCall]);
             assert.deepEqual(await runStream(originalResourceCall), originalResourceCall, "no current empty receipt");
+            assert.deepEqual(await runStream(response([bareList])), response([bareList]));
             issue(recall, { query: "fixture-work-order", topic: "invalid" })({ exhausted: false, empty_reason: "invalid_topic" });
             assert.deepEqual(await runStream(original), original, "invalid topic");
             issue(recall, { query: "fixture-work-order" })({ exhausted: false, empty_reason: "result_limited" });
@@ -1195,6 +1202,64 @@ class TrialLauncherTests(TestCase):
             assert(read(laterKey));
             event("step/end", 2);
             assert.equal(read(laterKey), undefined);
+            // An invalid topic is authoritative only after both real calls
+            // finish. It cannot count as a second successful lookup.
+            const scoped = { query: "钟楼 预约截止时间 变更", topic: "钟楼" };
+            const plain = { query: "钟楼 预约截止时间 变更记录 事实键" };
+            const invalid = { exhausted: false, empty_reason: "invalid_topic" };
+            const found = { fact_keys: [key] };
+            async function recover({ question = keyQuestion, a = scoped, b = plain, left = invalid, right = found,
+              reverse = false, skip = false, fail = false, abort = false, prior = false, replace = false,
+              changeId = false, changeArgs = false, duplicate = false, expect = false } = {}) {
+              begin(question);
+              // dsh probes permissions before sending the model request. No tool ran.
+              assert.equal(guard({ agent, name: recall, arguments: { query: "fixture" } }), undefined);
+              if (prior) receipt(invalid);
+              const before = calls.length;
+              const batch = [lookup(1, a).at(-1).block, lookup(2, b).at(-1).block];
+              if (duplicate) batch[1].id = batch[0].id;
+              event("assistant/message", 3, batch);
+              const execs = batch.map((call, i) => {
+                const args = JSON.parse(call.arguments);
+                if (changeArgs && i === 1) args.query += " 票价";
+                const exec = { agent, name: recall, arguments: args, callId: call.id, token: Symbol() };
+                assert.equal(guard(exec), undefined);
+                return exec;
+              });
+              for (const i of reverse ? [1, 0] : [0, 1]) {
+                if (skip && !i) continue;
+                const exec = { ...execs[i], signal: { aborted: abort && !i } };
+                if (changeId && i) exec.callId = "not-the-same-call";
+                handlers.get("tools/result")(exec, { isError: fail && !i,
+                  value: { structuredContent: i ? right : left } });
+                assert.equal(await step(), decision, "no authorization while the batch is open");
+              }
+              assert(read(key), "same-step reads remain denied");
+              if (replace) handlers.get("agent/inbox/claimed")({ agent, turn, message: currentUser });
+              event("step/end", 3);
+              if (expect) assert.deepEqual(allowed, []);
+              const response = await step();
+              assert.equal(calls.length, before + Number(expect));
+              if (expect) {
+                assert.deepEqual(calls.at(-1), { slot: key, previous: true, include_quotes: true });
+                assert.equal(response.messages.at(-1).source.kind, "evernook-history");
+                assert.equal(await step(), decision);
+              } else assert.equal(response, decision);
+            }
+            await recover({ expect: true });
+            await recover({ reverse: true, expect: true });
+            await recover({ a: plain, b: scoped, left: found, right: invalid, expect: true });
+            for (const change of [
+              { skip: true }, { fail: true }, { abort: true }, { prior: true }, { replace: true },
+              { changeId: true }, { changeArgs: true }, { duplicate: true },
+              { left: found }, { left: {} }, { left: { ...invalid, exhausted: true } },
+              { left: { ...invalid, fact_keys: [key] } }, { right: { ...found, truncated: true } },
+              { right: { fact_keys: [key, laterKey] } }, { right: { fact_keys: [key, "invalid"] } },
+              { right: { ...found, empty_reason: "result_limited" } },
+              { b: { ...plain, budget: 1024 } }, { b: { ...plain, deep: true } },
+              { b: { ...plain, topic: "工作项目" } }, { b: { query: "钟楼 预约开始时间" } },
+              { question: keyQuestion + "只限钟楼主题。" }, { question: keyQuestion + "用深度检索。" },
+            ]) await recover(change);
             begin();
             assert.deepEqual(await runPlan(plan), [...thinking, ...first, usage, finishCalls(1)]);
             receipt({ fact_keys: [key], truncated: true });
