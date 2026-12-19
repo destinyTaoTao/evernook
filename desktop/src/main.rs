@@ -61,7 +61,8 @@ fn owner_page(url: &Url) -> bool {
     ) && url.port().is_none()
         && url.username().is_empty()
         && url.password().is_none()
-        && matches!(url.path(), "/" | "/index.html")
+        // Tauri omits index.html. The custom scheme on macOS can have no trailing slash.
+        && matches!(url.path(), "" | "/" | "/index.html")
         && url.query().is_none()
 }
 
@@ -300,6 +301,8 @@ mod tests {
         for raw in [
             "http://127.0.0.1:20021/",
             "https://tauri.localhost.example.invalid/",
+            "tauri://localhost?unknown",
+            "tauri://other",
             "http://tauri.localhost:1234/",
             "tauri://localhost/other",
             "file:///test.html",
@@ -312,6 +315,7 @@ mod tests {
         assert!(owner_page(
             &tauri::Url::parse("tauri://localhost/index.html").unwrap()
         ));
+        assert!(owner_page(&tauri::Url::parse("tauri://localhost").unwrap()));
         for body in [
             r#"{"op":"shell","command":"help"}"#,
             r#"{"op":"open","path":"C:/"}"#,
