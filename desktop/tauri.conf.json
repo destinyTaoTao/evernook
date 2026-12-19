@@ -11,7 +11,7 @@
     "security": {
       "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
       "capabilities": [
-        { "identifier": "owner-window", "windows": ["main"], "permissions": ["allow-manage"] }
+        { "identifier": "owner-window", "windows": ["main"], "permissions": ["allow-manage", "core:event:allow-listen"] }
       ]
     }
   },

@@ -30,7 +30,7 @@ const errors = {
   pairing_conflict: "已有的配对凭据不匹配，请核对助手使用的配置。",
   local_operation_failed: "请检查记忆目录、权限和磁盘空间后重试。"
 };
-let online = false, busy = false, checking = false, pending = null;
+let online = false, busy = false, checking = false, pending = null, quitPending = false;
 let selected = "codex", profiles = [], checked = false;
 const mode = () => $("compose").elements.privacy.value;
 const capture = () => $("pair").elements.capture.value;
@@ -84,6 +84,10 @@ async function run(job, target = "message") {
   } finally {
     busy = false;
     sync();
+    if (quitPending) {
+      quitPending = false;
+      requestQuit();
+    }
   }
 }
 
@@ -237,10 +241,21 @@ $("folder").onclick = () => run(() => invoke({ op: "open" }));
 $("profile-folder").onclick = () => run(() => invoke({ op: "open", host: selected }));
 $("retry").onclick = start;
 $("leave").onclick = () => run(() => invoke({ op: "quit" }));
-$("quit").onclick = () => {
-  if ($("text").value.trim()) $("discard").hidden = false;
-  else $("leave").click();
-};
+function requestQuit() {
+  if (busy) {
+    quitPending = true;
+    return;
+  }
+  if (!$("text").value.trim()) {
+    $("leave").click();
+    return;
+  }
+  page("device");
+  $("discard").hidden = false;
+  $("back").focus();
+}
+$("quit").onclick = requestQuit;
+window.__TAURI__.event.listen("request-quit", requestQuit);
 $("back").onclick = () => { page("write"); $("text").focus(); };
 function date() {
   $("date").textContent = new Date().toLocaleDateString("zh-CN", { year: "numeric", month: "long", day: "numeric", weekday: "short" });
