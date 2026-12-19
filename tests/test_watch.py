@@ -106,22 +106,23 @@ class WatchTests(TestCase):
             self.assertNotIn("dream_at", snapshot(self.ledger))
 
     def test_viewer_uses_browser_reachable_dynamic_port_and_retries_busy_bind(self):
-        import errno
-        from http.server import ThreadingHTTPServer
+        from secrets import randbelow
         attempts = []
 
-        def bind(address, handler):
-            attempts.append(address)
-            if len(attempts) == 1:
-                raise OSError(errno.EADDRINUSE, "port busy")
-            return ThreadingHTTPServer(address, handler)
+        with viewer_server(self.ledger, "occupied") as occupied:
+            def choose(limit):
+                offset = randbelow(limit) if attempts else occupied.server_port - 49152
+                attempts.append(49152 + offset)
+                return offset
 
-        with patch("evernook.watch._ViewerHTTPServer", side_effect=bind):
-            with viewer_server(self.ledger, "fixture") as server:
-                self.assertEqual(server.server_address[0], "127.0.0.1")
-                self.assertTrue(49152 <= server.server_port <= 65535)
+            with patch("evernook.watch.secrets.randbelow", side_effect=choose):
+                with viewer_server(self.ledger, "fixture") as server:
+                    self.assertEqual(server.server_address[0], "127.0.0.1")
+                    self.assertTrue(49152 <= server.server_port <= 65535)
+                    self.assertNotEqual(server.server_port, occupied.server_port)
+                    self.assertEqual(server.server_port, attempts[-1])
         self.assertGreaterEqual(len(attempts), 2)
-        self.assertTrue(all(49152 <= port <= 65535 for _, port in attempts))
+        self.assertTrue(all(49152 <= port <= 65535 for port in attempts))
 
     def test_only_local_authenticated_reader_gets_snapshot(self):
         with viewer_server(self.ledger, "fixture-access") as server:
