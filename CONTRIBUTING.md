@@ -53,6 +53,28 @@ python -I -B -X utf8 scripts/build_desktop.py $out --with-webview2
 
 发布前在无既有安装的 Windows 测试环境核验非空目录保护、空目录安装、桌面与开始菜单入口、合成手记和宿主配置。用 `scripts/check_desktop.py` 检查安装目录中的 `core\EverNookCore.exe`。覆盖安装和卸载分别在应用运行、仅 MCP 运行、均已退出三种状态下测试。静默卸载的启动进程可能先返回，应同时核对注册信息、文件和进程。重装后用原配置召回先前合成手记。用户说明见[桌面安装与旧版迁移](docs/desktop.md)。
 
+### 在 Apple Silicon 上构建
+
+目标系统为 macOS 14 及以上的 arm64 Mac。在原生终端准备 Xcode 命令行工具、稳定版 Rust、Node.js、Git、uv 和 CPython 3.14。请勿使用 Rosetta 环境。使用带 FTS5 的 Python 和本机支持所有权的卷。
+
+~~~sh
+set -e
+test "$(uname -m)" = arm64
+work="$(mktemp -d)"
+uv venv --python 3.14 "$work/check"
+source "$work/check/bin/activate"
+uv pip install --require-hashes --only-binary=:all: -r scripts/macos-desktop.txt
+uv pip install --no-deps .
+uv pip check
+(cd tests && python -m unittest -v test_macos test_desktop test_agents test_backup)
+MACOSX_DEPLOYMENT_TARGET=14.0 python -I -B -X utf8 scripts/build_desktop.py "$work/build"
+(cd "$work/build/packages" && shasum -a 256 --check SHA256SUMS)
+~~~
+
+构建器为本机验证使用 ad hoc 签名，保留内核框架的符号链接。它只读挂载生成的磁盘映像，核对应用标识、最低系统版本、架构与签名完整性，并再次从映像中运行内核验收。仅在隔离的测试机上追加 `python -I -B -X utf8 scripts/check_dmg.py "$work"/build/packages/*.dmg --launch`，检查桌面启动、临时配对与退出。此项需要图形会话和空闲的 18765 端口。
+
+仓库的 [Apple Silicon 手动检查](.github/workflows/check-apple-silicon.yml) 在 GitHub 的 macOS 运行器执行上述流程并检查桌面启动。只处理合成数据，不使用发布证书或上传产物。正式外部分发还需要 Developer ID 签名、公证及隔离下载后的安装测试。
+
 ## 构建 Windows x64 离线包
 
 以下流程生成需自备 Python 的终端 ZIP，与桌面安装包分开。

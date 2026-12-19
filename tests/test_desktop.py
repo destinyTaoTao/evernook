@@ -9,9 +9,11 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Timer
 from unittest import TestCase
+from unittest.mock import patch
 from urllib.parse import urlsplit
 from urllib.request import build_opener, ProxyHandler, Request
 
+from evernook.local import session
 from evernook.service import Client
 
 
@@ -20,6 +22,12 @@ class DesktopTests(TestCase):
         self.home = Path(self.enterContext(TemporaryDirectory()))
         self.root = self.home / "桌面 记忆"
         self.command = [sys.executable, "-I", "-B", "-m", "evernook.cli", "desktop", str(self.root)]
+
+    def test_offline_startup_never_needs_reverse_dns(self):
+        with patch("socket.getfqdn", side_effect=AssertionError("local startup attempted reverse DNS")):
+            with session(self.root, 0, desktop=True) as (_, port, viewer):
+                self.assertGreater(port, 0)
+                self.assertEqual(urlsplit(viewer).hostname, "127.0.0.1")
 
     @contextmanager
     def running(self, port=0):

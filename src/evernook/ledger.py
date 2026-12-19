@@ -17,7 +17,7 @@ from uuid import uuid4
 from . import changes, topics
 from .lexical import index_terms
 from .models import Event, MemoryFailure, Privacy, bounded_text, capture_time, encode, identifier, timestamp
-from .platform.paths import external, provision_private_directory, verify_private_directory
+from .platform.paths import external, prepare_database, provision_private_directory, verify_private_directory
 from .safety import credential_signal, stream_safe_prefix
 from .wire import shared_key
 
@@ -67,7 +67,7 @@ class Ledger:
     def create(cls, root: Path) -> "Ledger":
         root = external(root)
         provision_private_directory(root)
-        db = sqlite3.connect(root / DATABASE)
+        db = sqlite3.connect(prepare_database(root / DATABASE))
         try:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(files("evernook").joinpath("schema.sql").read_text(encoding="utf-8"))

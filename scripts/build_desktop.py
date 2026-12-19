@@ -68,8 +68,8 @@ def build(out: Path, wheelhouses: list[Path], offline_core: bool, with_webview2:
     release.mkdir()
     installers = []
     for full in ([False, True] if with_webview2 and sys.platform == "win32" else [False]):
-        bundle = {"resources": {core.parent.as_posix() + "/": "core/"}}
         if sys.platform == "win32":
+            bundle = {"resources": {core.parent.as_posix() + "/": "core/"}}
             kind = "nsis"
             suffix = "Windows-x64-" + ("Offline-" if full else "") + "Setup.exe"
             if full:
@@ -77,12 +77,17 @@ def build(out: Path, wheelhouses: list[Path], offline_core: bool, with_webview2:
         else:
             kind = "dmg"
             suffix = "macOS-arm64.dmg"
+            # Copy the entire PyInstaller tree so framework symlinks survive packaging.
+            bundle = {"macOS": {"files": {"Resources/core": str(core.parent)}, "signingIdentity": "-"}}
         (out / "bundle.json").write_text(json.dumps({"bundle": bundle}), encoding="utf-8")
         subprocess.run([cli, "--yes", "--package", CLI, "tauri", "build", "--ci", "--config",
                         "../bundle.json", "--bundles", kind, "--", "--locked"], check=True, cwd=source, env=env)
         if full:
             check_webview(target)
         artifact, = (target / "release" / "bundle" / kind).glob("*-setup.exe" if kind == "nsis" else "*.dmg")
+        if kind == "dmg":
+            from check_dmg import check
+            check(artifact, launch=os.environ.get("GITHUB_ACTIONS") == "true")
         dest = release / f"EverNook-{version}-{suffix}"
         shutil.copyfile(artifact, dest)
         installers.append(dest)

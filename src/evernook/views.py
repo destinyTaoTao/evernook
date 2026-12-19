@@ -5,6 +5,7 @@ import html
 from pathlib import Path
 import re
 import sqlite3
+import sys
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
@@ -37,7 +38,7 @@ def _prior_bytes(path: Path) -> bytes | None:
 
 def _directory(memory: Memory) -> Path:
     path = memory.ledger.root / "views"
-    path.mkdir(exist_ok=True)
+    path.mkdir(mode=0o700 if sys.platform == "darwin" else 0o777, exist_ok=True)
     verify_private_directory(memory.ledger.root, extra_files=(path,))
     return path
 

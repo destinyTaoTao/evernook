@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import socket
 import sqlite3
+import sys
 from threading import Event as StopEvent, Thread
 from typing import Any, cast
 from urllib.error import HTTPError, URLError
@@ -23,6 +24,7 @@ from .ledger import Ledger
 from .meditation import Meditation
 from .memory import DEFAULT_BUDGET, Memory
 from .models import Event, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
+from .platform.loopback import LoopbackHTTPServer
 from .providers import ModelRouter, NoRedirect, source_span
 from .safety import credential_signal
 from .vector import VectorSearch
@@ -221,9 +223,9 @@ class Application:
             raise MemoryFailure("invalid_arguments") from None
 
 
-class _RPCServer(ThreadingHTTPServer):
-    allow_reuse_address = False
-    allow_reuse_port = False
+class _RPCServer(LoopbackHTTPServer):
+    # Darwin needs SO_REUSEADDR to restart during TIME_WAIT. Keep a single listener.
+    allow_reuse_address = sys.platform == "darwin"
 
     def server_bind(self) -> None:
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):

@@ -190,6 +190,10 @@ def _run(args: argparse.Namespace) -> Any:
         return Client(args.port, _token()).call(args.operation, **payload)
     if command == "mcp":
         from .mcp_server import serve_stdio
+        if sys.platform == "darwin" and args.token_file:
+            from .platform.paths import external, verify_private_directory
+            path = args.token_file.absolute()
+            verify_private_directory(external(path.parent), extra_files=(path,))
         token = args.token_file.read_text(encoding="utf-8-sig").strip() if args.token_file else _token()
         serve_stdio(args.port, token, compact=args.compact, matched_profiles=args.matched_profiles)
         return None
