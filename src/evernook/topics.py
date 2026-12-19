@@ -4,7 +4,7 @@ from collections.abc import Iterable, Sequence
 import sqlite3
 from typing import Any
 
-from .lexical import normalize, topic_codes
+from .lexical import CodeQuery
 from .models import MemoryFailure, encode
 
 DEFAULTS = {"soul": "助理设定", "user": "沟通偏好", "active": "待办事项", "care": "待办事项",
@@ -79,28 +79,10 @@ def index(db: sqlite3.Connection, ceiling: int, now: str, exclude: str | None = 
 
 
 def _code_order(db: sqlite3.Connection, query: str, egress: bool, alias_filter: str) -> str:
-    from .providers import redact_for_egress
-
-    codes = topic_codes(normalize(redact_for_egress(query) if egress else query))
+    codes = CodeQuery(query, egress)
     if not codes:
         return ""
-    single = next(iter(codes)) if len(codes) == 1 else None
-
-    def code_match(body: str) -> bool:
-        normalized = normalize(body)
-        if single and single not in normalized:
-            return False
-        if codes.isdisjoint(topic_codes(normalized, include_ambiguous=True)):
-            return False
-        if not egress:
-            return True
-        try:
-            visible = redact_for_egress(body)
-        except MemoryFailure:
-            return False
-        return visible == body or not codes.isdisjoint(topic_codes(normalize(visible), include_ambiguous=True))
-
-    db.create_function("topic_code_match", 1, code_match, deterministic=True)
+    db.create_function("topic_code_match", 1, codes.matches, deterministic=True)
     # Look up older versions only for ranked slots. A code at the end of a
     # long question may not be in the bounded FTS expression at all.
     return f"""CASE WHEN topic_code_match(m.body) THEN 2

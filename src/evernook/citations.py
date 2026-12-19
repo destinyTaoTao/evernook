@@ -6,7 +6,7 @@ import re
 import sqlite3
 from typing import NamedTuple
 
-from .lexical import normalize, prior_codes, query_grams, topic_codes
+from .lexical import CodeQuery, normalize, prior_codes, query_grams, topic_codes
 
 CurrentLookup = Callable[[str, str], sqlite3.Row | None]
 Span = tuple[int, int]
@@ -191,7 +191,8 @@ def summary_supported(db: sqlite3.Connection, key: str, current: CurrentLookup, 
     return spans_supported(db, refs, current, ceiling)
 
 
-def original_match(db: sqlite3.Connection, row: sqlite3.Row, query: str, current: CurrentLookup) -> Span | None:
+def original_match(db: sqlite3.Connection, row: sqlite3.Row, query: str, current: CurrentLookup,
+                   codes: CodeQuery | None = None) -> Span | None:
     """Choose one contiguous match so raw offsets and whole-source redaction still apply."""
     spans = _available(db, row["id"], current)
     if spans is None:
@@ -201,6 +202,8 @@ def original_match(db: sqlite3.Connection, row: sqlite3.Row, query: str, current
     for start, end in spans:
         body = normalize(row["body"][start:end])
         hits = sum(term in body for term in terms) if terms else int(bool(body.strip()))
+        if codes and codes.matches(row["body"], start, end):
+            hits += len(terms) + 1
         if hits > score:
             best, score = (start, end), hits
     return best

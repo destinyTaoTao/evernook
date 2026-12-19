@@ -45,6 +45,131 @@ class MemoryTests(TestCase):
         self.assertNotIn("东门", self.memory.export_views()["ACTIVE"].read_text(encoding="utf-8"))
         self.assertEqual(self.ledger.read(self.reader, location.id)["text"], location.quote)
 
+    def test_complete_code_precedes_more_than_a_page_of_near_matches_across_hosts(self):
+        original = self.evidence("梧桐交接时凭 ZX-613 去后门。")
+        target = self.accept(Draft("fact", "hand-off", original.quote, (original,)))
+        for i in range(1, 45):
+            other = self.evidence(f"展览编号是 ZX-613{i}。")
+            self.accept(Draft("fact", f"display-{i}", other.quote, (other,)))
+        for query in ("ZX-613", "展览编号 ZX-613", "ZX-613 在哪里领", "查一下ＺＸ－６１３"):
+            with self.subTest(query=query):
+                bundle = self.memory.context(self.reader, query, budget=2048, deep=True, egress=True)
+                self.assertEqual(bundle["memories"][0]["id"], target)
+                self.assertEqual(bundle["evidence"][0]["id"], original.id)
+                self.assertLessEqual(len(encode(bundle).encode()), 2048)
+
+    def test_code_from_an_authorized_prior_version_promotes_only_its_current_value(self):
+        old = self.evidence("旧名册凭 12-QX7 到内场。")
+        previous = self.accept(Draft("fact", "credential", old.quote, (old,)))
+        now = self.evidence("已改为新凭证 RT-549。")
+        current = self.accept(Draft("fact", "credential", now.quote, (now,), action="change", target=previous))
+        for n in range(35):
+            fragment = self.evidence(f"12-QX7{n}")
+            self.accept(Draft("episode", f"other-{n}", fragment.quote, (fragment,)))
+
+        def recall(**options):
+            return self.memory.context(self.reader, "查12-QX7", egress=True, deep=True, **options)
+
+        for budget in (640, 2048):
+            pack = recall(budget=budget)
+            self.assertEqual(pack["memories"][0]["id"], current)
+            self.assertNotIn(previous, encode(pack))
+            self.assertNotIn(old.id, encode(pack))
+            self.assertLessEqual(len(encode(pack).encode()), budget)
+        direct = self.evidence("另一份独立凭证 12-QX7。")
+        primary = self.accept(Draft("fact", "direct", direct.quote, (direct,)))
+        self.assertEqual([m["id"] for m in recall()["memories"][:2]], [primary, current])
+        for excluded in (old.id, now.id):
+            self.assertNotIn(current, encode(recall(exclude_evidence=excluded)))
+        self.ledger.hide(old.id)
+        self.assertNotIn(current, encode(recall()))
+
+    def test_only_raw_code_survives_when_shorter_summaries_match_just_the_prefix(self):
+        original = self.evidence("这是一份简报。" * 19 + "凭 GK-629 领取蓝袋。")
+        for n in range(6):
+            decoy = self.evidence(f"GK-629{n}")
+            self.accept(Draft("episode", f"other-{n}", decoy.quote, (decoy,)))
+        for budget in (640, 1024, 1536):
+            with self.subTest(budget=budget):
+                pack = self.memory.context(self.reader, "GK-629", budget=budget, egress=True)
+                self.assertIn(original.id, {r["id"] for r in pack["evidence"]})
+                self.assertIn("GK-629 领取", pack["evidence"][0]["text"])
+                self.assertLessEqual(len(encode(pack).encode()), budget)
+
+    def test_code_in_long_original_wins_over_repeated_fragments_and_preserves_offsets(self):
+        text = ("㍿📐 ZX-6138 梧桐取件登记编号。" * 190 +
+                "再核对 https://example.com/ZX-613 后面的数据。" + "其它记录。" * 94 +
+                "请凭ＺＸ－６１３去蓝门。" + "更多内容。" * 60)
+        target = self.evidence(text)
+        for n in range(20):
+            self.evidence(f"梧桐取件登记编号 ZX-613{n}")
+        for budget in (768, 1024, 2048):
+            data = self.memory.context(self.reader, "梧桐取件登记编号 ZX-613", egress=True, budget=budget)
+            excerpt = data["evidence"][0]
+            self.assertEqual(excerpt["id"], target.id)
+            self.assertTrue(excerpt["excerpt"])
+            self.assertIn("凭ＺＸ－６１３去蓝门", excerpt["text"])
+            self.assertEqual(excerpt["text"], text[excerpt["start"]:excerpt["end"]])
+            self.assertLessEqual(len(encode(data).encode()), budget)
+        self.ledger.hide(target.id)
+        self.assertNotIn(target.id, encode(self.memory.context(self.reader, "ZX-613", egress=True)))
+
+    def test_hybrid_and_small_budgets_keep_the_only_complete_code_ahead_of_near_matches(self):
+        exact = self.evidence("合成北场门票为 KJ-861。")
+        fact = self.accept(Draft("fact", "ticket", exact.quote, (exact,)))
+        near = self.evidence("KJ-861-X")
+        other = self.accept(Draft("episode", "similar", near.quote, (near,)))
+        for budget in (512, 640, 2048):
+            with self.subTest(budget=budget):
+                result = self.memory.context(self.reader, "KJ-861", egress=True, budget=budget,
+                                             vector_ids=(other, fact), deep=True)
+                self.assertEqual(result["retrieval"], "hybrid")
+                shown = [item["id"] for layer in ("memories", "evidence") for item in result[layer]]
+                self.assertTrue(shown)
+                self.assertIn(shown[0], {fact, exact.id})
+                self.assertLessEqual(len(encode(result).encode()), budget)
+
+    def test_code_prefers_the_right_visible_interval_inside_a_partially_retired_message(self):
+        before = "北门取件登记编号 HW-7108。"
+        obsolete = "原地点在灰庭。"
+        after = "凭 HW-710 进入。"
+        source = self.evidence(before + obsolete + after)
+        quote = EvidenceRef(source.id, len(before), len(before + obsolete), obsolete)
+        old = self.accept(Draft("fact", "venue", obsolete, (quote,)))
+        new = self.evidence("地点改到橙庭。")
+        self.accept(Draft("fact", "venue", new.quote, (new,), action="change", target=old))
+        pack = self.memory.context(self.reader, "北门取件登记编号 HW-710", deep=True, egress=True)
+        original, = pack["evidence"]
+        self.assertEqual((original["text"], original["start"], original["end"]),
+                         (after, len(before + obsolete), len(source.quote)))
+        self.assertNotIn(obsolete, encode(pack))
+        self.assertNotIn(source.id, encode(self.memory.context(
+            self.reader, "HW-710", deep=True, egress=True, exclude_evidence=source.id)))
+
+    def test_code_priority_never_uses_private_excluded_or_redacted_text(self):
+        raw = self.evidence("联系地址 https://example.org/LB-448 上有附件。")
+        masked = self.accept(Draft("fact", "masked", raw.quote, (raw,)))
+        hidden = self.evidence("内场票 LB-448。")
+        erased = self.accept(Draft("fact", "hidden", hidden.quote, (hidden,)))
+        self.ledger.hide(hidden.id, purge=True)
+        secured = self.ledger.capture(self.writer, Event("local", "private", "user", "LB-448", privacy=Privacy.PRIVATE))
+        visible = self.evidence("外场票 LB-448。")
+        public = self.accept(Draft("fact", "public", visible.quote, (visible,)))
+        for n in range(34):
+            clue = self.evidence(f"LB-448{n}")
+            self.accept(Draft("episode", f"decoy-{n}", clue.quote, (clue,)))
+        reader = self.ledger.pair("local", {"recall", "private"})
+        cloud = self.memory.context(reader, "LB-448", egress=True, deep=True, budget=2048)
+        self.assertEqual(cloud["memories"][0]["id"], public)
+        self.assertEqual(cloud["evidence"][0]["id"], visible.id)
+        for denied in (secured, erased, hidden.id, "https://", raw.id, masked):
+            self.assertNotIn(denied, encode(cloud))
+        local = self.memory.context(reader, "LB-448", egress=False, deep=True, exclude_evidence=visible.id)
+        self.assertNotIn(visible.id, encode(local))
+        self.assertNotIn(public, encode(local))
+        self.assertEqual(local["memories"][0]["id"], masked)
+        self.assertIn(secured, {item["id"] for item in local["evidence"]})
+
     def test_exact_lookup_returns_original_alongside_two_related_summaries(self):
         original = self.evidence("蓝色纸样盒的唯一编号是 EVC-621。")
         for i in range(2):

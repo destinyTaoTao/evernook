@@ -1,5 +1,6 @@
 """Unicode-normalized character grams for SQLite FTS5, including unsegmented Chinese."""
 
+from bisect import bisect_left
 from collections.abc import Iterator, Sequence
 import re
 import unicodedata
@@ -223,6 +224,64 @@ def topic_codes(normalized: str, *, include_ambiguous: bool = False) -> set[str]
     # then allow the corresponding literal in an unlabeled record.
     return {word for word, start in _code_tokens(normalized)
             if include_ambiguous or not _SUFFIX.fullmatch(word) or _CODE_LABEL.search(normalized, 0, start)}
+
+
+class CodeQuery:
+    """Use FTS to narrow the search, then check whole codes in the visible text."""
+
+    def __init__(self, query: str, egress: bool):
+        from .providers import redact_for_egress
+
+        self.egress = egress
+        self.codes = topic_codes(normalize(redact_for_egress(query) if egress else query))
+        self.single = next(iter(self.codes)) if len(self.codes) == 1 else None
+
+    def __bool__(self) -> bool:
+        return bool(self.codes)
+
+    def expression(self) -> str:
+        # A long question can contain more terms than the general OR search.
+        # Bound this separate lookup, including pathological lists of codes.
+        return " OR ".join("(" + " AND ".join(_query_tokens(code)[:12]) + ")"
+                           for code in sorted(self.codes)[:8])
+
+    def matches(self, body: str, start: int = 0, end: int | None = None) -> bool:
+        return self.find(body, start, end) is not None
+
+    def find(self, body: str, start: int = 0, end: int | None = None) -> tuple[int, int] | None:
+        """Locate an uncut match using original offsets, even after NFKC expansion."""
+        from .providers import PII
+        from .safety import credential_signal
+
+        if not self.codes:
+            return None
+        normalized = normalize(body)
+        if self.single and self.single not in normalized:
+            return None
+        if self.egress and credential_signal(body):
+            return None
+        # Detect contacts and paths on the full source, never just an excerpt.
+        private = iter(PII.finditer(body)) if self.egress else iter(())
+        masked = next(private, None)
+        for word, offset in _code_tokens(normalized):
+            if word not in self.codes:
+                continue
+            left, right = offset, offset + len(word)
+            if not body.isascii() and normalize(body[:left]) != normalized[:offset]:
+                left = bisect_left(range(len(body) + 1), offset, key=lambda n: len(normalize(body[:n])))
+                right = left + len(word)
+            if normalize(body[left:right]) != word:
+                right = bisect_left(range(left, len(body) + 1), offset + len(word),
+                                    key=lambda n: len(normalize(body[:n]))) + left
+                if normalize(body[left:right]) != word:
+                    continue
+            if left < start or end is not None and right > end:
+                continue
+            while masked and masked.end() < left:
+                masked = next(private, None)
+            if not masked or masked.start() > right:
+                return left, right
+        return None
 
 
 def prior_codes(normalized: str) -> set[str]:

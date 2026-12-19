@@ -17,7 +17,7 @@ from uuid import uuid4
 from . import topics
 from .citations import CurrentLookup, Span, original_match, summary_supported
 from .ledger import Ledger
-from .lexical import (excerpt_bounds, han_bigrams, index_terms, normalize, query_expression, query_grams,
+from .lexical import (CodeQuery, excerpt_bounds, han_bigrams, index_terms, normalize, query_expression, query_grams,
                       weak_original_matches, weak_profile_matches, weak_profile_source_matches)
 from .models import EvidenceRef, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
 from .providers import redact_for_egress, source_span
@@ -532,10 +532,10 @@ class Memory:
 
     @staticmethod
     def _lexical_candidates(db: sqlite3.Connection, expression: str, now: str, ceiling: int,
-                            exclude_evidence: str | None, current: CurrentLookup
-                            ) -> tuple[list[sqlite3.Row], list[sqlite3.Row]]:
+                            exclude_evidence: str | None, current: CurrentLookup, codes: CodeQuery
+                            ) -> tuple[list[sqlite3.Row], list[sqlite3.Row], int]:
         if not expression:
-            return [], []
+            return [], [], 0
         params = {"expression": expression, "now": now, "ceiling": ceiling, "exclude": exclude_evidence}
         profiles = []
         if db.execute("""SELECT 1 FROM memories WHERE kind='user' AND state='active' AND privacy<=?
@@ -547,16 +547,44 @@ class Memory:
 
         # The cutoff counts eligible slots, not revisions. A visible former wording
         # can locate a fact, but never supply its value, key or source to the caller.
-        rows = db.execute(f"""SELECT m.id,m.kind,m.slot FROM memory_search s
+        selection = f"""SELECT m.id,m.kind,m.slot,m.seq,m.expires FROM memory_search s
             CROSS JOIN memories m ON m.id=s.id
             WHERE memory_search MATCH :expression AND m.state='active' AND m.privacy<=:ceiling
             AND m.kind IN ('episode','fact','experience','insight') AND m.valid<=:now
             AND (m.kind<>'fact' OR ({FACT_ALIAS.format(now=":now")}
-                AND {NO_RECEIPTS} AND NOT EXISTS ({_SOURCES_UNAVAILABLE})))
-            ORDER BY rank,m.seq DESC""", params)
+                AND {NO_RECEIPTS} AND NOT EXISTS ({_SOURCES_UNAVAILABLE})))"""
         seen: set[str] = set()
         memories: list[sqlite3.Row] = []
-        for row in rows:
+        order = " ORDER BY rank,m.seq DESC"
+        if codes:
+            aliases: dict[str, sqlite3.Row] = {}
+            matches = db.execute(selection + " AND code_match(m.body)" + order,
+                                 {**params, "expression": codes.expression()})
+            for row in matches:
+                head = current(row["kind"], row["slot"])
+                if head is None or head["id"] in seen:
+                    continue
+                if head["id"] != row["id"]:
+                    if (row["kind"] == "fact" and len(aliases) < 32 and row["seq"] < head["seq"]
+                            and (row["expires"] is None or row["expires"] > now)
+                            and not db.execute("""SELECT 1 FROM memories WHERE kind='fact' AND slot=?
+                                AND state='active' AND seq>? AND seq<? AND action='retract'
+                                AND valid<=? AND decided<=?""",
+                                (row["slot"], row["seq"], head["seq"], now, now)).fetchone()):
+                        aliases[head["id"]] = head
+                    continue
+                seen.add(head["id"])
+                memories.append(head)
+                if len(memories) == 32:
+                    return profiles, memories, len(memories)
+            for key, head in aliases.items():
+                if key not in seen:
+                    seen.add(key)
+                    memories.append(head)
+                    if len(memories) == 32:
+                        return profiles, memories, len(memories)
+        prioritized = len(memories)
+        for row in db.execute(selection + order, params):
             head = current(row["kind"], row["slot"])
             if head is None or head["id"] in seen or row["kind"] != "fact" and head["id"] != row["id"]:
                 continue
@@ -564,7 +592,7 @@ class Memory:
             memories.append(head)
             if len(memories) == 32:
                 break
-        return profiles, memories
+        return profiles, memories, prioritized
 
     @staticmethod
     def _recent_profiles(query: str, hits: Sequence[sqlite3.Row], recent: Sequence[sqlite3.Row],
@@ -650,8 +678,12 @@ class Memory:
                                 if not egress or span:
                                     self._add_original_match(bundle, original, query, budget, budget, egress, span)
                 return bundle
-            matching_profiles, matching_memories = self._lexical_candidates(
-                db, expression, now, ceiling, exclude_evidence, current)
+            codes = CodeQuery(query, egress)
+            if codes:
+                exact = True
+                db.create_function("code_match", 1, codes.matches, deterministic=True)
+            matching_profiles, matching_memories, prioritized = self._lexical_candidates(
+                db, expression, now, ceiling, exclude_evidence, current, codes)
             preface_budget = budget - budget // 3 if exact else budget
             skipped_sources: set[str] = set()
             for layer in ("soul", "user", "active"):
@@ -682,15 +714,29 @@ class Memory:
                           egress=egress)
             raw = None
             if exact and expression:
-                raw = self._original_candidates(db, query, expression, ceiling, exclude_evidence, egress, current)
-                self._add_originals(bundle, raw, query, budget, budget // 2, egress, skipped_sources,
+                raw = self._original_candidates(db, query, expression, ceiling, exclude_evidence, egress, current, codes)
+                priority = [(row, span) for row, span in raw if codes.matches(row["body"], *span)] if codes else raw
+                # With no exact structured match, keep room for the source
+                # itself before considering summaries of similar identifiers.
+                original_limit = budget if codes and not prioritized else budget // 2
+                self._add_originals(bundle, priority, query, budget, original_limit, egress, skipped_sources,
                                     originals=originals, profile_sources=profile_sources)
             candidates = self._memory_candidates(db, matching_memories, vector_ids, ceiling, current)
+            if prioritized:
+                # A vector hit can also be the last occurrence of an exact
+                # match. Do not let fusion or popularity demote that match.
+                leading = matching_memories[:prioritized]
+                for row in leading:
+                    self._add(bundle, "memories", self._item(db, row), budget, budget, egress=egress)
+                selected = {row["id"] for row in leading}
+                # When the exact item exceeds the budget, a shorter lookalike
+                # would otherwise be the only structured value in the answer.
+                candidates = [r for r in candidates if r["id"] not in selected] if bundle["memories"] else []
             for row in self._rank(db, candidates):
                 self._add(bundle, "memories", self._item(db, row), budget, budget, egress=egress)
             if expression and (deep or len(bundle["memories"]) < 2 or exact and not bundle["evidence"]):
                 if raw is None:
-                    raw = self._original_candidates(db, query, expression, ceiling, exclude_evidence, egress, current)
+                    raw = self._original_candidates(db, query, expression, ceiling, exclude_evidence, egress, current, codes)
                 self._add_originals(bundle, raw, query, budget, budget, egress, skipped_sources,
                                     originals=originals, profile_sources=profile_sources)
             if profile_sources and originals:
@@ -751,22 +797,29 @@ class Memory:
 
     @staticmethod
     def _original_candidates(db: sqlite3.Connection, query: str, expression: str, ceiling: int,
-                             exclude: str | None, egress: bool, current: CurrentLookup
+                             exclude: str | None, egress: bool, current: CurrentLookup, codes: CodeQuery
                              ) -> list[tuple[sqlite3.Row, Span]]:
         # Sort IDs, not the full messages. Both budget passes share the same twelve eligible matches.
-        rows = db.execute("""SELECT e.id
+        selection = """SELECT e.id
             FROM original_search s JOIN evidence e ON e.id=s.id WHERE original_search MATCH ?
-            AND e.hidden=0 AND e.privacy<=? AND e.id IS NOT ? ORDER BY rank,e.recorded DESC""",
-            (expression, ceiling, exclude))
-        candidates = []
-        for key, in rows:
-            row = db.execute("SELECT * FROM evidence WHERE id=?", (key,)).fetchone()
-            span = original_match(db, row, query, current) if egress else (0, len(row["body"]))
-            if span is None:
+            AND e.hidden=0 AND e.privacy<=? AND e.id IS NOT ?"""
+        candidates: list[tuple[sqlite3.Row, Span]] = []
+        seen: set[str] = set()
+        for priority, terms in ((True, codes.expression()), (False, expression)):
+            if not terms:
                 continue
-            candidates.append((row, span))
-            if len(candidates) == 12:
-                break
+            match = " AND code_match(e.body)" if priority else ""
+            for key, in db.execute(selection + match + " ORDER BY rank,e.recorded DESC", (terms, ceiling, exclude)):
+                if key in seen:
+                    continue
+                row = db.execute("SELECT * FROM evidence WHERE id=?", (key,)).fetchone()
+                span = original_match(db, row, query, current, codes) if egress else (0, len(row["body"]))
+                if span is None or (priority and span != (0, len(row["body"])) and not codes.matches(row["body"], *span)):
+                    continue
+                seen.add(key)
+                candidates.append((row, span))
+                if len(candidates) == 12:
+                    return candidates
         return candidates
 
     @staticmethod
@@ -845,10 +898,17 @@ class Memory:
         width = min(240, (remaining - len(encode(item).encode()) - 8) // 4)
         if width < 24:
             return
-        span = excerpt_bounds(row["body"][lo:hi], query_grams(query), width)
-        if span is None:
-            return
-        start, end = lo + span[0], lo + span[1]
+        code = CodeQuery(query, egress).find(row["body"], lo, hi)
+        if code:
+            if code[1] - code[0] > width:
+                return
+            start = max(lo, min(hi - width, (code[0] + code[1] - width) // 2))
+            end = min(hi, start + width)
+        else:
+            span = excerpt_bounds(row["body"][lo:hi], query_grams(query), width)
+            if span is None:
+                return
+            start, end = lo + span[0], lo + span[1]
         try:
             item.update(text=source_span(row["body"], start, end, egress), start=start, end=end)
         except MemoryFailure:
