@@ -84,13 +84,18 @@ def snapshot(ledger: Ledger, *, jobs: bool = False, previews: bool = True,
         reviews = []
         classify = _classifier(db, 0)
         candidates = db.execute("""SELECT m.* FROM memories m WHERE m.state='active' AND m.privacy=0
-                                   AND EXISTS (SELECT 1 FROM memory_basis b WHERE b.memory=m.id)
+                                   AND (EXISTS (SELECT 1 FROM memory_basis b WHERE b.memory=m.id)
+                                   OR (m.kind='episode' AND m.slot GLOB 'note.*' AND EXISTS (
+                                       SELECT 1 FROM refs r JOIN evidence e ON e.id=r.evidence
+                                       WHERE r.memory=m.id AND e.entry='@notes' AND m.slot='note.'||e.id)))
                                    ORDER BY m.decided DESC,m.seq DESC LIMIT 60""")
         for row in candidates:
             if readable_memory(db, 0, row["id"]) is not None:
+                sources = _quotes(db, row["id"])
+                manual = any(r["entry"] == "@notes" and row["slot"] == "note." + r["id"] for r in sources)
                 reviews.append({"id": row["id"], "kind": row["kind"], "text": row["body"],
                                 "created": row["known"], "decided": row["decided"], "confirmed": bool(row["approval"]),
-                                "state": classify(row), "sources": _quotes(db, row["id"])})
+                                "state": classify(row), "sources": sources, **({"manual": True} if manual else {})})
                 if len(reviews) == 10:
                     break
         if previews:
@@ -124,7 +129,7 @@ class _ViewerHTTPServer(ThreadingHTTPServer):
     allow_reuse_port = False
 
 
-def viewer_server(ledger: Ledger, access: str, *, jobs: bool = False) -> ThreadingHTTPServer:
+def viewer_server(ledger: Ledger, access: str, *, jobs: bool = False, local_mode: bool = False) -> ThreadingHTTPServer:
     cached: tuple[str, dict[str, Any]] | None = None
 
     def counts(db: sqlite3.Connection) -> dict[str, Any]:
@@ -184,7 +189,10 @@ def viewer_server(ledger: Ledger, access: str, *, jobs: bool = False) -> Threadi
             if not self._authorized():
                 return
             try:
-                body = encode(snapshot(ledger, jobs=jobs, previews=self.path == "/snapshot", totals=counts)).encode()
+                overview = snapshot(ledger, jobs=jobs, previews=self.path == "/snapshot", totals=counts)
+                if local_mode:
+                    overview["local_mode"] = True
+                body = encode(overview).encode()
             except (MemoryFailure, OSError, sqlite3.Error):
                 self._send(503)
                 return

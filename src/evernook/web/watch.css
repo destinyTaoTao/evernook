@@ -65,6 +65,15 @@ h3 { font-size:16px }
 .limit { font-weight:500; white-space:nowrap; font-variant-numeric:tabular-nums }
 #entry-total:not(:empty) { padding-left:6px; color:var(--teal); font-weight:650 }
 #entries h3 { margin-top:30px }
+.first-note { background:var(--tint); padding:18px 20px; border-radius:8px; font-size:14px }
+#entries .first-note h3 { margin:0 0 8px; color:var(--teal) }
+.first-note .section-note { margin:6px 0 0 }
+.first-note kbd,.local-guide kbd { display:inline-grid; place-items:center; width:23px; height:24px; border-radius:5px;
+  background:white; color:var(--teal); border:1px solid #afccc9; box-shadow:0 1px 0 #afccc9; font:600 13px/1 "Segoe UI",sans-serif }
+.local-guide { margin:0; display:grid; align-items:baseline; grid-template-columns:auto 1fr; gap:13px 18px; font-size:14px }
+.local-guide dt { font-weight:600 }
+.local-guide kbd { margin-right:10px }
+.local-guide dd { margin:0; color:var(--muted); line-height:1.55 }
 .sources { border-collapse:collapse; width:100%; text-align:right; table-layout:fixed; font-variant-numeric:tabular-nums; font-size:14px }
 .sources th { color:var(--muted); font-size:12px; font-weight:500; height:26px }
 .sources th:first-child,.sources td:first-child { width:39%; text-align:left; padding-left:0 }
@@ -108,6 +117,9 @@ h3 { font-size:16px }
 .trace-output { background:var(--paper); border-left:3px solid var(--teal); padding:14px 17px; border-radius:0 8px 8px 0 }
 .trace-output h3 { color:var(--teal) }
 .trace-output p { font-weight:650; font-size:18px; line-height:1.5; margin:5px 0; white-space:pre-wrap }
+.trace-output.manual { max-height:none }
+.manual p { max-height:162px; overflow:auto; scrollbar-width:thin; margin:9px 0 }
+.note-links { display:flex; gap:7px 20px; flex-wrap:wrap; margin-top:9px }
 .trace-link { position:relative; display:flex; align-items:center; gap:10px; color:var(--muted); font-size:12px; height:38px; padding-left:14px }
 .trace-link::before { content:""; position:absolute; inset:0 auto 0 18px; border-left:1px solid #8da7aa }
 .joint { position:relative; width:9px; height:9px; transform:rotate(45deg); background:var(--teal) }
@@ -204,6 +216,8 @@ mark { background:#ffeb97; color:#3d341a; padding:1px 0 }
   #trace-heading { scroll-margin-top:26px }
 }
 @media(max-width:780px) {
+  .local-guide { font-size:13px; gap:13px 10px }
+  .first-note { padding:14px }
   .detail-layout { grid-template-columns:minmax(0,1fr); gap:20px }
   .detail-reading .detail-text { font-size:18px }
   .pulse button { padding:13px; grid-template-columns:1fr; align-content:start; gap:4px }

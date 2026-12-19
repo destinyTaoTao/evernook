@@ -1,12 +1,15 @@
 """Authenticated loopback host service. Owner-only operations use the local CLI."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
+import errno
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
+import socket
 import sqlite3
 from threading import Event as StopEvent, Thread
 from typing import Any, cast
@@ -218,6 +221,16 @@ class Application:
             raise MemoryFailure("invalid_arguments") from None
 
 
+class _RPCServer(ThreadingHTTPServer):
+    allow_reuse_address = False
+    allow_reuse_port = False
+
+    def server_bind(self) -> None:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 def server_for(application: Application, port: int) -> ThreadingHTTPServer:
     class Handler(BaseHTTPRequestHandler):
         def setup(self) -> None:
@@ -281,7 +294,7 @@ def server_for(application: Application, port: int) -> ThreadingHTTPServer:
                 body = {"error": "storage_unavailable"}
             self._reply(200, seal(key, RESPONSE, identity, encode(body).encode(), request_nonce=envelope[:NONCE_SIZE]))
 
-    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    return _RPCServer(("127.0.0.1", port), Handler)
 
 
 class Client:
@@ -326,7 +339,14 @@ class Client:
 
 def serve(root: Path, port: int, config: Path | None = None) -> None:
     router = ModelRouter.from_file(config) if config else ModelRouter()
-    app = Application(Ledger(root), router)
+    with host(Ledger(root), port, router) as server:
+        server.serve_forever()
+
+
+@contextmanager
+def host(ledger: Ledger, port: int, router: ModelRouter) -> Iterator[ThreadingHTTPServer]:
+    """Keep maintenance and any explicitly configured workers tied to the server lifetime."""
+    app = Application(ledger, router)
     stop = StopEvent()
     workers: list[Thread] = []
 
@@ -361,7 +381,13 @@ def serve(root: Path, port: int, config: Path | None = None) -> None:
                     pass
             stop.wait(30)
 
-    with server_for(app, port) as server:
+    try:
+        server = server_for(app, port)
+    except OSError as exc:
+        if exc.errno in (errno.EADDRINUSE, errno.EACCES):
+            raise MemoryFailure(f"port_in_use_or_reserved 127.0.0.1:{port}") from None
+        raise
+    with server:
         workers.append(Thread(target=maintenance, name="evernook-maintenance", daemon=True))
         if {"micro", "dream"} & router.providers.keys():
             workers.append(Thread(target=background, name="evernook-meditation", daemon=True))
@@ -370,7 +396,7 @@ def serve(root: Path, port: int, config: Path | None = None) -> None:
         for worker in workers:
             worker.start()
         try:
-            server.serve_forever()
+            yield server
         finally:
             stop.set()
             for worker in workers:

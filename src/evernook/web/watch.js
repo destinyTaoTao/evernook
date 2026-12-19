@@ -27,8 +27,12 @@ function date(value) {
   return new Date(value).toLocaleString("zh-CN", {hour12:false});
 }
 
+function entryName(value) {
+  return value === "@notes" ? "本机手记" : value;
+}
+
 function byline(row) {
-  return [date(row.occurred), roles[row.role] || row.role, row.entry].join(" · ");
+  return [date(row.occurred), roles[row.role] || row.role, entryName(row.entry)].join(" · ");
 }
 
 function showRecords(records) {
@@ -96,10 +100,19 @@ function drawActivity(days) {
   lookup("activity").replaceChildren(week);
 }
 
-function drawEntries(rows, total) {
+function drawEntries(rows, total, local) {
   const target = lookup("entries");
   lookup("entry-total").textContent = total > rows.length ? "最近 " + rows.length + " / " + total : String(total);
   if (!rows.length) {
+    if (local) {
+      const start = node("div", null, "first-note");
+      const line = node("p");
+      line.append("回到忆栖启动窗口，输入 ", node("kbd", "1"), " 并回车，再写下一句话。");
+      start.append(node("h3","记下第一条手记"), line,
+        node("p","保存后会在这里看到入口。按 / 搜索关键词或编号。", "section-note"));
+      target.replaceChildren(start);
+      return;
+    }
     target.replaceChildren(node("h3","第一条原话会出现在这里"),
       node("p","在已开启采集的入口完成一轮 Normal 对话，即可按入口或关键词查找。只读 MCP 不会写入对话。","section-note"));
     return;
@@ -110,8 +123,9 @@ function drawEntries(rows, total) {
   const body = table.createTBody();
   for (const item of rows) {
     const row = body.insertRow();
-    const button = explorer.link(item.entry, {resource:"evidence", entry:item.entry});
-    button.setAttribute("aria-label", "查看 " + item.entry + " 的原话");
+    const label = entryName(item.entry);
+    const button = explorer.link(label, {resource:"evidence", entry:item.entry});
+    button.setAttribute("aria-label", "查看 " + label + " 的原话");
     row.insertCell().append(button);
     row.insertCell().textContent = item.sessions;
     row.insertCell().textContent = item.count;
@@ -165,21 +179,34 @@ function drawTrace(rows) {
   lookup("trace-prev").disabled = index === 0;
   lookup("trace-next").disabled = index + 1 >= rows.length;
   if (!row) {
-    target.replaceChildren(node("p", "有来自可见原话的模型沉淀被采纳后，可以在这里逐条核对。", "trace-empty"));
+    target.replaceChildren(node("p", "保存手记或采纳模型整理的记忆后，可以在这里逐条核对。", "trace-empty"));
     return;
   }
   const flow = node("div", null, "flow");
-  const input = node("div", null, "trace-input");
-  input.append(node("h3", "引用原话（" + row.sources.length + "）"));
-  appendQuotes(input, row.sources);
-  const link = node("div", null, "trace-link");
-  const joint = node("i", null, "joint");
-  joint.setAttribute("aria-hidden", "true");
-  link.append(joint, node("span", row.confirmed ? "人工确认" : "自动采纳"));
   const output = node("div", null, "trace-output");
-  output.append(node("h3", (kinds[row.kind] || row.kind) + " · " + (row.state === "current" ? "当前生效" : "历史版本")), node("p", row.text),
-    node("div", "采纳于 " + date(row.decided), "meta"), explorer.link("查看记忆详情", {resource:"memory_detail",id:row.id}));
-  flow.append(input, link, output);
+  const state = row.state === "current" ? "当前生效" : "历史版本";
+  const details = explorer.link("查看记忆详情", {resource:"memory_detail",id:row.id});
+  if (row.manual) {
+    const source = row.sources[0];
+    const links = node("div", null, "note-links");
+    links.append(explorer.link("查看原话", {resource:"evidence_detail",id:source.id},
+      {start:source.start,end:source.end}), details);
+    output.classList.add("manual");
+    output.append(node("h3","本机手记 · " + state), node("p",row.text),
+      node("div","逐字保存于 " + date(source.occurred), "meta"), links);
+  } else {
+    const input = node("div", null, "trace-input");
+    input.append(node("h3", "引用原话（" + row.sources.length + "）"));
+    appendQuotes(input, row.sources);
+    const link = node("div", null, "trace-link");
+    const joint = node("i", null, "joint");
+    joint.setAttribute("aria-hidden", "true");
+    link.append(joint, node("span", row.confirmed ? "人工确认" : "自动采纳"));
+    output.append(node("h3", (kinds[row.kind] || row.kind) + " · " + state), node("p", row.text),
+      node("div", "采纳于 " + date(row.decided), "meta"), details);
+    flow.append(input, link);
+  }
+  flow.append(output);
   target.replaceChildren(flow);
   for (const button of lookup("reviews").children) {
     button.setAttribute("aria-pressed", String(button.dataset.id === traceId));
@@ -210,7 +237,7 @@ function drawReviews(rows) {
     button.type = "button";
     button.dataset.id = row.id;
     button.setAttribute("aria-controls", "trace-body");
-    button.append(node("span", kinds[row.kind], "type"), node("span", row.text, "review-body"));
+    button.append(node("span", row.manual ? "手记" : kinds[row.kind], "type"), node("span", row.text, "review-body"));
     if (row.state !== "current") button.append(node("span","历史","archived"));
     button.addEventListener("click", () => {
       traceId = row.id;
@@ -225,11 +252,38 @@ function drawReviews(rows) {
   if (focused) Array.from(target.children).find(el => el.dataset.id === focused)?.focus({preventScroll:true});
 }
 
-function drawJobs(diagnostics, at) {
+function localGuide() {
+  const list = node("dl", null, "local-guide");
+  for (const [shortcut,title,description] of [
+    ["1","记一条","保存原话和逐字引用的手记，立即可查。"],
+    ["2","接入宿主","为 Codex、Claude Code 等生成专用配置，默认只读。"],
+    ["3","检查与补投","核对授权，重试离线期间的完整问答。"],
+    ["5","本机查找","含私密原话。输入 6 可按原话 ID 隐藏记录。"]
+  ]) {
+    const action = node("dt");
+    action.append(node("kbd",shortcut),title);
+    list.append(action,node("dd",description));
+  }
+  return list;
+}
+
+function drawJobs(diagnostics, at, local) {
   const target = lookup("jobs");
+  lookup("runs-label").textContent = local ? "运行模式" : "沉淀运行";
+  lookup("jobs-heading").textContent = local ? "启动窗口操作" : "沉淀任务";
   lookup("scope").textContent = diagnostics ? "Normal 只读 · 全库任务统计" : "Normal 只读";
   lookup("resource").querySelector('[value="runs"]').hidden = !diagnostics;
-  lookup("runs-open").disabled = !diagnostics;
+  lookup("runs-open").disabled = !diagnostics && !local;
+  if (local) {
+    const archive = document.querySelector(".archive");
+    if (archive.nextElementSibling !== document.querySelector(".capture"))
+      lookup("overview").insertBefore(archive, document.querySelector(".capture"));
+    lookup("trace-heading").textContent = "记忆溯源";
+    lookup("queue-state").textContent = "本机";
+    lookup("queue-hint").textContent = "使用说明";
+    target.replaceChildren(node("p", "在忆栖终端输入编号。本次服务不调用模型。", "section-note"), localGuide());
+    return;
+  }
   if (!diagnostics) {
     lookup("queue-state").textContent = "未开启";
     lookup("queue-hint").textContent = "需开启任务诊断";
@@ -289,6 +343,8 @@ function clearData(message) {
   for (const id of ["today-count","pending-count","queue-state"]) lookup(id).textContent = "—";
   lookup("resource").querySelector('[value="runs"]').hidden = true;
   lookup("scope").textContent = "本机只读";
+  lookup("runs-label").textContent = "沉淀运行";
+  lookup("jobs-heading").textContent = "沉淀任务";
   lookup("queue-hint").textContent = "查看任务状态";
   document.querySelector(".archive").hidden = true;
   for (const id of ["overview-date","week-total","activity","entry-total","entries","distribution",
@@ -317,10 +373,10 @@ async function refresh() {
     if (JSON.stringify(previous?.distribution) !== JSON.stringify(next.distribution)) drawDistribution(next.distribution);
     if (JSON.stringify(previous?.activity) !== JSON.stringify(next.activity)) drawActivity(next.activity);
     if (previous?.entry_total !== next.entry_total || JSON.stringify(previous?.entries) !== JSON.stringify(next.entries))
-      drawEntries(next.entries, next.entry_total);
+      drawEntries(next.entries, next.entry_total, next.local_mode);
     if (JSON.stringify(previous?.reviews) !== JSON.stringify(next.reviews)) drawReviews(next.reviews);
     if (!previous || previous.dream_at !== next.dream_at || JSON.stringify(previous.diagnostics) !== JSON.stringify(next.diagnostics))
-      drawJobs(next.diagnostics, next.dream_at);
+      drawJobs(next.diagnostics, next.dream_at, next.local_mode);
     if (!lookup("records").hidden) await explorer.refresh(next.checkpoint);
     if (request !== generation) return;
     lookup("signal").textContent = "观察台已连接";

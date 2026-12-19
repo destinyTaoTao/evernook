@@ -6,6 +6,15 @@ EverNook 为个人助理和 AI 桌宠提供共享的本地记忆。桌宠、终�
 
 ## 从一条记忆开始
 
+在 PowerShell 7 中用以下命令打开一个独立账本、只读观察台和本机操作菜单。选 `1` 保存第一条手记，回到页面查看原话和引用。需要接入其他宿主时选 `2`。本机模式不加载模型。
+
+~~~powershell
+python -m pip install -e ".[mcp]"
+evernook local (Join-Path $env:LOCALAPPDATA 'EverNookNotebook')
+~~~
+
+需要分别运行服务、调用 RPC 时，也可以用下面的命令创建另一个账本。
+
 ~~~powershell
 python -m pip install -e .
 $memoryRoot = Join-Path $env:LOCALAPPDATA 'EverNookMemory'

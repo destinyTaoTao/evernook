@@ -6,7 +6,6 @@ from getpass import getpass
 import json
 import os
 from pathlib import Path
-import re
 import sqlite3
 import sys
 from typing import Any
@@ -16,7 +15,7 @@ from . import dream_schedule
 from .ledger import Ledger, SCOPES
 from .meditation import Meditation
 from .memory import Memory
-from .models import MemoryFailure, Privacy, encode
+from .models import MemoryFailure, Privacy, encode, terminal_value as _terminal_value
 from .providers import ModelRouter
 from .service import Client, serve
 from .vector import VectorSearch
@@ -25,6 +24,15 @@ from .vector import VectorSearch
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="evernook")
     commands = parser.add_subparsers(dest="command", required=True)
+    local = commands.add_parser("local", help="Start a local-only service, read-only viewer and terminal menu")
+    local.add_argument("root", type=Path)
+    local.add_argument("--port", type=int, default=18765)
+    local.add_argument("--no-open", action="store_true", help="Print the temporary viewing link without opening it")
+    note = commands.add_parser("note", help="Save a verbatim note from UTF-8 stdin on this computer")
+    note.add_argument("root", type=Path)
+    note.add_argument("--id", help="Stable source ID for safe retries")
+    note.add_argument("--topic", default="共同经历")
+    note.add_argument("--privacy", choices=("normal", "private"), default="normal")
     connect = commands.add_parser("connect", help="Prepare an isolated host profile and configuration snippets")
     connect.add_argument("root", type=Path)
     connect.add_argument("host", choices=("codex", "claude", "opencode", "dsh", "generic"))
@@ -99,10 +107,6 @@ def _token() -> str:
     if not token:
         raise MemoryFailure("token_required")
     return token
-
-
-def _terminal_value(value: object) -> str:
-    return re.sub(r"[\x7f-\x9f\u2028-\u202e\u2066-\u2069]", lambda m: ascii(m[0])[1:-1], encode(value))
 
 
 def _inbox(memory: Memory) -> dict[str, int]:
@@ -187,6 +191,10 @@ def _run(args: argparse.Namespace) -> Any:
         serve_stdio(args.port, token, compact=args.compact, matched_profiles=args.matched_profiles)
         return None
     root: Path = args.root.absolute()
+    if command == "local":
+        from .local import launch
+        launch(root, args.port, open_browser=not args.no_open)
+        return None
     if command == "init":
         ledger = Ledger.create(root)
         return {"root": str(ledger.root)}
@@ -205,6 +213,10 @@ def _run(args: argparse.Namespace) -> Any:
         serve(root, args.port, args.models)
         return None
     ledger = Ledger(root)
+    if command == "note":
+        body = sys.stdin.buffer.read(4099).decode("utf-8")
+        text = body.removesuffix("\r\n") if body.endswith("\r\n") else body.removesuffix("\n")
+        return Memory(ledger).note(text, source=args.id, topic=args.topic, privacy=Privacy[args.privacy.upper()])
     if command == "connect":
         from .connections import connect
         return connect(ledger, args.host, args.name, args.port, args.capture)

@@ -162,7 +162,7 @@ class Ledger:
                 raise MemoryFailure("source_conflict")
         return {"ids": {"user": results[0][0], "assistant": results[1][0]}, "created": results[0][1]}
 
-    def _capture(self, db: sqlite3.Connection, token: str, entry: str, event: Event, *,
+    def _capture(self, db: sqlite3.Connection, token: str | None, entry: str, event: Event, *,
                  queued_at: str | None = None, idle: bool | None = True) -> tuple[str, bool, bool]:
         identifier(event.session)
         identifier(event.branch)
@@ -187,6 +187,8 @@ class Ledger:
         if queued_at is not None:
             occurred, local_at = capture_time(queued_at)
         if privacy == Privacy.SECRET:
+            if token is None:
+                raise MemoryFailure("sensitive_note")
             # The ledger stores a token verifier, never the key used to test guesses for a secret receipt.
             fingerprint = hmac.digest(token.encode(), b"evernook secret receipt\0" + encode(details).encode(), "sha256")
         else:

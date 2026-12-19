@@ -131,11 +131,11 @@ const explorer = (() => {
       case "sessions":
         el.append(link(row.session,{resource:"evidence",entry:row.entry,session:row.session,branch:row.branch,
           since:route.since,until:route.until}));
-        field(el, row.entry, row.branch + "　" + row.count + " 条原话");
+        field(el, entryName(row.entry), row.branch + "　" + row.count + " 条原话");
         field(el,"接收区间",format(row.first_at) + " 至 " + format(row.last_at));
         break;
       case "evidence":
-        field(el, row.entry + " · " + (roles[row.role] || row.role), format(row.recorded_at));
+        field(el, entryName(row.entry) + " · " + (roles[row.role] || row.role), format(row.recorded_at));
         el.append(passage(row,range,true), evidenceLink(row.id,"查看全文与关联",range),
           link("同一会话",{resource:"evidence",entry:row.entry,session:row.session,branch:row.branch}));
         field(el,"会话",row.session + " / " + row.branch);
@@ -206,7 +206,7 @@ const explorer = (() => {
       el.append(node("h3","直接引文（" + row.sources.length + "）"));
       for (const s of row.sources) {
         const quote = node("blockquote",s.quote + (s.clipped ? "…" : ""));
-        field(quote,s.entry,s.start + "–" + s.end);
+        field(quote,entryName(s.entry),s.start + "–" + s.end);
         quote.append(evidenceLink(s.id,"核对原话",{start:s.start, end:s.end})); el.append(quote);
       }
       const basis = node("details"); basis.append(node("summary","参与生成的依据（" + row.basis.length + "）"));

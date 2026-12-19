@@ -82,3 +82,8 @@ def capture_time(value: str | int | None) -> tuple[str | None, str | None]:
 
 def encode(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def terminal_value(value: object) -> str:
+    """Quote untrusted values, including terminal control and bidi characters."""
+    return re.sub(r"[\x7f-\x9f\u2028-\u202e\u2066-\u2069]", lambda m: ascii(m[0])[1:-1], encode(value))

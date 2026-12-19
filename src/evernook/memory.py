@@ -19,7 +19,7 @@ from .citations import CurrentLookup, Span, original_match, summary_supported
 from .ledger import Ledger
 from .lexical import (CodeQuery, excerpt_bounds, han_bigrams, index_terms, normalize, query_expression, query_grams,
                       weak_original_matches, weak_profile_matches, weak_profile_source_matches)
-from .models import EvidenceRef, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
+from .models import Event, EvidenceRef, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
 from .providers import redact_for_egress, source_span
 from .safety import credential_signal
 
@@ -245,6 +245,32 @@ class Memory:
     @staticmethod
     def _index(db: sqlite3.Connection, memory_id: str, text: str) -> None:
         db.execute("INSERT INTO memory_search VALUES (?,?)", (memory_id, index_terms(text)))
+
+    def note(self, text: str, *, source: str | None = None, topic: str = "共同经历",
+             privacy: Privacy = Privacy.NORMAL) -> dict[str, Any]:
+        """Save an owner's verbatim note and its cited episode together. Local use only."""
+        bounded_text(text, 4096)
+        topics.validate(topic)
+        if type(privacy) is not Privacy or privacy == Privacy.SECRET or credential_signal(text):
+            raise MemoryFailure("sensitive_note")
+        event = Event("notes", source if source is not None else uuid4().hex, "user", text, privacy=privacy)
+        with self.ledger.transaction(write=True) as db:
+            # The @ prefix is reserved for local actions. A paired host cannot claim this identity.
+            evidence, created, _ = self.ledger._capture(
+                db, None, "@notes", event, queued_at=datetime.now().astimezone().isoformat(), idle=None)
+            slot = "note." + evidence
+            if created:
+                draft = Draft("episode", slot, text, (EvidenceRef(evidence, 0, len(text), text),), topic=topic)
+                memory = self._propose(db, draft, materialize=True)
+            else:
+                previous = db.execute("""SELECT m.id,t.topic FROM refs r JOIN memories m ON m.id=r.memory
+                    JOIN memory_topics t ON t.memory=m.id WHERE r.evidence=? AND m.kind='episode' AND m.slot=?""",
+                    (evidence, slot)).fetchone()
+                if previous is None or previous["topic"] != topic:
+                    raise MemoryFailure("source_conflict")
+                memory = previous["id"]
+        return {"id": evidence, "memory": memory, "source": event.source, "created": created,
+                "privacy": privacy.name.lower(), "topic": topic}
 
     def propose(self, draft: Draft) -> str:
         """Trusted local or worker entry point. Drafts do not confer write authority."""
