@@ -24,6 +24,7 @@ from .ledger import Ledger
 from .meditation import Meditation
 from .memory import DEFAULT_BUDGET, Memory
 from .models import Event, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
+from .platform.loopback import LoopbackHTTPServer
 from .providers import ModelRouter, NoRedirect, source_span
 from .safety import credential_signal
 from .vector import VectorSearch
@@ -222,10 +223,9 @@ class Application:
             raise MemoryFailure("invalid_arguments") from None
 
 
-class _RPCServer(ThreadingHTTPServer):
+class _RPCServer(LoopbackHTTPServer):
     # Darwin needs SO_REUSEADDR to restart during TIME_WAIT. Keep a single listener.
     allow_reuse_address = sys.platform == "darwin"
-    allow_reuse_port = False
 
     def server_bind(self) -> None:
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):

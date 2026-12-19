@@ -20,6 +20,7 @@ from .ledger import Ledger
 from .memory import Memory
 from .meditation import Meditation
 from .models import MemoryFailure, encode, timestamp
+from .platform.loopback import LoopbackHTTPServer
 
 
 def _quotes(db: sqlite3.Connection, memory_id: str) -> list[dict[str, Any]]:
@@ -122,11 +123,6 @@ def snapshot(ledger: Ledger, *, jobs: bool = False, previews: bool = True,
 ASSETS = {"/": ("index.html", "text/html"), "/watch.js": ("watch.js", "text/javascript"),
           "/explorer.js": ("explorer.js", "text/javascript"),
           "/watch.css": ("watch.css", "text/css")}
-
-
-class _ViewerHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = False
-    allow_reuse_port = False
 
 
 def viewer_server(ledger: Ledger, access: str, *, jobs: bool = False, local_mode: bool = False,
@@ -233,7 +229,7 @@ def viewer_server(ledger: Ledger, access: str, *, jobs: bool = False, local_mode
     # which browsers refuse. Bind directly, without a check-then-use gap.
     for _ in range(16):
         try:
-            return _ViewerHTTPServer(("127.0.0.1", 49152 + secrets.randbelow(16384)), Handler)
+            return LoopbackHTTPServer(("127.0.0.1", 49152 + secrets.randbelow(16384)), Handler)
         except OSError as error:
             if error.errno not in {errno.EADDRINUSE, errno.EACCES}:
                 raise
