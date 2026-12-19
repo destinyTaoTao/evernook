@@ -1,6 +1,12 @@
 name: Check desktop on Apple Silicon
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      recipient:
+        description: Optional one-time receiver public key (64 hex characters)
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -22,7 +28,13 @@ jobs:
           python-version: "3.14.4"
           architecture: arm64
       - name: Check native tools and prepare an isolated environment
+        env:
+          RECIPIENT: ${{ inputs.recipient }}
         run: |
+          if [[ -n "$RECIPIENT" && ! "$RECIPIENT" =~ ^[a-fA-F0-9]{64}$ ]]; then
+            echo "Invalid receiver public key"
+            exit 1
+          fi
           test "$(uname -m)" = arm64
           sw_vers
           rustc -vV
@@ -37,11 +49,25 @@ jobs:
       - name: Verify the ledger, desktop pipes, profiles and restore
         working-directory: tests
         run: |
-          python -m unittest discover -v -p 'test_mac*.py'
-          python -m unittest -v test_desktop test_agents test_backup
+          python -m unittest -v test_macos test_dmg_transfer test_desktop test_agents test_backup \
+            test_watch.WatchTests.test_viewer_uses_browser_reachable_dynamic_port_and_retries_busy_bind
       - name: Build and check the native package
         run: |
           python -I -B -X utf8 scripts/build_desktop.py "$RUNNER_TEMP/desktop"
           cd "$RUNNER_TEMP/desktop/packages"
           shasum -a 256 --check SHA256SUMS
           hdiutil verify ./*.dmg
+      - name: Encrypt the tested image for a single receiver
+        if: inputs.recipient != ''
+        env:
+          RECIPIENT: ${{ inputs.recipient }}
+        run: |
+          python -I -B -X utf8 scripts/dmg_transfer.py seal "$RUNNER_TEMP"/desktop/packages/*.dmg "$RECIPIENT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.recipient != ''
+        with:
+          name: apple-silicon-sealed
+          path: ${{ runner.temp }}/desktop/packages/*.dmg.sealed
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
