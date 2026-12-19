@@ -1,6 +1,33 @@
-# EverNook 0.3.0rc1 试用
+# EverNook 0.3.0rc2 试用
 
-0.3.0rc1 提供 MEMORY.md 主题地图、四个只读 MCP 工具，以及可追溯的梦境合并。0.2.0rc7 的 Windows 启动器可读取试用目录的 models.json，并提供观察与审批快捷入口。rc6 新增[指定 dsh 会话的自动采集](hosts.md#持续采集一个-dsh-web-会话)和 MCP 空召回提示。基础安装即可查看账本与原话；dsh Web 需要 MCP 可选依赖。
+第一次使用建议先开本机入口，写一条手记，查到原话后再接入其他助手。默认不调用模型，不改日常宿主配置。试用范围为 Windows x64、固定 NTFS 磁盘、标准 CPython 3.14 和 SQLite FTS5。
+
+## 离线安装和启动
+
+已有独立安装时直接双击安装目录的 **Open-EverNook.cmd**。需要安装时使用[本机构建的离线包](../CONTRIBUTING.md#构建-windows-x64-离线包)。用 PowerShell 7 在 ZIP 所在目录核对文件，另与可信来源给出的 SHA-256 比对。随包清单只能用于检查完整性。
+
+~~~powershell
+$zip = 'EverNook-0.3.0rc2-win-amd64.zip'
+$hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+if ((Get-Content -LiteralPath SHA256SUMS -ErrorAction Stop) -cnotcontains "$hash  $zip") { throw 'ZIP 校验失败' }
+$hash
+~~~
+
+1. 确认 `python --version` 为 3.14.x，完整解压 ZIP。双击 **Install.cmd**。安装器按清单逐项核验，在新目录内用自带的 wheel 安装 MCP 与依赖，最后检查环境。无需联网或提供模型密钥。
+2. 打开 `%LOCALAPPDATA%\EverNook-Local\0.3.0rc2`，双击 **Open-EverNook.cmd**。安装器遇到同名目录会停止。如需独立副本，在解压目录运行 `python -I -B -X utf8 install.py --target "D:\EverNook-New"`，使用尚不存在且位于仓库外的目录。
+3. 安装目录下的 `memory` 存放账本，`Guide.txt` 和 `docs` 可离线查阅。按 `1` 写下“纸样的批号是 JM-735。”，在观察台按 `/` 搜索 `JM-735`。切换“原话”和“记忆”可查看原文与逐字引用。使用 `0` 正常退出，再次双击会打开同一账本。
+
+### 备份与恢复
+
+先选 `3` 检查待发问答。停止宿主、采集和服务，在安装目录的可信终端执行下列命令。独立快照口令至少 12 个 UTF-8 字节。数据库上限 128 MiB，目标快照文件和恢复目录都须未使用。
+
+~~~powershell
+.\venv\Scripts\evernook.exe backup .\memory ..\EverNook-backup.en
+.\venv\Scripts\evernook.exe restore .\restored ..\EverNook-backup.en
+.\venv\Scripts\evernook.exe local .\restored
+~~~
+
+快照只含已入账数据。保留原账本、待发队列、未导入的视图修改和配对目录，核对备份后发生的隐藏与删除。恢复的账本需重新配对，从新游标开始同步。保险库仍需原保险库口令。双击入口始终打开安装目录下的 `memory`。
 
 ## 在本机写一条手记
 
@@ -25,32 +52,33 @@
 '纸样的批号是 JM-735。' | evernook note $memoryRoot --id sketch-1 --topic 工作项目 --privacy normal
 ~~~
 
-## 安装并启动本机服务
+## 单独运行服务或升级试用环境
 
-在 PowerShell 7 中确认 `python --version` 输出 3.14.x。把 0.3.0rc1 wheel、`SHA256SUMS` 和 `dsh-recall.yml` 放在同一目录。从该目录运行以下命令。首次安装会获取 Python 依赖，随后观察页可离线使用。
+以下各节使用单独的 `EverNookTrial` 和端口 18764，适合验证跨宿主或运行专用 dsh 试用。上面的双击入口可独立使用。已有 0.3.0rc1 或 0.2.0rc2 至 rc7 试用环境时，先完成备份并停掉服务、观察台及 MCP，指定原试用路径。已有 0.2 账本首次打开时会补齐主题归属。请先保留旧版本环境和快照，回退时用匹配的旧版本恢复到新目录。
+
+在完整解压的离线包根目录执行。使用同一账本升级时保留既有配对。仅验证文件可以单独执行第一条命令。
 
 ~~~powershell
+python -I -B -X utf8 install.py --verify
+if ($LASTEXITCODE) { throw '文件校验失败' }
 $trial = Join-Path $env:LOCALAPPDATA 'EverNookTrial'
 $memoryRoot = Join-Path $trial 'memory'
-$wheel = 'evernook-0.3.0rc1-py3-none-any.whl'
-$actual = (Get-FileHash -LiteralPath $wheel -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
-if ((Get-Content -LiteralPath SHA256SUMS -ErrorAction Stop) -cnotcontains "$actual  $wheel") { throw 'wheel 校验失败' }
 $python = Join-Path $trial 'venv/Scripts/python.exe'
 if (!(Test-Path $python)) { python -m venv (Join-Path $trial 'venv') }
-& $python -m pip install ".\${wheel}[mcp]"
-if ($LASTEXITCODE -ne 0) { throw '安装失败' }
+& $python -I -m pip --isolated --disable-pip-version-check install --no-index --only-binary=:all: --require-hashes --find-links . --find-links .\wheels -r requirements.txt
+if ($LASTEXITCODE) { throw '安装失败' }
+& $python -I -m pip check
+if ($LASTEXITCODE) { throw '环境检查失败' }
 $evernook = Join-Path $trial 'venv/Scripts/evernook.exe'
 if (!(Test-Path $memoryRoot)) { & $evernook init $memoryRoot }
 & $evernook serve $memoryRoot --port 18764
 ~~~
 
-已有 0.2.0rc2 至 rc7 试用环境先停止运行中的服务、观察和 MCP 进程，再用原虚拟环境和原账本路径执行以上安装。已有目录会跳过初始化，已有配对可继续使用。只使用本机功能时，安装命令可简化为 `& $python -m pip install $wheel`。若服务端口已占用，可换一个端口，并同步修改宿主配置。
-
 ## 双击进入专用 dsh Web 会话
 
-源码主线新增了[按请求限制的读取和查空处理](hosts.md#专用-dsh-入口如何限制本轮读取)。启动脚本、守卫和 MCP 需配套使用。已安装发布版 0.3.0rc1 wheel 时，请从相同版本复制示例。若使用当前仓库中的示例，先在下面设置 `$trial` 后运行 `& "$trial/venv/Scripts/python.exe" -m pip install ".[mcp]"` 更新试用环境，再复制文件。
+0.3.0rc2 的启动脚本、守卫与 MCP 配套提供[按请求限制的读取和查空处理](hosts.md#专用-dsh-入口如何限制本轮读取)。此入口需要 Node.js、通过 npm 安装的 dsh 0.2.2-rc.5 以及已配置的模型。聊天可能产生模型费用。
 
-使用 Windows、上节安装了 MCP 的试用虚拟环境、Node.js 和通过 npm 安装的 dsh 0.2.2-rc.5。为 dsh 配置可用的模型。保留上节安装的环境，先用 Ctrl+C 停止手动启动的试用服务。在仓库根目录的 PowerShell 执行一次：
+上节单独安装完成后，用 Ctrl+C 停止手动启动的服务。在解压目录或同版本仓库根目录执行以下命令。已有脚本如做过自定义修改，先保留副本再合入新版。
 
 ~~~powershell
 $trial = Join-Path $env:LOCALAPPDATA 'EverNookTrial'
@@ -58,7 +86,7 @@ Copy-Item examples/dsh_trial.py,examples/dsh_trial_guard.mjs,examples/Open-Trial
 & "$trial/venv/Scripts/python.exe" "$trial/dsh_trial.py" setup $trial
 ~~~
 
-1. 双击试用目录里的 **Open-Trial.cmd**。它启动本机记忆服务和 dsh Web，浏览器会打开一个专用工作区。会话保存在 `trial-host/dsh`。Web 使用仅召回身份，源码版的可用记忆工具随本轮授权和查询回执变化。
+1. 双击试用目录里的 **Open-Trial.cmd**。它启动本机记忆服务和 dsh Web，浏览器会打开一个专用工作区。会话保存在 `trial-host/dsh`。Web 使用仅召回身份，可用记忆工具随本轮授权和查询回执变化。
 2. 在这个 Web 会话中发一条消息，再打开 **Capture-Session.cmd**。按目录里的最后修改时间和会话 ID 选择本次会话，输入 `normal` 或 `private` 开始跟读。在任一步直接回车即可退出选择。首次同步从该会话第一轮开始，之后每轮完成时保存用户和助理原话。
 3. 先在采集窗口按 Ctrl+C 停止跟读，再在 Web 启动窗口按 Ctrl+C 结束服务。下次打开同一会话、选原隐私级别可补读。切换到其他会话，需要重新选择采集对象。
 
@@ -146,6 +174,13 @@ python scripts/eval_situated.py
 python scripts/eval_situated.py --dsh-entry $entry
 python scripts/eval_situated.py --linked --dsh-entry $entry
 ~~~
+
+### 0.3.0rc2
+
+- 本机试用覆盖独立安装、无模型手记、编号检索、逐字回源、跨宿主问答、断线续传、隐藏和重启。用上一版合成账本原地升级，复核了生效与历史事实、旧回执、旧配对和分页游标。另用旧版加密快照恢复新库，旧配对和旧游标失效。
+- Windows 本机安装的 Codex、Claude Code、OpenCode 和 dsh 已在隔离配置验证 MCP 加载。用 Claude Code 钩子保存一轮问答，Codex 在同一账本查到原句。停用 Claude Code 接入后新一轮未入账，隐藏原句后 Codex 再查为空。另核对了 Codex 钩子和 dsh 指定 v4 会话重放。OpenCode 和通用入口由宿主主动提交。接入测试使用本机合成响应，未切换常用配置。
+- 常用规模的本地 p95 目标为 200 ms。安装版在合成库的 1,000 次采集、100 次重放和跨入口读取观测为 64.79、52.28、65.01 ms。在 10,008 条原话与 2,008 条记忆中，概览数据、原话和记忆字串查询各预热一次再测 25 次，p95 分别为 65.33、67.65、79.23 ms。结果只覆盖上述本机路径，不计浏览器绘制或模型响应。
+- [真实 dsh 固定对照](https://github.com/destinyTaoTao/evernook/issues/329#issuecomment-7866046133)在本版本后续调整前完成。候选首次召回 21/22，匿名评分通过 28/32，低于 22/22 和至少 31/32 的门槛。之后的离线回放不能推断新一轮模型得分。[首晚试用与 14 天日用](https://github.com/destinyTaoTao/evernook/issues/286)仍需真实使用记录。
 
 ### 0.3.0rc1
 

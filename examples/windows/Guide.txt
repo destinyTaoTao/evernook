@@ -1,0 +1,48 @@
+EverNook 忆栖    Windows 本机试用
+
+第一次使用
+
+已安装时，双击安装目录中的 Open-EverNook.cmd。保持启动窗口打开。
+若手上只有压缩包，先与可信来源核对 ZIP 的 SHA-256，再完整解压，双击 Install.cmd。
+需要 Windows x64、固定 NTFS 磁盘和标准 Python 3.14，终端中 python --version 应为 3.14.x。
+安装器不下载依赖。默认安装到 %LOCALAPPDATA%\EverNook-Local 下的版本目录。
+如已有同名目录，安装会停止。需要另外安装时，在解压目录运行
+python -I -B -X utf8 install.py --target "D:\EverNook-New"
+
+写下第一条记忆
+
+1. 在启动窗口输入 1 并回车，写一条手记。只输入可按 Normal 处理的文字。
+2. 浏览器中核对“本机手记”。按 / 输入其中的编号，即可从原话反查记忆。
+3. 需要私密手记时选 P，选 5 在本机终端查找。普通网页和 MCP 都只读 Normal。
+   Private 仅限制读取范围，保存在本机。请勿输入密码、令牌等凭据。
+4. 选 6，粘贴原话 ID，核对文字后输入 hide 即可隐藏。隐藏会保留原件。
+5. 选 4 可重新打开观察台。选 0 结束本次服务。下次启动沿用原账本。
+
+接入助手
+
+选 2，选择 Codex、Claude Code、OpenCode、dsh 或通用入口。新建时回车默认只读。
+只把指定配置片段合入专用宿主。请勿分享 .token 文件、整个配对目录或临时网页链接。
+Codex 在 /hooks 核对命令后再启用。Claude Code 可指定 --mcp-config 和 --settings。
+OpenCode 2 使用 mcp.servers，冷启动几秒后再检查 opencode mcp list。
+dsh 使用 dsh web --patch 加载配置。只同步你选定的单个 v4 会话。
+完整命令见安装目录的 docs\hosts.md。专用 dsh 试用见 docs\trial.md。在线说明见
+https://github.com/destinyTaoTao/evernook/blob/main/docs/hosts.md
+
+选 3 检查与补投。显示召回可用只说明本机服务授权成功。请在宿主内再确认 MCP 已加载。
+采集需主动选择并加载对应钩子或提交完整问答。宿主会按自己的设置向模型发送内容。
+本机入口不调用云模型，不运行自动沉淀；没有模型也能搜索手记和已采集的原话。
+
+备份和恢复
+
+数据位于安装目录中的 memory。停止服务、宿主和采集后，在安装目录的 PowerShell
+执行以下命令，按提示输入独立口令，长度至少 12 个 UTF-8 字节。
+快照保存在上一级目录，文件名必须尚未使用。可备份的数据库上限为 128 MiB。
+
+  .\venv\Scripts\evernook.exe backup .\memory ..\EverNook-backup.en
+  .\venv\Scripts\evernook.exe restore .\restored ..\EverNook-backup.en
+  .\venv\Scripts\evernook.exe local .\restored
+
+恢复时只用新目录，核对完成前保留原件和快照。恢复不会沿用原授权和同步游标，须重新接入宿主。
+快照仅覆盖已入账数据。备份前检查待发数，保管好原来的采集目录和配对文件。
+双击入口始终使用安装目录里的 memory。端口 18765 被占用时，先检查是否已经启动。
+模型对照、版本和实测范围见 https://github.com/destinyTaoTao/evernook/blob/main/docs/trial.md

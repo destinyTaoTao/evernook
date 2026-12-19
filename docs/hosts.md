@@ -80,7 +80,9 @@ delta = db.call("browse", resource="changes", cursor=start)
 
 ## 多宿主接入
 
-安装带 `[mcp]` 的版本，在可信 PowerShell 7 中准备一个已初始化的 `$memoryRoot`。服务端口默认 8764，其他端口要给 `serve` 和 `connect` 传入相同的 `--port`。下面的命令只把配置片段写入受保护的账本子目录，不会查找或改写宿主配置。
+使用离线安装的 **Open-EverNook.cmd** 时，启动窗口选 `2` 即可配对，选 `3` 检查授权。该入口默认端口 18765。也可在安装目录的 PowerShell 7 窗口运行 `& .\venv\Scripts\evernook.exe connect .\memory codex --port 18765`。
+
+以下示例使用已安装 `.[mcp]` 的虚拟环境和已初始化的 `$memoryRoot`。独立的 `serve` 默认使用 8764，其他端口要给 `serve` 和 `connect` 传入相同的 `--port`。下面的命令只把配置片段写入受保护的账本子目录，不会查找或改写宿主配置。
 
 ~~~powershell
 $read = evernook connect $memoryRoot codex | ConvertFrom-Json
@@ -142,7 +144,7 @@ $env:EVERNOOK_TOKEN = (evernook pair $memoryRoot dsh-pilot capture recall | Conv
 
 ### 在 dsh Web 对话中按需召回
 
-按[试用说明](trial.md)安装 0.3.0rc1 wheel 和 MCP 可选依赖，启动 EverNook 服务。dsh 0.2.2-rc.5 的 Web profile 可以通过 stdio MCP 加载 `mcp__evernook__recall`。在可信 PowerShell 中为它创建仅召回身份，把令牌写入已初始化的 owner-only 账本目录：
+按[试用说明](trial.md)启动 0.3.0rc2 服务。离线包已包含 MCP，源码安装需要 `.[mcp]`。dsh 0.2.2-rc.5 的 Web profile 可以通过 stdio MCP 加载 `mcp__evernook__recall`。在可信 PowerShell 中为它创建仅召回身份，把令牌写入已初始化且仅本人可访问的账本目录。使用 `local` 时请将下文的端口改为 18765。
 
 ~~~powershell
 $pair = evernook pair $memoryRoot dsh-web-read recall | ConvertFrom-Json
@@ -166,7 +168,7 @@ MCP 提供 `memory_map`、`read_topic`、`recall` 和 `read_fact`，四者强制
 
 ### 专用 dsh 入口如何限制本轮读取
 
-源码版 [dsh_trial.py](../examples/dsh_trial.py) 和 [守卫](../examples/dsh_trial_guard.mjs) 配套使用。普通提问先开放 `recall`。要浏览目录或整个主题，用户在本轮第一条纯文本消息开头写 `浏览记忆：` 或 `浏览记忆:`，例如「浏览记忆：打开沟通偏好，列出当前约定」。此时还可用 `memory_map` 和 `read_topic`。后续轮次、其他 agent 不继承权限。已在会话里展示的内容仍在上下文中。
+请配套使用同版本的 [dsh_trial.py](../examples/dsh_trial.py) 和 [守卫](../examples/dsh_trial_guard.mjs)。普通提问先开放 `recall`。要浏览目录或整个主题，用户在本轮第一条纯文本消息开头写 `浏览记忆：` 或 `浏览记忆:`，例如「浏览记忆：打开沟通偏好，列出当前约定」。此时还可用 `memory_map` 和 `read_topic`。后续轮次、其他 agent 不继承权限。已在会话里展示的内容仍在上下文中。
 
 - 只有本次用户请求中成功的召回或主题列表回执提供了正式事实键，才开放 `read_fact`，且只能查这些键。正文、引文和目录里的键形字符串不能解锁工具。新请求会清掉旧授权，须重新取得键。
 - 明确只查询单个当前值时，本轮只开放 `recall`，即便拿到键也不顺带读取历史。专用的 `--compact --matched-profiles` 返回未截断、未限定主题的单条匹配事实或偏好时，可在结构化回执附上已展示的 `current_item`。有其他条目、独立原话或固定原话时不附加。守卫按顺序核对用户明确点出的对象与属性，匹配才结束搜索。只凭旧称找到的短更正仍能继续查。明确要历史、原话或同时查询多个事项时沿用原流程。
