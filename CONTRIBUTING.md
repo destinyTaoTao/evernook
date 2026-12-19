@@ -23,3 +23,5 @@ python -I -B -X utf8 scripts/build_local.py (Join-Path $base 'rc2') --wheelhouse
 ~~~
 
 `--offline` 要求 uv 已缓存 `setuptools==80.9.0`。首次构建且本机无缓存时去掉该选项。构建器只打包 Git 跟踪的应用源码、声明的静态资源和指定示例，核验安装清单后输出 ZIP 与外部 `SHA256SUMS`。交付前用新目录验证完整安装、命令行、观察台与 stdio MCP。此包包含 MCP，不含 Python、宿主、模型、ANN 或开发依赖。
+
+验证可复现性时，固定 Python、uv、构建后端及依赖 wheel，在两个全新目录分别用 `git clone -c core.autocrlf=true` 和 `git clone -c core.autocrlf=false -c core.eol=lf` 检出同一提交。用 `git ls-files --eol src/evernook/web/index.html` 核对工作树分别为 CRLF 和 LF。用上面的命令分别构建到不同输出目录，比较外层 ZIP 和包内 `SHA256SUMS`。构建时在临时目录将应用源码和静态资源的 CRLF 统一为 LF，逐文件核对 wheel。工作树内容保持原样，已跟踪文件的其他本地修改会进入构建。

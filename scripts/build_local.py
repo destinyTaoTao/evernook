@@ -21,6 +21,7 @@ def digest(path: Path) -> str:
 
 
 def application(out: Path, offline: bool) -> Path:
+    expected: dict[str, bytes] = {}
     with TemporaryDirectory(dir=out) as tmp:
         source = Path(tmp)
         tracked = subprocess.check_output(
@@ -32,7 +33,11 @@ def application(out: Path, offline: bool) -> Path:
             if path.resolve() != path or path.suffix not in {".py", ".toml", ".md", ".html", ".css", ".js", ".sql", ""}:
                 raise ValueError("unexpected_source_file " + item)
             (source / item).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(path, source / item)
+            # A clean Git status can still hide CRLF differences across Windows checkouts.
+            content = path.read_bytes().replace(b"\r\n", b"\n")
+            (source / item).write_bytes(content)
+            if item.startswith("src/evernook/"):
+                expected[item.removeprefix("src/")] = content
         flags = ["--offline"] if offline else []
         # Keep build metadata (including uv's .gitignore) out of the kit.
         built = source / "dist"
@@ -42,9 +47,14 @@ def application(out: Path, offline: bool) -> Path:
         wheel = out / candidate.name
         shutil.copyfile(candidate, wheel)
     with ZipFile(wheel) as archive:
-        for resource in ["schema.sql", "web/index.html", "web/watch.css", "web/watch.js", "web/explorer.js"]:
-            if archive.read("evernook/" + resource) != (ROOT / "src/evernook" / resource).read_bytes():
-                raise ValueError("invalid_resource " + resource)
+        required = {"evernook/" + name for name in
+                    ("schema.sql", "web/index.html", "web/watch.css", "web/watch.js", "web/explorer.js")}
+        packaged = [name for name in archive.namelist() if name.startswith("evernook/")]
+        if not required <= expected.keys() or sorted(packaged) != sorted(expected):
+            raise ValueError("invalid_package_contents")
+        for name, content in expected.items():
+            if archive.read(name) != content:
+                raise ValueError("invalid_resource " + name)
     return wheel
 
 
