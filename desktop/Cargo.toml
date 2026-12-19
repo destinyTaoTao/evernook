@@ -7,7 +7,7 @@ license = "MIT"
 publish = false
 
 [build-dependencies]
-tauri-build = { version = "2.7.4" }
+tauri-build = { version = "2.7.4", features = [] }
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

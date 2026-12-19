@@ -80,6 +80,8 @@ delta = db.call("browse", resource="changes", cursor=start)
 
 ## 多宿主接入
 
+桌面版在“接入助手”生成片段，默认端口 18765。“配对可用”表示本机测试请求已通过，仍需在宿主加载配置。使用默认目录时，片段位于 `%LOCALAPPDATA%\EverNookData\agent-<入口>`，配对后可点“打开配置目录”。安装版直接调用 `core\EverNookCore.exe`，不要给它追加 Python 的 `-I -B -m evernook.cli` 前缀。桌面端只显示本机配置与补投状态，不读取宿主设置文件。选择采集后回到同一配置不能撤销既有授权，停用时先在对应宿主移除钩子、同步和 MCP 配置。
+
 使用离线安装的 **Open-EverNook.cmd** 时，启动窗口选 `2` 即可配对，选 `3` 检查授权。该入口默认端口 18765。也可在安装目录的 PowerShell 7 窗口运行 `& .\venv\Scripts\evernook.exe connect .\memory codex --port 18765`。
 
 以下示例使用已安装 `.[mcp]` 的虚拟环境和已初始化的 `$memoryRoot`。独立的 `serve` 默认使用 8764，其他端口要给 `serve` 和 `connect` 传入相同的 `--port`。下面的命令只把配置片段写入受保护的账本子目录，不会查找或改写宿主配置。

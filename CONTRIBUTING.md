@@ -40,7 +40,22 @@ Pop-Location
 
 最后一项会启动真实内核，验证独占端口、写入、重启重试和退出。默认不带 `--include-ignored` 时只验证无内核的测试。图标来自 `desktop/ui/mark.svg`，可用 Tauri CLI 的 `icon` 在临时目录重新生成后更新桌面图标。
 
+## 构建桌面安装包
+
+在仓库根目录使用安装了 `.[mcp]` 的 CPython 3.14 环境，准备上述编译工具、Git、uv、Node.js 和 npx。安装器与开发工具下载需要网络。以下命令会在全新的外部目录内构建、验收冻结内核，逐项执行 Rust 测试，再用指定版本的 Tauri CLI 生成当前用户安装包。
+
+~~~powershell
+$out = Join-Path $env:LOCALAPPDATA 'EverNook-Build\desktop-0.4.0'
+python -I -B -X utf8 scripts/build_desktop.py $out --with-webview2
+~~~
+
+`packages` 下包含小包、带 WebView2 的离线包和 `SHA256SUMS`。省略 `--with-webview2` 只生成小包。脚本会检查离线组件的微软签名。已缓存构建后端且已有全部依赖 wheel 时，可加 `--offline-core --wheelhouse <目录>`，只影响 Python 构建。工作区的已跟踪修改会参与构建，安装包交付建议使用干净检出。不会安装或上传产物。
+
+发布前在无既有安装的 Windows 测试环境核验非空目录保护、空目录安装、桌面与开始菜单入口、合成手记和宿主配置。用 `scripts/check_desktop.py` 检查安装目录中的 `core\EverNookCore.exe`。覆盖安装和卸载分别在应用运行、仅 MCP 运行、均已退出三种状态下测试。静默卸载的启动进程可能先返回，应同时核对注册信息、文件和进程。重装后用原配置召回先前合成手记。用户说明见[桌面安装与旧版迁移](docs/desktop.md)。
+
 ## 构建 Windows x64 离线包
+
+以下流程生成需自备 Python 的终端 ZIP，与桌面安装包分开。
 
 在固定 NTFS 磁盘上使用标准 CPython 3.14、Git、uv 和独立虚拟环境，从仓库根目录运行。用全新输出目录，避免混入旧包。下载步骤按 SHA-256 核对清单中的 30 个 MCP 运行时依赖。已有这些 wheel 时可复用本机目录。
 
