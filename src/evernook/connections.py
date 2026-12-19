@@ -28,10 +28,17 @@ def _credential(ledger: Ledger, db: sqlite3.Connection, folder: Path, entry: str
     return ledger._pair(db, entry, {scope})
 
 
+def _arguments(*args: str) -> list[str]:
+    # In a frozen build sys.executable is already the CLI, not a Python interpreter.
+    if getattr(sys, "frozen", False):
+        return list(args)
+    return ["-I", "-B", "-m", "evernook.cli", *args]
+
+
 def _config(folder: Path, host: str, port: int) -> dict[str, str]:
     exe = sys.executable
-    args = ["-I", "-B", "-m", "evernook.cli", "mcp", "--compact", "--matched-profiles",
-            "--port", str(port), "--token-file", str(folder / "recall.token")]
+    args = _arguments("mcp", "--compact", "--matched-profiles",
+                      "--port", str(port), "--token-file", str(folder / "recall.token"))
     mcp = {"command": exe, "args": args}
     if host == "codex":
         return {"config.toml": f"[mcp_servers.evernook]\ncommand = {encode(exe)}\nargs = {encode(args)}\n"}
@@ -50,7 +57,7 @@ def _config(folder: Path, host: str, port: int) -> dict[str, str]:
 
 
 def _hooks(folder: Path, host: str) -> dict[str, str]:
-    args = ["-I", "-B", "-m", "evernook.cli", "agent-hook", str(folder)]
+    args = _arguments("agent-hook", str(folder))
     if host == "claude":
         command: dict[str, Any] = {"command": sys.executable, "args": args}
         name, cancel = "settings.json", "StopFailure"
