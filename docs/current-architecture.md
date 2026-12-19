@@ -12,6 +12,7 @@ SQLite 是证据、控制、当前及历史记忆记录的权威来源。库位�
 | service.py / cli.py / mcp_server.py | 认证 RPC、可信维护和只读模型工具 |
 | local.py / desktop.py / watch.py | 终端和桌面共用的无模型本机服务、配对续传和临时只读页面 |
 | desktop/ | Rust 进程管理、Tauri 主窗口与系统托盘、独立只读观察台窗口 |
+| platform/ | Windows 固定 NTFS 与当前用户 DACL，macOS 本地卷、所有者、文件类型、权限和扩展 ACL 检查 |
 | browse.py / catalog.py / changes.py | Web 与宿主共用的分页、详情、按权限的变更游标及缓存失效 |
 | runs.py | 记录每次领取任务的尝试、输入与提交结果，查询时按当前可见性解析链接 |
 

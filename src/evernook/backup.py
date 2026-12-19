@@ -12,7 +12,7 @@ from nacl.secret import SecretBox
 
 from .ledger import DATABASE, Ledger
 from .models import MemoryFailure, bounded_text
-from .platform.paths import external, provision_private_directory
+from .platform.paths import external, private_opener, provision_private_directory
 
 MAGIC = b"EverNook snapshot\x00\x01"
 MAX_BYTES = 128 * 1024 * 1024
@@ -82,7 +82,8 @@ def restore(snapshot: Path, root: Path, passphrase: str) -> Ledger:
     provision_private_directory(root)
     scratch = root / ".restore.sqlite3"
     try:
-        scratch.write_bytes(plain)
+        with open(scratch, "xb", opener=private_opener) as output:
+            output.write(plain)
         with closing(sqlite3.connect(scratch)) as db:
             if (db.execute("PRAGMA application_id").fetchone()[0] != 0x45564E4B
                     or db.execute("PRAGMA user_version").fetchone()[0] != 1

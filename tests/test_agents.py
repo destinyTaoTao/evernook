@@ -258,16 +258,16 @@ class AgentTests(TestCase):
                         self.assertNotIn("TX-961", hidden.content[0].text)
         anyio.run(check)
 
-    def test_generated_windows_command_captures_unicode_stdin_in_powershell(self):
+    def test_generated_command_captures_unicode_stdin_in_native_shell(self):
         folder = Path(self.connect("codex", "--capture", "normal")["profile"])
         hooks = json.loads((folder / "hooks.json").read_bytes())["hooks"]
         for name, payload in [("UserPromptSubmit", {"prompt": self.turn["user"]}),
                               ("Stop", {"last_assistant_message": self.turn["assistant"]})]:
             item = hooks[name][0]["hooks"][0]
             data = {"hook_event_name": name, "session_id": "demo", "turn_id": "test", **payload}
-            run = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                                  item.get("commandWindows", item["command"])],
-                                 input=json.dumps(data, ensure_ascii=False).encode(), cwd=self.temp,
+            command = (["/bin/sh", "-c", item["command"]] if sys.platform == "darwin" else
+                       ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", item["commandWindows"]])
+            run = subprocess.run(command, input=json.dumps(data, ensure_ascii=False).encode(), cwd=self.temp,
                                  capture_output=True, timeout=15)
             self.assertEqual(run.returncode, 0, run.stderr[:160])
             self.assertEqual(json.loads(run.stdout), {})

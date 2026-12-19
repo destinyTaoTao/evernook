@@ -1,8 +1,9 @@
-"""Fixed local Windows/NTFS scope and owner-only runtime directory provisioning."""
+"""Local storage scope and owner-only runtime directory provisioning."""
 from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import os
 from pathlib import Path
 import re
 import stat
@@ -10,12 +11,13 @@ import subprocess
 import sys
 
 from ..models import MemoryFailure
-from .windows_acl import current_user_sid, verify_dacl
 
 
 def external(path: Path) -> Path:
     if not path.is_absolute():
         raise MemoryFailure("absolute_runtime_path_required")
+    if sys.platform == "darwin" and path.is_symlink():
+        raise MemoryFailure("unsafe_runtime_path")
     resolved = path.resolve()
     # Windows may retain this prefix when a SQLite journal vanishes during
     # resolve. Compare the same local DOS namespace; UNC/device paths stay distinct.
@@ -23,6 +25,10 @@ def external(path: Path) -> Path:
         resolved = Path(str(resolved)[4:])
     if resolved.is_relative_to(Path(__file__).resolve().parents[3]):
         raise MemoryFailure("runtime_inside_checkout")
+    if sys.platform == "darwin":
+        from .macos import local_volume
+        local_volume(resolved)
+        return resolved
     if sys.platform != "win32":
         raise MemoryFailure("unsupported_platform")
     kernel = ctypes.windll.kernel32
@@ -36,6 +42,10 @@ def external(path: Path) -> Path:
 
 def provision_private_directory(root: Path) -> None:
     root = external(root)
+    if sys.platform == "darwin":
+        root.mkdir(mode=0o700)
+        verify_private_directory(root)
+        return
     root.mkdir()  # Refuse to overwrite or change permissions on an existing runtime directory.
     directory = ctypes.create_unicode_buffer(wintypes.MAX_PATH)
     if not ctypes.windll.kernel32.GetSystemDirectoryW(directory, len(directory)):
@@ -53,8 +63,25 @@ def provision_private_directory(root: Path) -> None:
         raise MemoryFailure("runtime_permissions_unavailable") from None
 
 
+def private_opener(path: str, flags: int) -> int:
+    """Restrict new files at creation, independent of the process umask."""
+    return os.open(path, flags, 0o600)
+
+
+def prepare_database(path: Path, *, existing_ok: bool = False) -> Path:
+    """On macOS SQLite journals inherit the initial database file's mode."""
+    if sys.platform == "darwin":
+        try:
+            path.touch(mode=0o600, exist_ok=False)
+        except FileExistsError:
+            if not existing_ok:
+                raise
+        verify_private_directory(path.parent, extra_files=(path,))
+    return path
+
+
 def verify_private_directory(root: Path, *, extra_files: tuple[Path, ...] = ()) -> None:
-    """Inspect fresh DACLs before loading secrets; never repair existing grants."""
+    """Inspect fresh permissions before loading secrets; never repair existing grants."""
     journals = (root / "evernook.sqlite3-wal", root / "evernook.sqlite3-shm")
     paths = [root, *(root / name for name in ("evernook.sqlite3",)),
              *journals]
@@ -65,6 +92,11 @@ def verify_private_directory(root: Path, *, extra_files: tuple[Path, ...] = ()) 
         if resolved not in paths:
             paths.append(resolved)
 
+    if sys.platform == "darwin":
+        from .macos import verify
+        verify(root, [*paths, root / "evernook.sqlite3-journal"])
+        return
+    from .windows_acl import current_user_sid, verify_dacl
     try:
         sid = current_user_sid()
         for attempt in range(3):

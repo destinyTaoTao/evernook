@@ -15,7 +15,7 @@ from nacl.secret import SecretBox
 
 from .ledger import LIMIT
 from .models import MemoryFailure, bounded_text, encode, identifier
-from .platform.paths import external, verify_private_directory
+from .platform.paths import external, prepare_database, verify_private_directory
 from .safety import credential_signal
 from .service import Client
 
@@ -59,7 +59,8 @@ class Agent:
     def _queue(self) -> Iterator[sqlite3.Connection]:
         if not self.writer:
             raise MemoryFailure("capture_not_enabled")
-        with closing(sqlite3.connect(self.path, timeout=2)) as db, db:
+        path = prepare_database(self.path, existing_ok=True)
+        with closing(sqlite3.connect(path, timeout=2)) as db, db:
             db.execute("PRAGMA secure_delete=ON")
             db.execute("""CREATE TABLE IF NOT EXISTS turns(
                         id TEXT PRIMARY KEY, body BLOB NOT NULL, ready INTEGER NOT NULL, staged INTEGER NOT NULL)""")

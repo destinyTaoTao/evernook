@@ -3,13 +3,14 @@
 import json
 from pathlib import Path
 import re
+import shlex
 import sqlite3
 import sys
 from typing import Any
 
 from .ledger import Ledger
 from .models import MemoryFailure, encode
-from .platform.paths import provision_private_directory, verify_private_directory
+from .platform.paths import private_opener, provision_private_directory, verify_private_directory
 
 
 def _credential(ledger: Ledger, db: sqlite3.Connection, folder: Path, entry: str, scope: str) -> str | None:
@@ -64,11 +65,14 @@ def _hooks(folder: Path, host: str) -> dict[str, str]:
     elif host == "codex":
         # Codex runs a shell command. No payload or credential is interpolated.
         words = [sys.executable, *args]
-        if any(re.search(r'["$%!`\r\n]', word) for word in words):
-            raise MemoryFailure("unsupported_hook_path")
-        line = " ".join('"' + word.replace("\\", "/") + '"' for word in words)
-        # PowerShell needs its call operator for an executable in quotes.
-        command = {"command": line, "commandWindows": "& " + line}
+        if sys.platform == "darwin":
+            command = {"command": shlex.join(words)}
+        else:
+            if any(re.search(r'["$%!`\r\n]', word) for word in words):
+                raise MemoryFailure("unsupported_hook_path")
+            line = " ".join('"' + word.replace("\\", "/") + '"' for word in words)
+            # PowerShell needs its call operator for an executable in quotes.
+            command = {"command": line, "commandWindows": "& " + line}
         name, cancel = "hooks.json", "Interrupt"
     else:
         return {}
@@ -123,6 +127,6 @@ def connect(ledger: Ledger, host: str, name: str | None, port: int, capture: str
         for key, body in files.items():
             path = folder / key
             if not path.exists():
-                with path.open("x", encoding="utf-8") as output:
+                with open(path, "x", encoding="utf-8", opener=private_opener) as output:
                     output.write(body)
     return {**profile, "profile": str(folder), "capture": capture or "off", "files": list(snippets)}
