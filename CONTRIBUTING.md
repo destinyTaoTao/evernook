@@ -73,7 +73,20 @@ MACOSX_DEPLOYMENT_TARGET=14.0 python -I -B -X utf8 scripts/build_desktop.py "$wo
 
 构建器为本机验证使用 ad hoc 签名，保留内核框架的符号链接。它只读挂载生成的磁盘映像，核对应用标识、最低系统版本、架构与签名完整性，并再次从映像中运行内核验收。仅在隔离的测试机上追加 `python -I -B -X utf8 scripts/check_dmg.py "$work"/build/packages/*.dmg --launch`，检查桌面启动、临时配对与退出。此项需要图形会话和空闲的 18765 端口。
 
-仓库的 [Apple Silicon 手动检查](.github/workflows/check-apple-silicon.yml) 在 GitHub 的 macOS 运行器执行上述流程并检查桌面启动。只处理合成数据，不使用发布证书或上传产物。正式外部分发还需要 Developer ID 签名、公证及隔离下载后的安装测试。
+仓库的 [Apple Silicon 手动检查](.github/workflows/check-apple-silicon.yml) 在 GitHub 的 macOS 运行器执行上述流程并检查桌面启动。只处理合成数据，默认不上传产物。正式外部分发还需要 Developer ID 签名、公证及隔离下载后的安装测试。
+
+### 可选取回同一份 DMG
+
+在已安装项目的本机环境生成一次性接收目录，只把输出的公钥填入手动运行的 `recipient` 字段。私钥仅保存在指定目录。运行成功后，下载该次运行的 `apple-silicon-sealed` 并解压到仓库外。上传内容只有加密后的映像，保留一天。以下示例使用 PowerShell。
+
+~~~powershell
+$receiver = Join-Path $env:LOCALAPPDATA 'EverNook-Build\receiver-0.4.0'
+python -I -B -X utf8 scripts/dmg_transfer.py prepare $receiver
+# 从相应提交的构建日志核对原始 DMG 的 SHA-256，再执行接收
+python -I -B -X utf8 scripts/dmg_transfer.py receive $receiver <密文绝对路径> <原始DMG的SHA256> <新的DMG绝对路径>
+~~~
+
+必须使用全新的接收目录，且父目录已存在。请保管好目录中的 `recipient.key`，不要把私钥填入工作流或提交仓库。接收脚本在解封并比对摘要后才写入新文件。加密仅限制谁能读取，不能证明发布者身份。
 
 ## 构建 Windows x64 离线包
 
