@@ -11,7 +11,7 @@ use std::{
     sync::Mutex,
 };
 use tauri::{
-    AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    AppHandle, Emitter, Manager, RunEvent, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
     WindowEvent,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -101,6 +101,13 @@ fn show_main(app: &AppHandle) {
         let _ = window.show();
         let _ = window.set_focus();
     }
+}
+
+fn request_quit(app: &AppHandle) {
+    // The draft lives only in the owner window. Ask it to finish any pending
+    // operation and confirm discarding text before requesting a programmatic exit.
+    show_main(app);
+    let _ = app.emit_to("main", "request-quit", ());
 }
 
 fn viewer(app: &AppHandle, url: Url) -> Result<(), Failure> {
@@ -229,7 +236,7 @@ fn main() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => show_main(app),
-                    "quit" => app.exit(0),
+                    "quit" => request_quit(app),
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -268,6 +275,12 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("EverNook desktop failed to start");
     app.run(|handle, event| match event {
+        RunEvent::ExitRequested {
+            api, code: None, ..
+        } if handle.get_webview_window("main").is_some() => {
+            api.prevent_exit();
+            request_quit(handle);
+        }
         RunEvent::Exit => {
             if let Ok(mut slot) = handle.state::<Service>().0.lock() {
                 slot.take();
