@@ -24,6 +24,22 @@ python -I -B -X utf8 scripts/check_desktop.py (Join-Path $build 'dist\EverNookCo
 
 验收在临时目录创建合成账本，通过真实的生成配置运行 Claude 钩子和只读 MCP。Windows 子进程的 PATH 仅包含系统目录。该测试未启动真实 Claude 或使用付费模型，也不覆盖安装器和平台签名。
 
+## 验证 Rust 桌面端
+
+Windows 需要 Rust 的 x64 MSVC 工具链、Visual Studio C++ Build Tools 和 WebView2。桌面界面使用本地静态资源，不需要前端开发服务器。以下命令接上一步，`$build` 必须位于仓库外。
+
+~~~powershell
+$env:EVERNOOK_TEST_CORE = Join-Path $build 'dist\EverNookCore\EverNookCore.exe'
+$env:CARGO_TARGET_DIR = Join-Path $build 'rust'
+Push-Location desktop
+cargo fmt --check
+cargo clippy --release --locked --features custom-protocol --all-targets -- -D warnings
+cargo test --release --locked --features custom-protocol -- --include-ignored
+Pop-Location
+~~~
+
+最后一项会启动真实内核，验证独占端口、写入、重启重试和退出。默认不带 `--include-ignored` 时只验证无内核的测试。图标来自 `desktop/ui/mark.svg`，可用 Tauri CLI 的 `icon` 在临时目录重新生成后更新桌面图标。
+
 ## 构建 Windows x64 离线包
 
 在固定 NTFS 磁盘上使用标准 CPython 3.14、Git、uv 和独立虚拟环境，从仓库根目录运行。用全新输出目录，避免混入旧包。下载步骤按 SHA-256 核对清单中的 30 个 MCP 运行时依赖。已有这些 wheel 时可复用本机目录。

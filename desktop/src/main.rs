@@ -1,0 +1,310 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
+mod core;
+
+use crate::core::{Core, Failure, viewer_url};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Mutex,
+};
+use tauri::{
+    AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    WindowEvent,
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    webview::NewWindowResponse,
+};
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Host {
+    Codex,
+    Claude,
+    Opencode,
+    Dsh,
+    Generic,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+enum Action {
+    Start,
+    Ping,
+    Viewer,
+    Quit,
+    Open {
+        host: Option<Host>,
+    },
+    Profiles,
+    Flush,
+    Connect {
+        host: Host,
+        capture: String,
+    },
+    Note {
+        id: String,
+        text: String,
+        privacy: String,
+    },
+}
+
+#[derive(Default)]
+struct Service(Mutex<Option<Core>>);
+
+fn owner_page(url: &Url) -> bool {
+    matches!(
+        (url.scheme(), url.host_str()),
+        ("http", Some("tauri.localhost")) | ("tauri", Some("localhost"))
+    ) && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.path(), "/" | "/index.html")
+        && url.query().is_none()
+}
+
+fn paths(app: &AppHandle) -> Result<(PathBuf, PathBuf), Failure> {
+    let resources = app.path().resource_dir().map_err(|_| "missing_core")?;
+    let binary = resources
+        .join("core")
+        .join(format!("EverNookCore{}", std::env::consts::EXE_SUFFIX));
+    let mut args = std::env::args_os().skip(1);
+    let root = if args.next().as_deref() == Some(std::ffi::OsStr::new("--data-dir")) {
+        let path = PathBuf::from(args.next().ok_or("invalid_directory")?);
+        if !path.is_absolute() || path.is_symlink() || path.file_name().is_none() {
+            return Err("invalid_directory");
+        }
+        let parent = path
+            .parent()
+            .ok_or("invalid_directory")?
+            .canonicalize()
+            .map_err(|_| "invalid_directory")?;
+        if parent.starts_with(resources.canonicalize().map_err(|_| "missing_core")?) {
+            return Err("invalid_directory");
+        }
+        path
+    } else {
+        app.path()
+            .local_data_dir()
+            .map_err(|_| "invalid_directory")?
+            .join("EverNookData")
+    };
+    Ok((binary, root))
+}
+
+fn show_main(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn viewer(app: &AppHandle, url: Url) -> Result<(), Failure> {
+    if let Some(window) = app.get_webview_window("viewer") {
+        let _ = window.unminimize();
+        return window.set_focus().map_err(|_| "window_failed");
+    }
+    let origin = url.origin();
+    WebviewWindowBuilder::new(app, "viewer", WebviewUrl::External(url))
+        .title("记忆观察台 · 忆栖")
+        .inner_size(1150., 800.)
+        .min_inner_size(640., 500.)
+        .incognito(true)
+        .disable_drag_drop_handler()
+        .on_navigation(move |url| {
+            url.origin() == origin && url.path() == "/" && url.query().is_none()
+        })
+        .on_new_window(|_, _| NewWindowResponse::Deny)
+        .build()
+        .map_err(|_| "window_failed")?;
+    Ok(())
+}
+
+fn reveal(root: &Path, host: Option<&Host>) -> Result<(), Failure> {
+    let folder = match host {
+        None => root.to_owned(),
+        Some(host) => {
+            let name = serde_json::to_value(host).map_err(|_| "invalid_request")?;
+            root.join(format!("agent-{}", name.as_str().ok_or("invalid_request")?))
+        }
+    };
+    if !folder.is_dir()
+        || folder.is_symlink()
+        || !folder
+            .canonicalize()
+            .map_err(|_| "folder_unavailable")?
+            .starts_with(root.canonicalize().map_err(|_| "folder_unavailable")?)
+    {
+        return Err("folder_unavailable");
+    }
+    #[cfg(target_os = "windows")]
+    let opener = PathBuf::from(std::env::var_os("SystemRoot").ok_or("folder_unavailable")?)
+        .join("explorer.exe");
+    #[cfg(target_os = "macos")]
+    let opener = Path::new("/usr/bin/open");
+    let mut child = Command::new(opener)
+        .arg(folder)
+        .spawn()
+        .map_err(|_| "folder_unavailable")?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+fn execute(app: &AppHandle, action: Action) -> Result<Value, Failure> {
+    let service = app.state::<Service>();
+    let mut slot = service.0.lock().map_err(|_| "core_stopped")?;
+    if matches!(action, Action::Start) && slot.is_none() {
+        let (binary, root) = paths(app)?;
+        *slot = Some(Core::start(&binary, &root, 18765)?);
+    }
+    let core = slot.as_mut().ok_or("core_stopped")?;
+    let request = match action {
+        Action::Start | Action::Ping | Action::Viewer | Action::Open { .. } => json!({"op":"ping"}),
+        _ => serde_json::to_value(&action).map_err(|_| "invalid_request")?,
+    };
+    let reply = match core.call(request) {
+        Ok(reply) => reply,
+        Err(error) => {
+            slot.take();
+            drop(slot);
+            if let Some(window) = app.get_webview_window("viewer") {
+                let _ = window.destroy();
+            }
+            return Err(error);
+        }
+    };
+    match action {
+        Action::Start => Ok(json!({"root":core.ready.root, "port":core.ready.port,
+                                   "version":env!("CARGO_PKG_VERSION")})),
+        Action::Viewer => {
+            let url = viewer_url(&core.ready.viewer)?;
+            drop(slot);
+            viewer(app, url)?;
+            Ok(json!({}))
+        }
+        Action::Open { host } => {
+            reveal(Path::new(&core.ready.root), host.as_ref())?;
+            Ok(json!({}))
+        }
+        _ => Ok(reply),
+    }
+}
+
+#[tauri::command]
+async fn manage(window: WebviewWindow, action: Action) -> Result<Value, Failure> {
+    if window.label() != "main" || !owner_page(&window.url().map_err(|_| "forbidden")?) {
+        return Err("forbidden");
+    }
+    let app = window.app_handle().clone();
+    if matches!(action, Action::Quit) {
+        app.exit(0);
+        return Ok(json!({}));
+    }
+    tauri::async_runtime::spawn_blocking(move || execute(&app, action))
+        .await
+        .map_err(|_| "core_stopped")?
+}
+
+fn main() {
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            show_main(app)
+        }))
+        .manage(Service::default())
+        .invoke_handler(tauri::generate_handler![manage])
+        .setup(|app| {
+            let show = MenuItem::with_id(app, "show", "打开忆栖", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "退出忆栖", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &quit])?;
+            TrayIconBuilder::new()
+                .icon(app.default_window_icon().ok_or("missing icon")?.clone())
+                .tooltip("忆栖 EverNook")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => show_main(app),
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if matches!(
+                        event,
+                        TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        }
+                    ) {
+                        show_main(tray.app_handle());
+                    }
+                })
+                .build(app)?;
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                .title("忆栖 · EverNook")
+                .inner_size(1000., 700.)
+                .min_inner_size(670., 530.)
+                .center()
+                .disable_drag_drop_handler()
+                .incognito(true)
+                .on_navigation(owner_page)
+                .on_new_window(|_, _| NewWindowResponse::Deny)
+                .build()?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main"
+                && let WindowEvent::CloseRequested { api, .. } = event
+                && window.hide().is_ok()
+            {
+                api.prevent_close();
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("EverNook desktop failed to start");
+    app.run(|handle, event| match event {
+        RunEvent::Exit => {
+            if let Ok(mut slot) = handle.state::<Service>().0.lock() {
+                slot.take();
+            }
+        }
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => show_main(handle),
+        _ => {}
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_local_main_window_can_issue_owner_commands() {
+        for raw in [
+            "http://127.0.0.1:20021/",
+            "https://tauri.localhost.example.invalid/",
+            "http://tauri.localhost:1234/",
+            "tauri://localhost/other",
+            "file:///test.html",
+        ] {
+            assert!(!owner_page(&tauri::Url::parse(raw).unwrap()));
+        }
+        assert!(owner_page(
+            &tauri::Url::parse("http://tauri.localhost/").unwrap()
+        ));
+        assert!(owner_page(
+            &tauri::Url::parse("tauri://localhost/index.html").unwrap()
+        ));
+        for body in [
+            r#"{"op":"shell","command":"help"}"#,
+            r#"{"op":"open","path":"C:/"}"#,
+            r#"{"op":"connect","host":"../","capture":"normal"}"#,
+        ] {
+            assert!(serde_json::from_str::<Action>(body).is_err());
+        }
+    }
+}
