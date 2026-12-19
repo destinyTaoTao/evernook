@@ -86,6 +86,37 @@ class CatalogTests(TestCase):
         self.assertEqual(self.read("memories", since=item["created_at"], until=item["created_at"])["total"], 1)
         self.assertEqual(self.read("distribution")["total"], 62)
 
+    def test_memory_search_keeps_version_privacy_origin_and_cursor_filters(self):
+        phrase = "竹影 AB-108"
+        long = "画卷。" * 232 + phrase
+        ref = self.source("before")
+        old = self.publish(Draft("fact", "pass", "旧：" + phrase, (ref,)))
+        self.publish(Draft("fact", "pass", "已经换成云门。", (self.source("after"),), action="change", target=old))
+        source = self.source("independent", long)
+        first = self.publish(Draft("episode", "display", long, (source,)))
+        second = self.publish(Draft("episode", "ticket", phrase, (self.source("ticket"),)))
+        private = self.publish(Draft("episode", "private", phrase, (self.source("secret", level=Privacy.PRIVATE),)))
+        waiting = self.memory.propose(Draft("fact", "new", phrase, (ref,)))
+        args = dict(search="竹影 Ab-108", entry="demo", limit=1)
+        page = self.read("memories", **args)
+        self.assertEqual(page["total"], 2)
+        self.assertEqual(page["items"][0]["id"], second)
+        tail = self.read("memories", **args, cursor=page["next_cursor"])
+        self.assertIsNone(tail["next_cursor"])
+        item, = tail["items"]
+        self.assertEqual(item["id"], first)
+        self.assertIn(phrase, item["text"])
+        self.assertEqual(item["match_start"], long.index(phrase))
+        self.assertEqual(item["match_end"], len(long))
+        self.assertEqual(self.read("memories", state="pending", **args)["items"][0]["id"], waiting)
+        self.assertEqual(self.read("memories", kind="fact", state="historical", **args)["items"][0]["id"], old)
+        self.assertEqual(self.read("memories", branch="elsewhere", **args)["total"], 0)
+        self.assertEqual(self.read("memories", 1, **args)["items"][0]["id"], private)
+        self.ledger.hide(ref.id)
+        self.assertEqual(self.read("memories", state="all", **args)["total"], 2)
+        self.ledger.hide(source.id)
+        self.assertEqual(self.read("memories", state="all", **args)["total"], 1)
+
     def test_basis_vs_citations_and_approval_provenance(self):
         ref = self.source("citation")
         basis = self.source("input", "时间背景", branch="background")

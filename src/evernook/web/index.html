@@ -12,11 +12,23 @@
       <button type="button" id="overview-tab" aria-controls="overview" aria-pressed="true">系统概览</button>
       <button type="button" id="records-tab" aria-controls="records" aria-pressed="false">记忆与原话</button>
     </nav>
-    <div class="signal" id="signal" role="status">连接中</div>
+    <div class="reading-status">
+      <div class="signal" id="signal" role="status">连接中</div>
+      <span id="sync">每 3 秒刷新</span>
+    </div>
   </div></header>
   <main>
-    <div class="intro"><div><h1>记忆观察台</h1><p id="overview-date"></p></div>
-      <div class="scope"><span id="scope">本机只读 · Normal</span><span id="sync">每 3 秒刷新</span></div>
+    <div class="intro">
+      <div><h1>记忆观察台</h1><p><span id="overview-date"></span><span id="scope">本机只读 · Normal</span></p></div>
+      <form id="quick-search" role="search" autocomplete="off" aria-label="快速查找">
+        <select id="quick-resource" aria-label="搜索范围">
+          <option value="evidence">原话</option><option value="memories">全部记忆</option>
+        </select>
+        <input id="quick-text" type="search" aria-label="搜索关键词" placeholder="输入关键词或编号" maxlength="120">
+        <kbd aria-hidden="true">/</kbd>
+        <button type="submit" aria-label="搜索"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24"
+          stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round"><circle cx="10" cy="10" r="6.8"/><path d="m15 15 6 6"/></svg></button>
+      </form>
     </div>
     <div id="overview">
       <section class="pulse" aria-label="系统近况">
@@ -24,19 +36,26 @@
         <button type="button" id="pending-open" disabled><span>待确认记忆</span><strong id="pending-count">—</strong><small>查看提案</small></button>
         <button type="button" id="runs-open" aria-controls="jobs" disabled><span>沉淀运行</span><strong id="queue-state">—</strong><small id="queue-hint">查看任务状态</small></button>
       </section>
-      <div class="charts">
-        <section class="panel"><div class="section-head"><h2>原话采集趋势</h2><span class="limit" id="week-total"></span></div>
+      <div class="capture">
+        <section class="panel intake" aria-labelledby="entries-title">
+          <div class="section-head"><h2 id="entries-title">采集入口 <span class="limit" id="entry-total"></span></h2>
+            <button type="button" class="record-link" id="all-sessions">全部会话</button></div>
+          <p class="section-note">按最后接收时间排序，仅统计可见原话</p>
+          <div id="entries"></div>
+        </section>
+        <section class="panel activity"><div class="section-head"><h2>原话采集趋势</h2><span class="limit" id="week-total"></span></div>
           <p class="section-note">最近 7 天 · 选择日期查看原话</p><div id="activity"></div></section>
-        <section class="panel ops"><div class="section-head"><h2 id="jobs-heading" tabindex="-1">沉淀任务</h2></div><div id="jobs"></div></section>
       </div>
       <div class="columns">
+        <section class="panel ops"><div class="section-head"><h2 id="jobs-heading" tabindex="-1">沉淀任务</h2></div><div id="jobs"></div></section>
         <section class="panel"><div class="section-head"><h2>当前记忆构成</h2><span class="limit" id="distribution-total"></span></div>
           <p class="section-note">按类别查看生效记忆</p><div id="distribution"></div></section>
-        <section class="panel"><div class="section-head"><h2>近期采纳</h2></div>
-          <p class="section-note">展开核对采纳时间和引用原话</p><div id="reviews"></div></section>
       </div>
+      <div class="archive" hidden>
+        <section class="panel"><div class="section-head"><h2>近期采纳</h2></div>
+          <p class="section-note">选择一条记忆，核对采纳时间和引用原话</p><div id="reviews"></div></section>
       <section class="trace" aria-labelledby="trace-heading">
-        <div class="trace-head"><div><h2 id="trace-heading">沉淀溯源</h2><p>对照一条已采纳的记忆与它引用的原话。</p></div>
+        <div class="trace-head"><h2 id="trace-heading">沉淀溯源</h2>
           <div class="pager" role="group" aria-label="选择沉淀">
             <button type="button" id="trace-prev" aria-label="上一条沉淀" disabled>‹</button>
             <span id="trace-index" aria-live="polite"></span>
@@ -45,26 +64,31 @@
         </div>
         <div id="trace-body"></div>
       </section>
+      </div>
     </div>
     <section class="panel" id="records" hidden aria-labelledby="catalog-heading">
       <div class="section-head catalog-head"><h2 id="catalog-heading" tabindex="-1">记忆</h2>
         <button type="button" id="catalog-back">返回概览</button></div>
-      <form id="catalog-form">
+      <form id="catalog-form" autocomplete="off">
         <label>浏览<select id="resource"><option value="memories">记忆</option><option value="evidence">原话</option><option value="sessions">会话</option><option value="runs" hidden>沉淀运行</option></select></label>
+        <label id="search-label">正文关键词<input id="search" type="search" maxlength="120" placeholder="关键词或完整编号"></label>
         <label id="kind-label">类别<select id="filter"><option value="">全部类别</option></select></label>
         <label id="state-label">状态<select id="state"><option value="current">当前生效</option><option value="adopted">历次采纳</option><option value="historical">历史版本</option><option value="pending">待确认</option><option value="rejected">已拒绝</option><option value="all">全部状态</option></select></label>
-        <details id="extra-filters"><summary>更多筛选</summary><div class="extra-fields">
+        <button type="submit">查询</button>
+        <button type="button" id="catalog-reset">清空筛选</button>
+        <details id="extra-filters"><summary>来源与日期</summary><div class="extra-fields">
         <label class="where">入口<input id="entry" placeholder="全部入口" maxlength="160"></label>
         <label class="where">会话<input id="session" placeholder="全部会话" maxlength="160"></label>
         <label class="where">分支<input id="branch" placeholder="全部分支" maxlength="160"></label>
+        <label class="where" id="day-label">接收日<input id="day" type="date"></label>
         <label class="where">起始时间<input id="since" type="datetime-local" step="1"></label>
         <label class="where">截止时间<input id="until" type="datetime-local" step="1"></label>
         </div></details>
-        <button type="submit">查询</button>
       </form>
       <p id="catalog-info" class="section-note" role="status"></p>
       <div id="catalog-results"></div>
-      <button type="button" id="catalog-next" hidden>下一页</button>
+      <div class="catalog-pages"><button type="button" id="catalog-prev" hidden>上一页</button>
+        <button type="button" id="catalog-next" hidden>下一页</button></div>
     </section>
   </main>
 </body></html>

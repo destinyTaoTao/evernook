@@ -10,13 +10,13 @@ from typing import Any
 from .citations import CONTROLS, LITERAL, PRIOR_JOIN, SOURCE_VISIBLE, catalog_supports
 from .memory import ACTION_KINDS, KINDS, USER_CONFLICT, Memory, _explicit_action
 from .memory import NO_RECEIPTS as NO_RECEIPTS
-from .models import MemoryFailure, encode, timestamp
+from .models import MemoryFailure, bounded_text, encode, timestamp
 
 PAGE = {"limit", "cursor"}
 SCOPE = {"entry", "session", "branch", "since", "until"}
 ARGS = {
-    "sessions": PAGE | SCOPE, "evidence": PAGE | SCOPE, "evidence_detail": {"id"},
-    "memories": PAGE | SCOPE | {"state", "kind"}, "memory_detail": {"id"},
+    "sessions": PAGE | SCOPE, "evidence": PAGE | SCOPE | {"search"}, "evidence_detail": {"id"},
+    "memories": PAGE | SCOPE | {"state", "kind", "search"}, "memory_detail": {"id"},
     "fact_dependencies": PAGE | {"id"}, "distribution": SCOPE | {"kind"}, "fact_versions": PAGE | {"slot"}, "related": PAGE | {"id"},
 }
 STATES = {"all", "current", "historical", "adopted", "pending", "rejected"}
@@ -61,6 +61,14 @@ def _origin(args: dict[str, Any]) -> tuple[list[str], list[str]]:
     return [f"e.{key}=?" for key in keys], [args[key] for key in keys]
 
 
+def _hit(item: dict[str, Any], body: str, position: int, search: str) -> None:
+    """SQLite instr is 1-based. Expose absolute Unicode offsets like evidence refs."""
+    start = position - 1
+    left = max(0, min(start - (600 - len(search)) // 2, len(body) - 600))
+    item.update(text=body[left:left + 600], clipped=len(body) > 600, text_start=left, text_length=len(body),
+                match_start=start, match_end=start + len(search))
+
+
 def _evidence(db: sqlite3.Connection, ceiling: int, resource: str, args: dict[str, Any]) -> dict[str, Any]:
     origin, ids = _origin(args)
     times, dates = _scope(args, time="e.recorded")
@@ -83,8 +91,15 @@ def _evidence(db: sqlite3.Connection, ceiling: int, resource: str, args: dict[st
         boundary = "(entry,session,branch)>(?,?,?)"
         keys = ("entry", "session", "branch")
     else:
-        projection = f"""SELECT {EV_FIELDS},substr(e.body,1,600) AS text,length(e.body)>600 AS clipped
-                         FROM evidence e WHERE {where}"""
+        if "search" in args:
+            # Match literal text, including '%' and '_'. Use the same SQLite
+            # expression for filtering and locating the first hit.
+            projection = f"""SELECT * FROM (SELECT {EV_FIELDS},e.body AS text,
+                instr(lower(e.body),lower(?)) AS position FROM evidence e WHERE {where}) WHERE position>0"""
+            params.insert(0, args["search"])
+        else:
+            projection = f"""SELECT {EV_FIELDS},substr(e.body,1,600) AS text,length(e.body)>600 AS clipped
+                             FROM evidence e WHERE {where}"""
         order = "recorded_at DESC,id DESC"
         boundary = "(recorded_at,id)<(?,?)"
         keys = ("recorded_at", "id")
@@ -94,7 +109,11 @@ def _evidence(db: sqlite3.Connection, ceiling: int, resource: str, args: dict[st
         statement += " WHERE " + boundary
         params.extend(cursor)
     rows = db.execute(statement + " ORDER BY " + order + " LIMIT ?", [*params, limit + 1]).fetchall()
-    return {"total": total, "items": [dict(r) for r in rows[:limit]],
+    items = [dict(r) for r in rows[:limit]]
+    if "search" in args:
+        for item in items:
+            _hit(item, item["text"], item.pop("position"), args["search"])
+    return {"total": total, "items": items,
             "next_cursor": _pack(tuple(rows[limit-1][key] for key in keys)) if len(rows) > limit else None}
 
 
@@ -294,6 +313,13 @@ def _memories(db: sqlite3.Connection, ceiling: int, resource: str, args: dict[st
     state = args.get("state", "all" if resource in {"related", "fact_versions"} else "current")
     conditions = [_SOURCE_VISIBLE, _ACTION_VISIBLE]
     params: list[Any] = []
+    hit = ""
+    if "search" in args:
+        # The CTE reserves ?1 and ?2 for the reader and the clock.
+        position = "instr(lower(m.body),lower(?3))"
+        conditions.append(position + ">0")
+        params.append(args["search"])
+        hit = f",{position} AS position"
     if state in {"adopted", "historical"}:
         conditions.append("m.state IN ('active','archived')")
     elif state == "current":
@@ -345,12 +371,14 @@ def _memories(db: sqlite3.Connection, ceiling: int, resource: str, args: dict[st
     if resource == "related":
         # ?1 and ?2 always carry the ceiling and time. The CASE appears before scope's anonymous parameters.
         values.insert(2, args["id"])
-    projection = f" SELECT m.*,({_STATUS}) AS status,{relation} AS relation"
+    projection = f" SELECT m.*,({_STATUS}) AS status,{relation} AS relation{hit}"
     rows = db.execute(ctes + projection + scope + " ORDER BY m.known DESC,m.id DESC LIMIT ?",
                       [*values, limit + 1]).fetchall()
     items = []
     for row in rows[:limit]:
         item = _memory_item(row, row["status"])
+        if "search" in args:
+            _hit(item, row["body"], row["position"], args["search"])
         if resource == "related":
             item["relation"] = row["relation"]
         items.append(item)
@@ -363,6 +391,8 @@ def query(db: sqlite3.Connection, ceiling: int, resource: str, **args: Any) -> d
         raise MemoryFailure("invalid_privacy")
     if not isinstance(resource, str) or resource not in ARGS or args.keys() - ARGS[resource]:
         raise MemoryFailure("invalid_arguments")
+    if "search" in args and len(bounded_text(args["search"], 480)) > 120:
+        raise MemoryFailure("invalid_text")
     for field in {"entry", "session", "branch", "id", "slot"} & args.keys():
         if not isinstance(args[field], str) or not args[field].isascii() or not 1 <= len(args[field]) <= 160:
             raise MemoryFailure("invalid_identifier")

@@ -34,6 +34,7 @@ function byline(row) {
 function showRecords(records) {
   lookup("records").hidden = !records;
   lookup("overview").hidden = records;
+  lookup("quick-search").hidden = records;
   lookup("records-tab").setAttribute("aria-pressed", String(records));
   lookup("overview-tab").setAttribute("aria-pressed", String(!records));
   if (records) return explorer.refresh();
@@ -42,8 +43,24 @@ function showRecords(records) {
 
 lookup("overview-tab").addEventListener("click", () => showRecords(false));
 lookup("records-tab").addEventListener("click", () => {
-  if (lookup("records").hidden) explorer.open({resource:"memories"});
+  if (lookup("records").hidden) explorer.open({resource:data?.distribution.total ? "memories" : "evidence"});
 });
+lookup("quick-search").addEventListener("submit", event => {
+  event.preventDefault();
+  const resource = lookup("quick-resource").value;
+  const search = lookup("quick-text").value.trim();
+  explorer.open({resource, ...(search && {search}), ...(resource === "memories" && {state:"all"})});
+});
+document.addEventListener("keydown", event => {
+  if (event.key !== "/" || event.isComposing || event.altKey || event.metaKey || event.ctrlKey ||
+      event.target.closest("input,select,textarea,[contenteditable]")) return;
+  const input = lookup(lookup("records").hidden ? "quick-text" : "search");
+  if (input.closest("[hidden]")) return;
+  event.preventDefault();
+  input.focus();
+  input.select();
+});
+lookup("all-sessions").addEventListener("click", () => explorer.open({resource:"sessions"}));
 lookup("today-open").addEventListener("click", () => explorer.open({resource:"evidence",day:data.activity.at(-1).day}));
 lookup("pending-open").addEventListener("click", () => explorer.open({resource:"memories",state:"pending"}));
 lookup("runs-open").addEventListener("click", () => {
@@ -73,10 +90,39 @@ function drawActivity(days) {
     day.title = row.day + "，" + row.count + " 条原话";
     day.setAttribute("aria-label", day.title);
     day.dataset.day = row.day;
-    day.append(node("strong", String(row.count)), plot, node("span", row.day.slice(5).replace("-", "/")));
+    day.append(node("strong", String(row.count)), plot, node("span", row === today ? "今天" : row.day.slice(5).replace("-", "/")));
     week.append(day);
   }
   lookup("activity").replaceChildren(week);
+}
+
+function drawEntries(rows, total) {
+  const target = lookup("entries");
+  lookup("entry-total").textContent = total > rows.length ? "最近 " + rows.length + " / " + total : String(total);
+  if (!rows.length) {
+    target.replaceChildren(node("h3","第一条原话会出现在这里"),
+      node("p","在已开启采集的入口完成一轮 Normal 对话，即可按入口或关键词查找。只读 MCP 不会写入对话。","section-note"));
+    return;
+  }
+  const table = node("table",null,"sources");
+  const header = table.createTHead().insertRow();
+  for (const label of ["入口","会话","原话","最后接收"]) header.append(node("th",label));
+  const body = table.createTBody();
+  for (const item of rows) {
+    const row = body.insertRow();
+    const button = explorer.link(item.entry, {resource:"evidence", entry:item.entry});
+    button.setAttribute("aria-label", "查看 " + item.entry + " 的原话");
+    row.insertCell().append(button);
+    row.insertCell().textContent = item.sessions;
+    row.insertCell().textContent = item.count;
+    const time = node("time", new Date(item.last_at).toLocaleString("zh-CN", {
+      month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit", hour12:false
+    }));
+    time.dateTime = item.last_at;
+    time.title = date(item.last_at);
+    row.insertCell().append(time);
+  }
+  target.replaceChildren(table);
 }
 
 function drawDistribution(distribution) {
@@ -95,7 +141,8 @@ function drawDistribution(distribution) {
     fragment.append(button);
   }
   lookup("distribution-total").textContent = "共 " + distribution.total + " 条";
-  if (!counts.size) fragment.append(node("p", "暂无生效记忆。", "empty"));
+  if (!counts.size) fragment.append(node("p", "还没有生效记忆。", "empty"),
+    node("p","无需等待沉淀，采集后即可搜索原话。","section-note"), explorer.link("浏览原话", {resource:"evidence"}));
   lookup("distribution").replaceChildren(fragment);
 }
 
@@ -103,7 +150,8 @@ function appendQuotes(container, sources) {
   for (const source of sources) {
     const quote = node("blockquote", source.quote + (source.clipped ? "…" : ""));
     quote.append(node("div", byline(source), "meta"));
-    if (source.id) quote.append(explorer.link("查看原话", {resource:"evidence_detail", id:source.id}));
+    if (source.id) quote.append(explorer.link("查看原话", {resource:"evidence_detail", id:source.id},
+      {start:source.start, end:source.end}));
     container.append(quote);
   }
 }
@@ -129,10 +177,13 @@ function drawTrace(rows) {
   joint.setAttribute("aria-hidden", "true");
   link.append(joint, node("span", row.confirmed ? "人工确认" : "自动采纳"));
   const output = node("div", null, "trace-output");
-  output.append(node("h3", "沉淀结果 / " + (kinds[row.kind] || row.kind)), node("p", row.text),
+  output.append(node("h3", (kinds[row.kind] || row.kind) + " · " + (row.state === "current" ? "当前生效" : "历史版本")), node("p", row.text),
     node("div", "采纳于 " + date(row.decided), "meta"), explorer.link("查看记忆详情", {resource:"memory_detail",id:row.id}));
   flow.append(input, link, output);
   target.replaceChildren(flow);
+  for (const button of lookup("reviews").children) {
+    button.setAttribute("aria-pressed", String(button.dataset.id === traceId));
+  }
 }
 
 function stepTrace(delta) {
@@ -151,31 +202,32 @@ lookup("trace-prev").addEventListener("click", () => stepTrace(-1));
 lookup("trace-next").addEventListener("click", () => stepTrace(1));
 
 function drawReviews(rows) {
-  drawTrace(rows);
   const target = lookup("reviews");
-  const opened = new Set(Array.from(target.querySelectorAll("details[open]"), el => el.dataset.id));
-  const focused = document.activeElement.closest("#reviews details")?.dataset.id;
+  const focused = document.activeElement.closest("#reviews button")?.dataset.id;
   const fragment = document.createDocumentFragment();
   for (const row of rows) {
-    const details = node("details", null, "review");
-    details.dataset.id = row.id;
-    details.open = opened.has(row.id);
-    const summary = node("summary");
-    summary.append(node("span", kinds[row.kind], "type"), document.createTextNode(row.text));
-    details.append(summary, node("span", "生成于 " + date(row.created) + " · " + (row.confirmed ? "经确认采纳" : "自动采纳") +
-      "于 " + date(row.decided), "meta"));
-    appendQuotes(details, row.sources);
-    details.append(explorer.link("查看记忆详情", {resource:"memory_detail",id:row.id}));
-    fragment.append(details);
+    const button = node("button", null, "review");
+    button.type = "button";
+    button.dataset.id = row.id;
+    button.setAttribute("aria-controls", "trace-body");
+    button.append(node("span", kinds[row.kind], "type"), node("span", row.text, "review-body"));
+    if (row.state !== "current") button.append(node("span","历史","archived"));
+    button.addEventListener("click", () => {
+      traceId = row.id;
+      drawTrace(rows);
+      if (window.matchMedia("(max-width: 960px)").matches) lookup("trace-heading").scrollIntoView({block:"start"});
+    });
+    fragment.append(button);
   }
-  if (!rows.length) fragment.append(node("p", "尚无可展示的已采纳沉淀。", "empty"));
   target.replaceChildren(fragment);
-  if (focused) Array.from(target.children).find(el => el.dataset.id === focused)?.querySelector("summary")?.focus({preventScroll:true});
+  document.querySelector(".archive").hidden = rows.length === 0;
+  drawTrace(rows);
+  if (focused) Array.from(target.children).find(el => el.dataset.id === focused)?.focus({preventScroll:true});
 }
 
 function drawJobs(diagnostics, at) {
   const target = lookup("jobs");
-  lookup("scope").textContent = diagnostics ? "Normal 内容 · 全库任务诊断" : "本机只读 · Normal";
+  lookup("scope").textContent = diagnostics ? "Normal 只读 · 全库任务统计" : "Normal 只读";
   lookup("resource").querySelector('[value="runs"]').hidden = !diagnostics;
   lookup("runs-open").disabled = !diagnostics;
   if (!diagnostics) {
@@ -221,7 +273,7 @@ function drawJobs(diagnostics, at) {
     history.append(row);
   }
   if (diagnostics.recent.length) target.append(history);
-  else target.append(node("p", "尚无任务执行结果。", "empty"));
+  else target.append(node("p", jobs.queued ? "队列中有待处理内容。后台模型未运行时，原话仍可查询。" : "尚无任务执行结果。", "empty"));
   target.append(explorer.link("查看逐次运行记录", {resource:"runs"}));
 }
 
@@ -238,7 +290,9 @@ function clearData(message) {
   lookup("resource").querySelector('[value="runs"]').hidden = true;
   lookup("scope").textContent = "本机只读";
   lookup("queue-hint").textContent = "查看任务状态";
-  for (const id of ["overview-date","week-total","activity", "distribution", "distribution-total", "reviews", "jobs", "trace-body", "trace-index"]) lookup(id).replaceChildren();
+  document.querySelector(".archive").hidden = true;
+  for (const id of ["overview-date","week-total","activity","entry-total","entries","distribution",
+    "distribution-total","reviews","jobs","trace-body","trace-index"]) lookup(id).replaceChildren();
 }
 
 async function refresh() {
@@ -262,12 +316,14 @@ async function refresh() {
     lookup("pending-open").disabled = false;
     if (JSON.stringify(previous?.distribution) !== JSON.stringify(next.distribution)) drawDistribution(next.distribution);
     if (JSON.stringify(previous?.activity) !== JSON.stringify(next.activity)) drawActivity(next.activity);
+    if (previous?.entry_total !== next.entry_total || JSON.stringify(previous?.entries) !== JSON.stringify(next.entries))
+      drawEntries(next.entries, next.entry_total);
     if (JSON.stringify(previous?.reviews) !== JSON.stringify(next.reviews)) drawReviews(next.reviews);
     if (!previous || previous.dream_at !== next.dream_at || JSON.stringify(previous.diagnostics) !== JSON.stringify(next.diagnostics))
       drawJobs(next.diagnostics, next.dream_at);
     if (!lookup("records").hidden) await explorer.refresh(next.checkpoint);
     if (request !== generation) return;
-    lookup("signal").textContent = "实时更新";
+    lookup("signal").textContent = "观察台已连接";
     lookup("signal").classList.add("live");
     lookup("sync").textContent = "同步于 " + new Date().toLocaleTimeString("zh-CN", {hour12:false});
   } catch {

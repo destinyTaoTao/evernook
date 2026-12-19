@@ -40,6 +40,36 @@ class BrowseHostTests(TestCase):
         finally:
             conn.close()
 
+    def test_literal_search_projects_the_same_long_hit_over_web_and_rpc(self):
+        before = "一页📚" * 250
+        hit = "图纸_A%Xe-9"
+        text = before + hit + "。<b>只作文本</b>" + "样例" * 220
+        wanted = self.ledger.capture(self.writer, Event("one", "hit", "user", text))
+        self.ledger.capture(self.writer, Event("one", "near", "user", "图纸.BA2Xe-9"))
+        self.ledger.capture(self.writer, Event("one", "private", "user", text, privacy=Privacy.PRIVATE))
+        self.ledger.capture(self.writer, Event("two", "other", "user", text))
+        args = dict(resource="evidence", search="图纸_a%xE-9", session="one", entry="source",
+                    day=datetime.now().astimezone().date().isoformat())
+        status, page = self.post(args)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.reader.call("browse", **args), page)
+        self.assertEqual(page["total"], 1)
+        row, = page["items"]
+        self.assertEqual(row["id"], wanted)
+        self.assertTrue(row["clipped"])
+        self.assertLessEqual(len(row["text"]), 600)
+        self.assertIn(hit, row["text"])
+        self.assertEqual(row["text"], text[row["text_start"]:row["text_start"] + len(row["text"])])
+        self.assertEqual((row["match_start"], row["match_end"]), (len(before), len(before) + len(hit)))
+        self.assertNotIn("search", page)
+        self.ledger.hide(wanted)
+        self.assertEqual(self.post(args)[1]["items"], [])
+        self.assertEqual(self.reader.call("browse", **args)["total"], 0)
+        for invalid in (" ", "\0", "字" * 121, None, True, ["A"], "\udfff"):
+            self.assertEqual(self.post({**args, "search": invalid})[0], 400)
+        self.assertEqual(self.post(dict(resource="sessions", search="x"))[0], 400)
+        self.assertEqual(self.post(dict(resource="evidence", search="' OR 1=1 --"))[1]["total"], 0)
+
     def test_two_consumers_first_page_then_replay_interleaved_insert_and_withdrawal(self):
         ids = [self.ledger.capture(self.writer, Event("one", str(i), "user", f"fixture {i}")) for i in range(45)]
         self.ledger.capture(self.writer, Event("two", "private", "user", "private text", privacy=Privacy.PRIVATE))

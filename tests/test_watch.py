@@ -60,6 +60,34 @@ class WatchTests(TestCase):
         self.assertFalse(after["memories"])
         self.assertEqual([r["text"] for r in after["evidence"]], [first.quote])
 
+    def test_overview_lists_only_sources_that_delivered_visible_dialogue(self):
+        second = self.ledger.pair("agent-two", {"capture"})
+        other = self.ledger.pair("private-only", {"capture"})
+        self.ledger.capture(other, Event("p", "one", "user", "私有", privacy=Privacy.PRIVATE))
+        self.assertEqual(snapshot(self.ledger, previews=False)["entries"], [])
+        first = self.ledger.capture(self.writer, Event("one", "first", "user", "展览安排"))
+        self.ledger.capture(self.writer, Event("one", "second", "assistant", "已收到"))
+        self.ledger.capture(self.writer, Event("two", "same", "user", "另一份展品"))
+        Memory(self.ledger).owner_decide(Memory(self.ledger).propose(Draft(
+            "fact", "exhibit", "有展览安排", (EvidenceRef(first, 0, 4, "展览安排"),))), accept=True)
+        latest = self.ledger.capture(second, Event("test", "reply", "assistant", "合成材料"))
+        view = snapshot(self.ledger, previews=False)
+        self.assertEqual(view["entry_total"], 2)
+        self.assertEqual([(e["entry"], e["count"], e["sessions"]) for e in view["entries"]],
+                         [("agent-two", 1, 1), ("fixture", 3, 2)])
+        self.assertNotIn("private-only", str(view))
+        self.assertNotIn("合成材料", str(view))
+        self.assertNotIn("@owner", str(view))
+        self.ledger.hide(latest)
+        self.assertEqual(snapshot(self.ledger, previews=False)["entry_total"], 1)
+        for n in range(9):
+            token = self.ledger.pair(f"agent-{n}", {"capture"})
+            self.ledger.capture(token, Event("test", "one", "user", "合成批次"))
+        view = snapshot(self.ledger, previews=False)
+        self.assertEqual(view["entry_total"], 10)
+        self.assertEqual(len(view["entries"]), 6)
+        self.assertEqual(view["entries"][0]["entry"], "agent-8")
+
     def test_overview_pending_count_follows_visibility_and_schedule_is_privileged(self):
         memory = Memory(self.ledger)
         for privacy in (Privacy.NORMAL, Privacy.PRIVATE):
@@ -76,6 +104,24 @@ class WatchTests(TestCase):
             dream_schedule.set_time(self.ledger, at, datetime.now().astimezone())
             self.assertEqual(snapshot(self.ledger, jobs=True)["dream_at"], at)
             self.assertNotIn("dream_at", snapshot(self.ledger))
+
+    def test_viewer_uses_browser_reachable_dynamic_port_and_retries_busy_bind(self):
+        import errno
+        from http.server import ThreadingHTTPServer
+        attempts = []
+
+        def bind(address, handler):
+            attempts.append(address)
+            if len(attempts) == 1:
+                raise OSError(errno.EADDRINUSE, "port busy")
+            return ThreadingHTTPServer(address, handler)
+
+        with patch("evernook.watch._ViewerHTTPServer", side_effect=bind):
+            with viewer_server(self.ledger, "fixture") as server:
+                self.assertEqual(server.server_address[0], "127.0.0.1")
+                self.assertTrue(49152 <= server.server_port <= 65535)
+        self.assertGreaterEqual(len(attempts), 2)
+        self.assertTrue(all(49152 <= port <= 65535 for _, port in attempts))
 
     def test_only_local_authenticated_reader_gets_snapshot(self):
         with viewer_server(self.ledger, "fixture-access") as server:
@@ -142,6 +188,14 @@ class WatchTests(TestCase):
         view = snapshot(self.ledger)
         self.assertTrue(next(row for row in view["reviews"] if row["kind"] == "fact")["confirmed"])
         self.assertEqual(sum(row["count"] for row in view["activity"]), 1)
+        self.assertEqual({row["state"] for row in view["reviews"]}, {"current"})
+        update = "展台改到北门。"
+        new = self.ledger.capture(self.writer, Event("show", "new", "user", update))
+        current = worker.memory.propose(Draft("fact", "gate", update, (EvidenceRef(new, 0, len(update), update),),
+                                              action="change", target=pending))
+        worker.memory.owner_decide(current, accept=True)
+        self.assertEqual(next(row["state"] for row in snapshot(self.ledger)["reviews"]
+                              if row["id"] == pending), "historical")
         self.ledger.hide(key)
         self.assertFalse(snapshot(self.ledger)["reviews"])
 

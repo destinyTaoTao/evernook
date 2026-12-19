@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime, time, timedelta
 from collections.abc import Callable
+import errno
 from hmac import compare_digest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
@@ -13,7 +14,7 @@ import webbrowser
 
 from .browse import browse
 from . import dream_schedule
-from .catalog import query, readable_memory
+from .catalog import DIALOGUE, _classifier, query, readable_memory
 from .changes import checkpoint
 from .ledger import Ledger
 from .memory import Memory
@@ -22,7 +23,7 @@ from .models import MemoryFailure, encode, timestamp
 
 
 def _quotes(db: sqlite3.Connection, memory_id: str) -> list[dict[str, Any]]:
-    refs = db.execute("""SELECT e.id,e.entry,e.role,e.occurred,
+    refs = db.execute("""SELECT e.id,e.entry,e.role,e.occurred,r.start,r.end,
                          substr(e.body,r.start+1,min(360,r.end-r.start)) AS quote,
                          (r.end-r.start)>360 AS clipped
                          FROM refs r JOIN evidence e ON e.id=r.evidence
@@ -43,7 +44,15 @@ def _activity(db: sqlite3.Connection, now: str) -> list[dict[str, Any]]:
 
 
 def _totals(db: sqlite3.Connection, distribution: Callable[[sqlite3.Connection], dict[str, Any]] | None = None) -> dict[str, Any]:
-    return {"distribution": distribution(db) if distribution else query(db, 0, "distribution"),
+    # Count only visible conversations, never paired identities or token activity.
+    rows = db.execute(f"""SELECT entry, sum(messages) AS count, count(*) AS sessions,
+                         max(last_at) AS last_at, count(*) OVER () AS total
+                         FROM (SELECT e.entry, count(*) AS messages, max(e.recorded) AS last_at
+                               FROM evidence e WHERE {DIALOGUE} GROUP BY e.entry,e.session,e.branch)
+                         GROUP BY entry ORDER BY last_at DESC,entry LIMIT 6""", (0,)).fetchall()
+    entries = [{field: row[field] for field in ("entry", "count", "sessions", "last_at")} for row in rows]
+    return {"entries": entries, "entry_total": rows[0]["total"] if rows else 0,
+            "distribution": distribution(db) if distribution else query(db, 0, "distribution"),
             "pending_total": query(db, 0, "memories", state="pending", limit=1)["total"]}
 
 
@@ -73,14 +82,15 @@ def snapshot(ledger: Ledger, *, jobs: bool = False, previews: bool = True,
 
         # Model-produced drafts have a persisted input basis. Owner edits and direct proposals do not.
         reviews = []
+        classify = _classifier(db, 0)
         candidates = db.execute("""SELECT m.* FROM memories m WHERE m.state='active' AND m.privacy=0
                                    AND EXISTS (SELECT 1 FROM memory_basis b WHERE b.memory=m.id)
-                                   ORDER BY m.seq DESC LIMIT 60""")
+                                   ORDER BY m.decided DESC,m.seq DESC LIMIT 60""")
         for row in candidates:
             if readable_memory(db, 0, row["id"]) is not None:
                 reviews.append({"id": row["id"], "kind": row["kind"], "text": row["body"],
                                 "created": row["known"], "decided": row["decided"], "confirmed": bool(row["approval"]),
-                                "sources": _quotes(db, row["id"])})
+                                "state": classify(row), "sources": _quotes(db, row["id"])})
                 if len(reviews) == 10:
                     break
         if previews:
@@ -107,6 +117,11 @@ def snapshot(ledger: Ledger, *, jobs: bool = False, previews: bool = True,
 ASSETS = {"/": ("index.html", "text/html"), "/watch.js": ("watch.js", "text/javascript"),
           "/explorer.js": ("explorer.js", "text/javascript"),
           "/watch.css": ("watch.css", "text/css")}
+
+
+class _ViewerHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = False
+    allow_reuse_port = False
 
 
 def viewer_server(ledger: Ledger, access: str, *, jobs: bool = False) -> ThreadingHTTPServer:
@@ -203,7 +218,15 @@ def viewer_server(ledger: Ledger, access: str, *, jobs: bool = False) -> Threadi
             except (OSError, sqlite3.Error):
                 self._send(503)
 
-    return ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    # A custom Windows ephemeral range can assign ports such as 2049
+    # which browsers refuse. Bind directly, without a check-then-use gap.
+    for _ in range(16):
+        try:
+            return _ViewerHTTPServer(("127.0.0.1", 49152 + secrets.randbelow(16384)), Handler)
+        except OSError as error:
+            if error.errno not in {errno.EADDRINUSE, errno.EACCES}:
+                raise
+    raise MemoryFailure("viewer_unavailable")
 
 
 def watch(ledger: Ledger, *, jobs: bool = False) -> None:
