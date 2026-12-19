@@ -9,6 +9,7 @@ EverNook 服务在固定环回地址上运行。每个宿主使用独立令牌�
 | op | 参数 | 权限 |
 | --- | --- | --- |
 | capture | session、source、role、text。可选 occurred_at、branch、privacy、stream、receipt_details。确认事件额外指定 proposal 与 approve | capture |
+| capture.turn | session、turn、user、assistant，可选 branch、privacy（0 或 1）、queued_at（带时区的首次入队时刻）。原子保存一轮并返回 ids 和 created | capture |
 | capture.receipt | session、source，可选 branch。只查当前配对来源的已保存 ID | capture |
 | stream.append | session、source、part、text。可选 carry、final、branch | capture |
 | stream.read | session、source，可选 branch | capture |
@@ -77,7 +78,57 @@ delta = db.call("browse", resource="changes", cursor=start)
 3. 将本地修改、待重建标记与 `next_cursor` 一起持久化，重启后从该游标继续。重建期间仍从已处理游标补读，避免跳过并发写入。恢复到新账本或更换隐私范围后，旧游标会返回 `invalid_cursor`；丢弃旧副本并重新初扫。失去浏览权限应停止展示缓存。
 4. 运行历史用独立的 `runs` 查询同步。重新上线先倒序翻到已处理的最大运行 ID，合并新尝试，再按 `run_id` 复查 `finalized=false` 的尝试。即使状态已显示 `interrupted`，结果时间为空仍表示尚无提交结果，租约失效的工作进程可能稍后提交完成或被替代。即使没有新增记忆，失败结果仍可从这里查到；若缓存了运行的输入或产出链接，应在记忆失效时重新核对。历史开始时间见 `recorded_since`，旧版只保存的最后结果不会被推算成逐次记录。
 
-### dsh Headless 文本试用
+## 多宿主接入
+
+安装带 `[mcp]` 的版本，在可信 PowerShell 7 中准备一个已初始化的 `$memoryRoot`。服务端口默认 8764，其他端口要给 `serve` 和 `connect` 传入相同的 `--port`。下面的命令只把配置片段写入受保护的账本子目录，不会查找或改写宿主配置。
+
+~~~powershell
+$read = evernook connect $memoryRoot codex | ConvertFrom-Json
+evernook agent-status $read.profile
+$read.files
+~~~
+
+把所需片段合并到**专用试用配置**。避免在项目仓库里提交含本机路径的配置。MCP 只提供 `recall`、`memory_map`、`read_topic`、`read_fact` 四个读取工具，沿用出机过滤、匹配画像与轮内来源编号。宿主可能向其模型发送 Normal 召回结果。已有宿主若具备本机文件权限，仍能以当前系统用户的权限访问文件，须自行限制其文件和命令工具。
+
+| 入口 | 只读片段 | 主动启用问答采集后 |
+| --- | --- | --- |
+| `codex` | [Codex MCP](https://developers.openai.com/codex/mcp/) 的 `config.toml` | 将 `hooks.json` 合入专用 Codex 配置目录，在 `/hooks` 逐条核对命令与路径。新建或修改的钩子通过[宿主审查](https://developers.openai.com/codex/hooks/)后才运行 |
+| `claude` | [Claude Code MCP](https://code.claude.com/docs/en/mcp) 的 `.mcp.json`，可用 `--mcp-config` 指定 | 用 `--settings` 指定生成的 `settings.json`，或按[钩子文档](https://code.claude.com/docs/en/hooks)合入可信试用配置 |
+| `opencode` | [OpenCode 2](https://opencode.ai/docs/mcp-servers/) 的 `opencode.json`，使用 `mcp.servers`。冷启动后等几秒再运行 `opencode mcp list`，检查 `evernook connected` | 由集成方在完成一轮后调用 `agent-submit` |
+| `dsh` | `dsh web --patch <dsh.json 的完整路径>` | 使用 `agent-sync` 仅同步选定的一份 dsh v4 日志 |
+| `generic` | 提供 `mcpServers` 格式的 `mcp.json`，也可摘取 `command` 和 `args` 用于任意 stdio MCP 客户端 | 由集成方提交完整问答 |
+
+### 自选采集范围
+
+默认关闭。只对允许保存的工作区或会话加载采集钩子。`--name` 指定独立入口，使用小写英文字母、数字、下划线和连字符，首字符为字母或数字，最多 48 个字符。重用配置时会核对宿主、端口、身份、权限、片段内容与隐私范围，已有采集设置会保留。要切换范围，先停用旧片段，换新名字配对。
+
+~~~powershell
+$c = evernook connect $memoryRoot claude --name sketch --capture normal | ConvertFrom-Json
+evernook agent-status $c.profile
+$local = evernook connect $memoryRoot dsh --name journal --capture private | ConvertFrom-Json
+evernook agent-sync $local.profile $log
+~~~
+
+`$log` 要指向已经检查过的单一日志。首次从文件头同步，此后可用 `--follow`，格式和重放语义见下方 [dsh 同步](#持续采集一个-dsh-web-会话)。`normal` 允许按出机规则召回。`private` 只能以有权读取 Private 的本机身份查看，普通 Web 和 MCP 均不展示。此选择只约束 EverNook，宿主本身的对话仍按其模型和存储设置流转。
+
+Codex 和 Claude Code 分别用 `session_id + turn_id`、`session_id + prompt_id` 关联 `UserPromptSubmit` 和 `Stop`。只取用户的 `prompt` 与最后一条 `last_assistant_message`。不会打开 transcript，也不采集工具事件、隐藏推理或带 `agent_id` 的子任务。中断、空回答、缺少稳定 ID 或检测到凭证信号时无法生成完整问答。附件及工具输出如果已被宿主写入这两个文本字段，采集器无法再区分。凭证检测只能覆盖有限格式，不要在敏感会话中启用采集。
+
+其他宿主通过 UTF-8 标准输入提交完整问答，字段只能是以下四个。每段正文最多 64 KiB。保持 session、turn 和正文稳定，重试后按 `created` 和 `ids` 判断结果。
+
+~~~powershell
+$g = evernook connect $memoryRoot generic --name desk --capture normal | ConvertFrom-Json
+'{"session":"demo","turn":"1","user":"记下样品编号 JM-735。","assistant":"已经记下。"}' |
+    evernook agent-submit $g.profile
+evernook agent-status $g.profile
+evernook agent-flush $g.profile
+~~~
+
+- `agent-status` 只检查本机服务授权和发件箱。`recall=ok` 仍要在宿主核对 MCP 是否已加载。`writer=off` 表示未启用采集。诊断不输出令牌或正文。
+- `pending` 表示等待答复的问题。下次钩子运行时清理已超过 24 小时的未完成问题。`ready` 表示待发整轮，收到 `turn_queued:service_unavailable` 后恢复服务再运行 `agent-flush`。重启后也可补投，已完成轮次不会因超时被清理。两类合计最多 256 条，队满时拒绝新增。
+- 发件箱正文用采集配对派生的密钥加密，凭据和密文同处当前用户受保护目录。请勿分享或提交目录。轮换凭据前应先清空待发记录。`invalid_outbox` 表示有密文验证失败，保留异常项并继续发送其他可验证记录。`source_conflict` 和 `source_deleted` 计入终止项，不会覆盖、复活或无限重试。
+- 停用时先在宿主卸载对应的采集钩子或停止主动提交，关闭同步进程。需要撤销访问时，用 `pair` 分别为 `<入口>` 和 `<入口>.recall` 更换配对，原片段凭据随即失效。保管新凭据，避免向模型提供令牌。`connect` 遇到 `pairing_conflict` 或 `agent_profile_conflict` 时拒绝覆盖，可在排查后另取新名字。
+
+## dsh Headless 文本试用
 
 已在 Windows 的 dsh 0.2.2-rc.5 验证。准备本机服务和具备 capture、recall 的专用配对令牌。dsh-turn 启动临时的 dsh 配置和工作目录，给每轮注入脱敏的记忆候选；工具执行由宿主 guard 拒绝。原问题和答复保存成功后才返回文本。相同 session、turn、问题重投返回原答复。dsh-turn 使用整个答复的持久化回执。
 

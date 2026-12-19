@@ -25,6 +25,18 @@ from .vector import VectorSearch
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="evernook")
     commands = parser.add_subparsers(dest="command", required=True)
+    connect = commands.add_parser("connect", help="Prepare an isolated host profile and configuration snippets")
+    connect.add_argument("root", type=Path)
+    connect.add_argument("host", choices=("codex", "claude", "opencode", "dsh", "generic"))
+    connect.add_argument("--port", type=int, default=8764)
+    connect.add_argument("--capture", choices=("normal", "private"), help="Opt into storing completed text turns")
+    connect.add_argument("--name", help="Optional distinct entry for another host or workspace")
+    for operation in ("agent-hook", "agent-status", "agent-submit", "agent-flush", "agent-sync"):
+        cmd = commands.add_parser(operation)
+        cmd.add_argument("profile", type=Path)
+        if operation == "agent-sync":
+            cmd.add_argument("log", type=Path, help="One explicitly selected dsh v4 session log")
+            cmd.add_argument("--follow", action="store_true")
     for name in ("init", "pair", "review", "inbox", "vault-init", "vault-reveal", "hide", "purge", "export", "import",
                  "run-jobs", "backfill-long", "ann-rebuild", "status", "backup", "restore", "serve", "watch"):
         sub = commands.add_parser(name)
@@ -129,6 +141,27 @@ def _inbox(memory: Memory) -> dict[str, int]:
 
 def _run(args: argparse.Namespace) -> Any:
     command = args.command
+    if command in ("agent-hook", "agent-status", "agent-submit", "agent-flush", "agent-sync"):
+        from .agent_capture import Agent
+        agent = Agent(args.profile.absolute())
+        if command == "agent-status":
+            return agent.status()
+        if command == "agent-flush":
+            return agent.flush()
+        if command == "agent-sync":
+            from .dsh_sync import sync_session
+            if agent.host != "dsh":
+                raise MemoryFailure("unsupported_hook")
+            if not agent.writer:
+                raise MemoryFailure("capture_not_enabled")
+            return sync_session(agent.writer, args.log, Privacy[agent.capture.upper()], follow=args.follow)
+        raw = sys.stdin.buffer.read(524289)
+        if len(raw) > 524288:
+            raise MemoryFailure("invalid_request")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise MemoryFailure("invalid_request")
+        return agent.hook(data) if command == "agent-hook" else agent.submit(data)
     if command == "dsh-sync":
         from .dsh_sync import sync_session
         return sync_session(Client(args.port, _token()), args.log, Privacy[args.privacy.upper()], follow=args.follow,
@@ -172,6 +205,9 @@ def _run(args: argparse.Namespace) -> Any:
         serve(root, args.port, args.models)
         return None
     ledger = Ledger(root)
+    if command == "connect":
+        from .connections import connect
+        return connect(ledger, args.host, args.name, args.port, args.capture)
     if command == "watch":
         from .watch import watch
         watch(ledger, jobs=args.jobs)

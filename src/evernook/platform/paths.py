@@ -84,7 +84,7 @@ def verify_private_directory(root: Path, *, extra_files: tuple[Path, ...] = ()) 
                     verify_dacl(path, sid, protected=path == root)
                 except FileNotFoundError as error:
                     # SQLite removed a journal after lstat. Recheck the whole set.
-                    if path in journals and error.winerror == 2 and attempt < 2:
+                    if (path in journals or path.name == "outbox.sqlite3-journal") and error.winerror == 2 and attempt < 2:
                         break
                     raise
             else:

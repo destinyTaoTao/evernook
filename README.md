@@ -69,6 +69,10 @@ evernook run-dream $memoryRoot --models .\models.json
 
 在可信终端运行 evernook backup <账本目录> <快照文件>，按提示输入独立快照口令。使用 evernook restore <全新账本目录> <快照文件> 恢复并重新配对宿主。恢复点以备份时刻为准，之后的撤回和删除需要重新核对。保险库仍用原保险库口令打开，ANN 文件可在恢复后重建。单个快照上限为 128 MiB。
 
+## 接入其他宿主
+
+安装 `.[mcp]` 后，用 `evernook connect $memoryRoot codex` 生成独立的只读配置。也可选 `claude`、`opencode`、`dsh` 或 `generic`。工具只生成片段，不会改动宿主设置。需要保存问答时，为选定的试用入口加 `--capture normal` 或 `--capture private`。[配置、诊断与断线续传](docs/hosts.md#多宿主接入)
+
 ## dsh 试用入口
 
 追问「集合地点改动以前在哪里」时，宿主可先找到集合地点的事实键，再调用 `read_fact(previous=true)` 查询该版本生效前的有效安排，无需用户给出改动日期。错误陈述经更正后按更正后的时间线查询。

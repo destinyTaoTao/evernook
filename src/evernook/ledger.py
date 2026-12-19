@@ -95,6 +95,10 @@ class Ledger:
             db.close()
 
     def pair(self, entry: str, scopes: set[str]) -> str:
+        with self.transaction(write=True) as db:
+            return self._pair(db, entry, scopes)
+
+    def _pair(self, db: sqlite3.Connection, entry: str, scopes: set[str]) -> str:
         identifier(entry)
         if not scopes or not scopes <= SCOPES:
             raise MemoryFailure("invalid_scopes")
@@ -109,10 +113,9 @@ class Ledger:
         if scopes == {"private_confirm"}:
             scopes = {"confirm", "private_confirm"}
         token = secrets.token_urlsafe(32)
-        with self.transaction(write=True) as db:
-            db.execute("INSERT INTO clients VALUES (?,?,?,?) ON CONFLICT(entry) DO UPDATE SET "
-                       "token_hash=excluded.token_hash, scopes=excluded.scopes, rpc_key=excluded.rpc_key",
-                       (self._token_hash(token), entry, encode(sorted(scopes)), shared_key(token)))
+        db.execute("INSERT INTO clients VALUES (?,?,?,?) ON CONFLICT(entry) DO UPDATE SET "
+                   "token_hash=excluded.token_hash, scopes=excluded.scopes, rpc_key=excluded.rpc_key",
+                   (self._token_hash(token), entry, encode(sorted(scopes)), shared_key(token)))
         return token
 
     @staticmethod
@@ -136,6 +139,31 @@ class Ledger:
 
     def capture_result(self, token: str, event: Event) -> tuple[str, bool, bool]:
         """Return the ID, whether this write inserted it, and its visible Normal status."""
+        with self.transaction(write=True) as db:
+            entry, _ = self.authorize(db, token, "capture")
+            return self._capture(db, token, entry, event)
+
+    def capture_turn(self, token: str, *, session: str, turn: str, user: str, assistant: str,
+                     privacy: int = 0, branch: str = "main", queued_at: str | None = None) -> dict[str, Any]:
+        """Commit both sides of a completed host turn or neither. No tool or approval events."""
+        if type(privacy) is not int or privacy not in (0, 1):
+            raise MemoryFailure("invalid_privacy")
+        key = hashlib.sha256(identifier(turn).encode()).hexdigest()
+        events = [Event(session, f"turn.{key}.{role}", role, bounded_text(text, LIMIT),
+                        privacy=Privacy(privacy), branch=branch)
+                  for role, text in (("user", user), ("assistant", assistant))]
+        if any(credential_signal(event.text) for event in events):
+            raise MemoryFailure("sensitive_turn")
+        with self.transaction(write=True) as db:
+            entry, _ = self.authorize(db, token, "capture")
+            results = [self._capture(db, token, entry, event, queued_at=queued_at,
+                                     idle=False if event.role == "assistant" else None) for event in events]
+            if results[0][1] != results[1][1]:
+                raise MemoryFailure("source_conflict")
+        return {"ids": {"user": results[0][0], "assistant": results[1][0]}, "created": results[0][1]}
+
+    def _capture(self, db: sqlite3.Connection, token: str, entry: str, event: Event, *,
+                 queued_at: str | None = None, idle: bool | None = True) -> tuple[str, bool, bool]:
         identifier(event.session)
         identifier(event.branch)
         identifier(event.source)
@@ -150,45 +178,48 @@ class Ledger:
                 raise MemoryFailure("invalid_confirmation")
         elif event.approve is not None:
             raise MemoryFailure("invalid_confirmation")
-        with self.transaction(write=True) as db:
-            entry, _ = self.authorize(db, token, "capture")
-            source = (entry, event.session, event.branch, event.source)
-            if db.execute("SELECT 1 FROM purged_sources WHERE entry=? AND session=? AND branch=? AND source=?", source).fetchone():
-                raise MemoryFailure("source_deleted")
-            details = {**asdict(event), "occurred_at": occurred, "privacy": int(privacy)}
-            if privacy == Privacy.SECRET:
-                # The ledger stores a token verifier, never the key used to test guesses for a secret receipt.
-                fingerprint = hmac.digest(token.encode(), b"evernook secret receipt\0" + encode(details).encode(), "sha256")
-            else:
-                fingerprint = self._fingerprint(db, details)
-            earlier = db.execute("SELECT id,fingerprint,hidden FROM evidence WHERE entry=? AND session=? AND branch=? AND source=?",
-                                 source).fetchone()
-            if earlier:
-                if not hmac.compare_digest(earlier["fingerprint"], fingerprint):
-                    raise MemoryFailure("source_conflict")
-                return str(earlier["id"]), False, privacy == Privacy.NORMAL and not earlier["hidden"]
-            chunks = db.execute("SELECT body,finished FROM stream_chunks WHERE entry=? AND session=? AND branch=? "
-                                "AND source=? ORDER BY part", source).fetchall()
-            if chunks or event.stream:
-                if (not event.stream or not chunks or not chunks[-1]["finished"] or privacy != Privacy.NORMAL
-                        or event.role != "assistant" or "".join(row["body"] for row in chunks) != text):
-                    raise MemoryFailure("stream_conflict")
-            event_id, now = uuid4().hex, timestamp()
-            db.execute("INSERT INTO evidence VALUES (?,?,?,?,?,?,?,?,?,?,?,0)",
-                       (event_id, *source, event.role, occurred or now, now, int(privacy),
-                        None if privacy == Privacy.SECRET else text, fingerprint))
-            if privacy == Privacy.SECRET:
-                from .vault import seal
-                seal(db, event_id, text)
-            elif event.proposal is not None:
-                db.execute("INSERT INTO approval_intents VALUES (?,?,?)",
-                           (event_id, event.proposal, int(bool(event.approve))))
-            else:
-                if local_at is not None:
-                    db.execute("INSERT INTO evidence_clock VALUES (?,?)", (event_id, local_at))
-                db.execute("INSERT INTO original_search VALUES (?,?)", (event_id, index_terms(text)))
+        source = (entry, event.session, event.branch, event.source)
+        if db.execute("SELECT 1 FROM purged_sources WHERE entry=? AND session=? AND branch=? AND source=?", source).fetchone():
+            raise MemoryFailure("source_deleted")
+        details = {**asdict(event), "occurred_at": occurred, "privacy": int(privacy)}
+        # Queue time is transport metadata. A repeated submission keeps the first
+        # timestamp and must match the same immutable source and content.
+        if queued_at is not None:
+            occurred, local_at = capture_time(queued_at)
+        if privacy == Privacy.SECRET:
+            # The ledger stores a token verifier, never the key used to test guesses for a secret receipt.
+            fingerprint = hmac.digest(token.encode(), b"evernook secret receipt\0" + encode(details).encode(), "sha256")
+        else:
+            fingerprint = self._fingerprint(db, details)
+        earlier = db.execute("SELECT id,fingerprint,hidden FROM evidence WHERE entry=? AND session=? AND branch=? AND source=?",
+                             source).fetchone()
+        if earlier:
+            if not hmac.compare_digest(earlier["fingerprint"], fingerprint):
+                raise MemoryFailure("source_conflict")
+            return str(earlier["id"]), False, privacy == Privacy.NORMAL and not earlier["hidden"]
+        chunks = db.execute("SELECT body,finished FROM stream_chunks WHERE entry=? AND session=? AND branch=? "
+                            "AND source=? ORDER BY part", source).fetchall()
+        if chunks or event.stream:
+            if (not event.stream or not chunks or not chunks[-1]["finished"] or privacy != Privacy.NORMAL
+                    or event.role != "assistant" or "".join(row["body"] for row in chunks) != text):
+                raise MemoryFailure("stream_conflict")
+        event_id, now = uuid4().hex, timestamp()
+        db.execute("INSERT INTO evidence VALUES (?,?,?,?,?,?,?,?,?,?,?,0)",
+                   (event_id, *source, event.role, occurred or now, now, int(privacy),
+                    None if privacy == Privacy.SECRET else text, fingerprint))
+        if privacy == Privacy.SECRET:
+            from .vault import seal
+            seal(db, event_id, text)
+        elif event.proposal is not None:
+            db.execute("INSERT INTO approval_intents VALUES (?,?,?)",
+                       (event_id, event.proposal, int(bool(event.approve))))
+        else:
+            if local_at is not None:
+                db.execute("INSERT INTO evidence_clock VALUES (?,?)", (event_id, local_at))
+            db.execute("INSERT INTO original_search VALUES (?,?)", (event_id, index_terms(text)))
+            if idle is not None:
                 from .meditation import schedule_micro
-                schedule_micro(db, entry, event.session, event.branch, now, idle=True)
+                schedule_micro(db, entry, event.session, event.branch, now, idle=idle)
         return event_id, True, privacy == Privacy.NORMAL
 
     def append_stream(self, token: str, session: str, source: str, part: int, text: str, *,

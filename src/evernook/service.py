@@ -193,6 +193,7 @@ class Application:
                 return browse(db, int("private" in scopes), "browse_jobs" in scopes, arguments)
         methods: dict[str, Callable[..., Any]] = {
             "capture": self.capture,
+            "capture.turn": self.ledger.capture_turn,
             "capture.receipt": self.ledger.capture_receipt,
             "stream.append": self.ledger.append_stream,
             "stream.read": self.ledger.read_stream,
@@ -284,10 +285,11 @@ def server_for(application: Application, port: int) -> ThreadingHTTPServer:
 
 
 class Client:
-    def __init__(self, port: int, token: str):
+    def __init__(self, port: int, token: str, *, timeout: float = 10):
         if type(port) is not int or not 0 < port <= 65535:
             raise MemoryFailure("invalid_port")
         self.endpoint = f"http://127.0.0.1:{port}/rpc"
+        self.timeout = timeout
         self.token = token
         self.identity = Ledger._token_hash(token)
         self.key = shared_key(token)
@@ -300,7 +302,7 @@ class Client:
         request = Request(self.endpoint, data=envelope,
                           headers={"Content-Type": "application/octet-stream", "X-Evernook-Client": self.identity.hex()})
         try:
-            with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=10) as response:
+            with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=self.timeout) as response:
                 reply = response.read(MAX_REQUEST + 1)
                 if len(reply) > MAX_REQUEST:
                     raise MemoryFailure("invalid_response")
