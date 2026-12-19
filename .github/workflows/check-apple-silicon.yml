@@ -1,0 +1,47 @@
+name: Check desktop on Apple Silicon
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14.4"
+          architecture: arm64
+      - name: Check native tools and prepare an isolated environment
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          rustc -vV
+          node --version
+          python -m venv "$RUNNER_TEMP/check"
+          source "$RUNNER_TEMP/check/bin/activate"
+          python -m pip install --only-binary=:all: uv==0.11.6
+          uv pip install --require-hashes --only-binary=:all: -r scripts/macos-desktop.txt
+          uv pip install --no-deps .
+          uv pip check
+          echo "$RUNNER_TEMP/check/bin" >> "$GITHUB_PATH"
+      - name: Verify the ledger, desktop pipes, profiles and restore
+        working-directory: tests
+        run: |
+          python -m unittest discover -v -p 'test_mac*.py'
+          python -m unittest -v test_desktop test_agents test_backup
+      - name: Build and check the native package
+        run: |
+          python -I -B -X utf8 scripts/build_desktop.py "$RUNNER_TEMP/desktop"
+          cd "$RUNNER_TEMP/desktop/packages"
+          shasum -a 256 --check SHA256SUMS
+          hdiutil verify ./*.dmg
