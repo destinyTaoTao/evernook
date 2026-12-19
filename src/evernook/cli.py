@@ -28,6 +28,9 @@ def _parser() -> argparse.ArgumentParser:
     local.add_argument("root", type=Path)
     local.add_argument("--port", type=int, default=18765)
     local.add_argument("--no-open", action="store_true", help="Print the temporary viewing link without opening it")
+    desktop = commands.add_parser("desktop", help="Run local services for the desktop process over private pipes")
+    desktop.add_argument("root", type=Path)
+    desktop.add_argument("--port", type=int, default=18765)
     note = commands.add_parser("note", help="Save a verbatim note from UTF-8 stdin on this computer")
     note.add_argument("root", type=Path)
     note.add_argument("--id", help="Stable source ID for safe retries")
@@ -191,6 +194,10 @@ def _run(args: argparse.Namespace) -> Any:
         serve_stdio(args.port, token, compact=args.compact, matched_profiles=args.matched_profiles)
         return None
     root: Path = args.root.absolute()
+    if command == "desktop":
+        from .desktop import run
+        run(root, args.port)
+        return None
     if command == "local":
         from .local import launch
         launch(root, args.port, open_browser=not args.no_open)

@@ -100,14 +100,15 @@ function drawActivity(days) {
   lookup("activity").replaceChildren(week);
 }
 
-function drawEntries(rows, total, local) {
+function drawEntries(rows, total, local, desktop) {
   const target = lookup("entries");
   lookup("entry-total").textContent = total > rows.length ? "最近 " + rows.length + " / " + total : String(total);
   if (!rows.length) {
     if (local) {
       const start = node("div", null, "first-note");
       const line = node("p");
-      line.append("回到忆栖启动窗口，输入 ", node("kbd", "1"), " 并回车，再写下一句话。");
+      if (desktop) line.textContent = "回到忆栖主窗口，写一条普通手记并保存。私密手记仅留在本机，观察台不可见。";
+      else line.append("回到忆栖启动窗口，输入 ", node("kbd", "1"), " 并回车，再写下一句话。");
       start.append(node("h3","记下第一条手记"), line,
         node("p","保存后会在这里看到入口。按 / 搜索关键词或编号。", "section-note"));
       target.replaceChildren(start);
@@ -267,7 +268,7 @@ function localGuide() {
   return list;
 }
 
-function drawJobs(diagnostics, at, local) {
+function drawJobs(diagnostics, at, local, desktop) {
   const target = lookup("jobs");
   lookup("runs-label").textContent = local ? "运行模式" : "沉淀运行";
   lookup("jobs-heading").textContent = local ? "启动窗口操作" : "沉淀任务";
@@ -281,7 +282,13 @@ function drawJobs(diagnostics, at, local) {
     lookup("trace-heading").textContent = "记忆溯源";
     lookup("queue-state").textContent = "本机";
     lookup("queue-hint").textContent = "使用说明";
-    target.replaceChildren(node("p", "在忆栖终端输入编号。本次服务不调用模型。", "section-note"), localGuide());
+    if (desktop) {
+      lookup("jobs-heading").textContent = "桌面操作";
+      target.replaceChildren(node("p", "在忆栖主窗口保存手记、接入助手或补投离线问答。这里只显示普通记忆。"),
+        node("p", "关闭窗口后服务仍在运行。通过托盘菜单退出忆栖，服务才会停止。", "section-note"));
+    } else {
+      target.replaceChildren(node("p", "在忆栖终端输入编号。本次服务不调用模型。", "section-note"), localGuide());
+    }
     return;
   }
   if (!diagnostics) {
@@ -373,10 +380,10 @@ async function refresh() {
     if (JSON.stringify(previous?.distribution) !== JSON.stringify(next.distribution)) drawDistribution(next.distribution);
     if (JSON.stringify(previous?.activity) !== JSON.stringify(next.activity)) drawActivity(next.activity);
     if (previous?.entry_total !== next.entry_total || JSON.stringify(previous?.entries) !== JSON.stringify(next.entries))
-      drawEntries(next.entries, next.entry_total, next.local_mode);
+      drawEntries(next.entries, next.entry_total, next.local_mode, next.desktop);
     if (JSON.stringify(previous?.reviews) !== JSON.stringify(next.reviews)) drawReviews(next.reviews);
     if (!previous || previous.dream_at !== next.dream_at || JSON.stringify(previous.diagnostics) !== JSON.stringify(next.diagnostics))
-      drawJobs(next.diagnostics, next.dream_at, next.local_mode);
+      drawJobs(next.diagnostics, next.dream_at, next.local_mode, next.desktop);
     if (!lookup("records").hidden) await explorer.refresh(next.checkpoint);
     if (request !== generation) return;
     lookup("signal").textContent = "观察台已连接";

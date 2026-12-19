@@ -11,6 +11,7 @@ import secrets
 import sqlite3
 import sys
 from threading import Thread
+from typing import Any
 import webbrowser
 
 from .agent_capture import Agent
@@ -64,38 +65,50 @@ def _connect(ledger: Ledger, port: int) -> None:
                }.get(host_name, "完成一轮对话后由宿主通过 agent-submit 主动提交。"))
 
 
-def _profiles(ledger: Ledger, port: int, *, automatic: bool) -> None:
+def profiles(ledger: Ledger, port: int, *, flush: bool, automatic: bool = False) -> list[dict[str, Any]]:
     # Only inspect connectors provisioned below this ledger. Never follow host paths.
-    found = False
+    results: list[dict[str, Any]] = []
     for folder in sorted(ledger.root.glob("agent-*")):
         if (not re.fullmatch(r"agent-[a-z0-9][a-z0-9_-]{0,47}", folder.name)
                 or not folder.is_dir() or folder.is_symlink() or folder.is_junction()):
             continue
-        found = True
         if automatic and not (folder / "outbox.sqlite3").is_file():
             continue
-        name = folder.name.removeprefix("agent-")
+        row: dict[str, Any] = {"entry": folder.name.removeprefix("agent-")}
+        results.append(row)
         try:
             agent = Agent(folder)
             if agent.port != port:
-                print(name, "配对端口与本次启动端口不同，已跳过。")
+                row["error"] = "port_mismatch"
                 continue
-            if agent.writer:
-                counts = agent.flush()
-                if any(counts.values()):
-                    print(name, "已送达", counts["delivered"], "已删除", counts["source_deleted"],
-                          "来源冲突", counts["source_conflict"])
+            if flush and agent.writer:
+                row.update(agent.flush())
             if not automatic:
-                status = agent.status()
-                read = "可用" if status["recall"] == "ok" else "异常 " + status["recall"]
-                write = "可用" if status["writer"] == "ok" else "异常 " + status["writer"]
-                mode = f"{agent.capture.title()} 采集{write}" if agent.writer else "未开启采集"
-                print(f"{name}  召回{read} · {mode} · 待答 {status['pending']} · 待发 {status['ready']}")
+                row.update(agent.status())
         except MemoryFailure as exc:
-            print(name, "接入异常", exc)
+            row["error"] = str(exc)
         except (OSError, ValueError, sqlite3.Error):
-            print(name, "无法读取配对或发件箱。")
-    if not automatic and not found:
+            row["error"] = "invalid_agent_profile"
+    return results
+
+
+def _profiles(ledger: Ledger, port: int, *, automatic: bool) -> None:
+    rows = profiles(ledger, port, flush=True, automatic=automatic)
+    for row in rows:
+        name = row["entry"]
+        if row.get("error") == "port_mismatch":
+            print(name, "配对端口与本次启动端口不同，已跳过。")
+        elif "error" in row:
+            print(name, "接入异常", row["error"])
+        else:
+            if row.get("delivered") or row.get("source_deleted") or row.get("source_conflict"):
+                print(name, "已送达", row["delivered"], "已删除", row["source_deleted"], "来源冲突", row["source_conflict"])
+            if not automatic:
+                read = "可用" if row["recall"] == "ok" else "异常 " + row["recall"]
+                write = "可用" if row["writer"] == "ok" else "异常 " + row["writer"]
+                mode = f"{row['capture'].title()} 采集{write}" if row["writer"] != "off" else "未开启采集"
+                print(f"{name}  召回{read} · {mode} · 待答 {row['pending']} · 待发 {row['ready']}")
+    if not automatic and not rows:
         print("还没有配对。选择 2 生成宿主配置。")
 
 
@@ -158,15 +171,20 @@ def _menu(ledger: Ledger, port: int, url: str, open_browser: bool) -> None:
             print("本机文件或服务不可用，请检查目录权限和磁盘空间。")
 
 
-def launch(root: Path, port: int, *, open_browser: bool) -> None:
+@contextmanager
+def session(root: Path, port: int, *, desktop: bool) -> Iterator[tuple[Ledger, int, str]]:
     if not 0 <= port <= 65535:
         raise MemoryFailure("invalid_port")
+    ledger = Ledger(root) if root.exists() else Ledger.create(root)
+    access = secrets.token_urlsafe(32)
+    with host(ledger, port, ModelRouter()) as rpc, viewer_server(ledger, access, local_mode=True, desktop=desktop) as viewer:
+        with _running(rpc), _running(viewer):
+            yield ledger, rpc.server_port, f"http://127.0.0.1:{viewer.server_port}/#{access}"
+
+
+def launch(root: Path, port: int, *, open_browser: bool) -> None:
     for stream in (sys.stdin, sys.stdout):
         if isinstance(stream, TextIOWrapper) and not stream.isatty():
             stream.reconfigure(encoding="utf-8")
-    ledger = Ledger(root) if root.exists() else Ledger.create(root)
-    access = secrets.token_urlsafe(32)
-    with host(ledger, port, ModelRouter()) as rpc, viewer_server(ledger, access, local_mode=True) as viewer:
-        with _running(rpc), _running(viewer):
-            url = f"http://127.0.0.1:{viewer.server_port}/#{access}"
-            _menu(ledger, rpc.server_port, url, open_browser)
+    with session(root, port, desktop=False) as (ledger, bound, url):
+        _menu(ledger, bound, url, open_browser)

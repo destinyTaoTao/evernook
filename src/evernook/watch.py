@@ -129,7 +129,8 @@ class _ViewerHTTPServer(ThreadingHTTPServer):
     allow_reuse_port = False
 
 
-def viewer_server(ledger: Ledger, access: str, *, jobs: bool = False, local_mode: bool = False) -> ThreadingHTTPServer:
+def viewer_server(ledger: Ledger, access: str, *, jobs: bool = False, local_mode: bool = False,
+                  desktop: bool = False) -> ThreadingHTTPServer:
     cached: tuple[str, dict[str, Any]] | None = None
 
     def counts(db: sqlite3.Connection) -> dict[str, Any]:
@@ -192,6 +193,8 @@ def viewer_server(ledger: Ledger, access: str, *, jobs: bool = False, local_mode
                 overview = snapshot(ledger, jobs=jobs, previews=self.path == "/snapshot", totals=counts)
                 if local_mode:
                     overview["local_mode"] = True
+                if desktop:
+                    overview["desktop"] = True
                 body = encode(overview).encode()
             except (MemoryFailure, OSError, sqlite3.Error):
                 self._send(503)

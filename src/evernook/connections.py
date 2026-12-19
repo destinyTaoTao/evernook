@@ -88,7 +88,11 @@ def connect(ledger: Ledger, host: str, name: str | None, port: int, capture: str
         existing = json.loads(settings.read_bytes())
         if not isinstance(existing, dict) or existing.get("privacy") not in ("normal", "private"):
             raise MemoryFailure("agent_profile_conflict")
+        if capture == "off":
+            raise MemoryFailure("capture_already_enabled")
         capture = capture or existing["privacy"]
+    elif capture == "off":
+        capture = None
     snippets = _config(folder, host, port)
     profile = {"host": host, "entry": entry, "port": port}
     files = {"profile.json": encode(profile), **snippets}
