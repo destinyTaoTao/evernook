@@ -158,8 +158,10 @@ const explorer = (() => {
         const version = route.resource === "fact_versions";
         if (version) el.classList.add("event");
         const heading = node("div",null,"record-title");
+        const badge = node("span",states[row.state] || row.state,row.current ? "live-state" : "prior-state");
+        badge.dataset.state = row.state;
         heading.append(node("strong",version ? actions[row.action] || row.action : kinds[row.kind]),
-          node("span",states[row.state] || row.state,row.current ? "live-state" : "prior-state"),
+          badge,
           node("time",format(row.created_at)));
         el.append(heading,passage(row,range,true));
         if (version) field(el,"生效",format(row.valid_at));

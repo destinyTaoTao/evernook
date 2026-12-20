@@ -11,6 +11,26 @@ if (location.hash) {
   sessionStorage.setItem("watch-access", access);
   history.replaceState(null, "", "/");
 }
+
+function applyTheme(theme) {
+  const next = theme === "light" ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  const toggle = lookup("theme-toggle");
+  if (toggle) {
+    toggle.setAttribute("aria-label", next === "dark" ? "切换浅色主题" : "切换深色主题");
+    toggle.setAttribute("aria-pressed", String(next === "light"));
+  }
+  try { localStorage.setItem("evernook-theme", next); } catch {}
+}
+
+(() => {
+  let saved = "dark";
+  try { saved = localStorage.getItem("evernook-theme") || "dark"; } catch {}
+  applyTheme(saved);
+  lookup("theme-toggle")?.addEventListener("click", () => {
+    applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+  });
+})();
 let data;
 let traceId;
 let timer;
@@ -56,8 +76,18 @@ lookup("quick-search").addEventListener("submit", event => {
   explorer.open({resource, ...(search && {search}), ...(resource === "memories" && {state:"all"})});
 });
 document.addEventListener("keydown", event => {
-  if (event.key !== "/" || event.isComposing || event.altKey || event.metaKey || event.ctrlKey ||
-      event.target.closest("input,select,textarea,[contenteditable]")) return;
+  if (event.isComposing || event.altKey || event.metaKey || event.ctrlKey) return;
+  if (event.key === "Escape") {
+    if (document.activeElement?.matches("#quick-text")) {
+      document.activeElement.blur();
+      return;
+    }
+    if (!lookup("records").hidden && !event.target.closest("input,select,textarea,[contenteditable]")) {
+      lookup("catalog-back").click();
+    }
+    return;
+  }
+  if (event.key !== "/" || event.target.closest("input,select,textarea,[contenteditable]")) return;
   const input = lookup(lookup("records").hidden ? "quick-text" : "search");
   if (input.closest("[hidden]")) return;
   event.preventDefault();
@@ -89,7 +119,7 @@ function drawActivity(days) {
     day.addEventListener("click", () => explorer.open({resource:"evidence",day:row.day}));
     const plot = node("div", null, "plot");
     const bar = node("div", null, "bar");
-    bar.style.height = (100 * row.count / peak) + "%";
+    bar.style.height = row.count ? Math.max(4, 100 * row.count / peak) + "%" : "0%";
     plot.append(bar);
     day.title = row.day + "，" + row.count + " 条原话";
     day.setAttribute("aria-label", day.title);
@@ -347,6 +377,7 @@ function clearData(message) {
   lookup("sync").textContent = "每 3 秒刷新";
   explorer.clear();
   for (const id of ["today-open","pending-open","runs-open"]) lookup(id).disabled = true;
+  lookup("pending-open").classList.remove("has-pending");
   for (const id of ["today-count","pending-count","queue-state"]) lookup(id).textContent = "—";
   lookup("resource").querySelector('[value="runs"]').hidden = true;
   lookup("scope").textContent = "本机只读";
@@ -377,6 +408,7 @@ async function refresh() {
     data = next;
     lookup("pending-count").textContent = String(next.pending_total);
     lookup("pending-open").disabled = false;
+    lookup("pending-open").classList.toggle("has-pending", next.pending_total > 0);
     if (JSON.stringify(previous?.distribution) !== JSON.stringify(next.distribution)) drawDistribution(next.distribution);
     if (JSON.stringify(previous?.activity) !== JSON.stringify(next.activity)) drawActivity(next.activity);
     if (previous?.entry_total !== next.entry_total || JSON.stringify(previous?.entries) !== JSON.stringify(next.entries))
