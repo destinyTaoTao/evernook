@@ -48,7 +48,7 @@ def application(out: Path, offline: bool) -> Path:
         shutil.copyfile(candidate, wheel)
     with ZipFile(wheel) as archive:
         required = {"evernook/" + name for name in
-                    ("schema.sql", "web/index.html", "web/watch.css", "web/watch.js", "web/explorer.js")}
+                    ("schema.sql", "web/index.html", "web/watch.css", "web/watch.js", "web/explorer.js", "web/graph.js")}
         packaged = [name for name in archive.namelist() if name.startswith("evernook/")]
         if not required <= expected.keys() or sorted(packaged) != sorted(expected):
             raise ValueError("invalid_package_contents")
