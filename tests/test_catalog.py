@@ -191,12 +191,22 @@ class CatalogTests(TestCase):
             statements = []
             db.set_trace_callback(statements.append)
             first = query(db, 0, "memories", limit=1)
-            self.assertLessEqual(len(statements), 4)
+            self.assertLessEqual(len(statements), 3)
+            self.assertEqual(sum(s.lstrip().startswith("WITH") for s in statements), 1)
             self.assertEqual((first["total"], first["items"][0]["id"]), (5000, "memory-04999"))
             statements.clear()
             second = query(db, 0, "memories", limit=1, cursor=first["next_cursor"])
             self.assertLessEqual(len(statements), 4)
             self.assertEqual((second["total"], second["items"][0]["id"]), (5000, "memory-04998"))
+            statements.clear()
+            graph = query(db, 0, "graph", state="current", limit=20)
+            self.assertEqual(sum(s.lstrip().startswith("WITH") for s in statements), 1)
+            self.assertEqual((graph["total_memories"], graph["shown_memories"]), (5000, 20))
+            db.set_trace_callback(None)
+            # Re-verify cursor page uses the ordered seek index directly.
+            statements.clear()
+            db.set_trace_callback(statements.append)
+            query(db, 0, "memories", limit=1, cursor=first["next_cursor"])
             db.set_trace_callback(None)
             plan = [r["detail"] for r in db.execute("EXPLAIN QUERY PLAN " + statements[-1])]
             self.assertTrue(any("SEARCH m USING INDEX catalog_memory_order" in step for step in plan), plan)

@@ -294,8 +294,8 @@ def _catalog_ctes(db: sqlite3.Connection, *, inclusion: str = "1") -> str:
         WHERE m.privacy<=?1 AND (({CONTROLS}) OR ({LITERAL}))
         GROUP BY r.evidence),
       unsupported AS MATERIALIZED (
-        SELECT r.memory FROM controls c JOIN evidence e ON e.id=c.evidence
-        JOIN refs r ON r.evidence=c.evidence JOIN memories s ON s.id=r.memory
+        SELECT r.memory FROM controls c CROSS JOIN refs r ON r.evidence=c.evidence
+        CROSS JOIN memories s ON s.id=r.memory CROSS JOIN evidence e ON e.id=c.evidence
         WHERE s.kind IN ('episode','experience','insight') AND s.state='active'
           AND s.privacy<=?1 AND e.privacy<=?1 AND e.hidden=0
           AND NOT catalog_supports(e.body,c.spans,r.start,r.end))"""
@@ -355,7 +355,8 @@ def _memories(db: sqlite3.Connection, ceiling: int, resource: str, args: dict[st
         conditions.extend(["m.kind='fact'", "m.slot=?"])
         params.append(args["slot"])
     ctes = _catalog_ctes(db)
-    scope = " FROM memories m WHERE " + " AND ".join(conditions)
+    where = " AND ".join(conditions)
+    scope = " FROM memories m WHERE " + where
     if state in {"current", "historical"}:
         scope += f" AND ({_STATUS})=?"
         params.append(state)
@@ -365,17 +366,35 @@ def _memories(db: sqlite3.Connection, ceiling: int, resource: str, args: dict[st
         counts.update(db.execute(ctes + " SELECT m.kind,count(*)" + scope + " GROUP BY m.kind", values))
         return {"counts": counts, "total": sum(counts.values())}
 
-    # Both statements use the same transaction and clock. Only page rows cross the SQL/Python boundary.
-    total = db.execute(ctes + " SELECT count(*)" + scope, values).fetchone()[0]
-    if cursor:
+    if cursor is None:
+        # Single-pass CTE avoids evaluating visibility and unsupported controls twice on page 1.
+        matched_where = where + (f" AND ({_STATUS})=?" if state in {"current", "historical"} else "")
+        known_status = state in {"current", "historical", "pending", "rejected"}
+        status_expr = "?" if known_status else f"({_STATUS})"
+        extra_values: list[Any] = [state] if known_status else []
+        if resource == "related":
+            extra_values.append(args["id"])
+        extra_values.append(limit + 1)
+        rows = db.execute(
+            ctes
+            + f""", matched AS MATERIALIZED (SELECT m.id,m.known FROM memories m WHERE {matched_where})
+            SELECT m.*,{status_expr} AS status,{relation} AS relation{hit},(SELECT count(*) FROM matched) AS _total
+            FROM (SELECT id,known FROM matched ORDER BY known DESC,id DESC LIMIT ?) f
+            JOIN memories m ON m.id=f.id ORDER BY f.known DESC,f.id DESC""",
+            [*values, *extra_values],
+        ).fetchall()
+        total = int(rows[0]["_total"]) if rows else 0
+    else:
+        # Both statements use the same transaction and clock. Only page rows cross the SQL/Python boundary.
+        total = db.execute(ctes + " SELECT count(*)" + scope, values).fetchone()[0]
         scope += " AND (m.known,m.id)<(?,?)"
         values.extend(cursor)
-    if resource == "related":
-        # ?1 and ?2 always carry the ceiling and time. The CASE appears before scope's anonymous parameters.
-        values.insert(2, args["id"])
-    projection = f" SELECT m.*,({_STATUS}) AS status,{relation} AS relation{hit}"
-    rows = db.execute(ctes + projection + scope + " ORDER BY m.known DESC,m.id DESC LIMIT ?",
-                      [*values, limit + 1]).fetchall()
+        if resource == "related":
+            # ?1 and ?2 always carry the ceiling and time. The CASE appears before scope's anonymous parameters.
+            values.insert(2, args["id"])
+        projection = f" SELECT m.*,({_STATUS}) AS status,{relation} AS relation{hit}"
+        rows = db.execute(ctes + projection + scope + " ORDER BY m.known DESC,m.id DESC LIMIT ?",
+                          [*values, limit + 1]).fetchall()
     items = []
     for row in rows[:limit]:
         item = _memory_item(row, row["status"])
@@ -568,17 +587,24 @@ def _graph(db: sqlite3.Connection, ceiling: int, args: dict[str, Any]) -> dict[s
                 params.extend(matching_kinds)
 
         ctes = _catalog_ctes(db)
-        scope = " FROM memories m WHERE " + " AND ".join(conditions)
+        where = " AND ".join(conditions)
+        matched_where = where
         if state in {"current", "historical"}:
-            scope += f" AND ({_STATUS})=?"
+            matched_where += f" AND ({_STATUS})=?"
             params.append(state)
-        values = [ceiling, timestamp(), *params]
-        total = int(db.execute(ctes + " SELECT count(*)" + scope, values).fetchone()[0])
+        known_status = state in {"current", "historical", "pending", "rejected"}
+        status_expr = "?" if known_status else f"({_STATUS})"
         topic_col = "coalesce((SELECT topic FROM memory_topics WHERE memory=m.id), '') AS topic" if has_topics else "'' AS topic"
+        values = [ceiling, timestamp(), *params, *([state] if known_status else []), limit]
         rows = db.execute(
-            ctes + f" SELECT m.*,({_STATUS}) AS status,{topic_col}" + scope + " ORDER BY m.known DESC,m.id DESC LIMIT ?",
-            [*values, limit],
+            ctes
+            + f""", matched AS MATERIALIZED (SELECT m.id,m.known FROM memories m WHERE {matched_where})
+            SELECT m.*,{status_expr} AS status,{topic_col},(SELECT count(*) FROM matched) AS _total
+            FROM (SELECT id,known FROM matched ORDER BY known DESC,id DESC LIMIT ?) f
+            JOIN memories m ON m.id=f.id ORDER BY f.known DESC,f.id DESC""",
+            values,
         ).fetchall()
+        total = int(rows[0]["_total"]) if rows else 0
         truncated = total > len(rows)
 
         for row in rows:
@@ -604,13 +630,18 @@ def _graph(db: sqlite3.Connection, ceiling: int, args: dict[str, Any]) -> dict[s
                         if key not in selected:
                             neighbor_ids.append(key)
             if has_action_facts:
-                for item_id, fact_id in db.execute(
-                    f"SELECT item,fact FROM action_facts WHERE item IN ({marks}) OR fact IN ({marks})",
-                    [*ids_list, *ids_list],
-                ):
-                    for key in (item_id, fact_id):
-                        if key not in selected:
-                            neighbor_ids.append(key)
+                action_ids = [mid for mid, (row, _, _) in selected.items() if row["kind"] in ACTION_KINDS]
+                fact_ids = [mid for mid, (row, _, _) in selected.items() if row["kind"] == "fact"]
+                if action_ids:
+                    a_marks = ",".join("?" for _ in action_ids)
+                    for (fact_id,) in db.execute(f"SELECT fact FROM action_facts WHERE item IN ({a_marks})", action_ids):
+                        if fact_id not in selected:
+                            neighbor_ids.append(fact_id)
+                if fact_ids:
+                    f_marks = ",".join("?" for _ in fact_ids)
+                    for (item_id,) in db.execute(f"SELECT item FROM action_facts WHERE fact IN ({f_marks})", fact_ids):
+                        if item_id not in selected:
+                            neighbor_ids.append(item_id)
             extra_rows: dict[str, sqlite3.Row] = {}
             for key in dict.fromkeys(neighbor_ids):
                 if len(extra_rows) >= 40:
@@ -690,11 +721,16 @@ def _graph(db: sqlite3.Connection, ceiling: int, args: dict[str, Any]) -> dict[s
             ):
                 add_mem_edge(parent, derived, "merge")
 
-        dep_sql = (f"SELECT item,fact FROM action_facts WHERE item IN ({marks}) AND fact IN ({marks})"
-                   if has_action_facts else
-                   f"SELECT item,fact FROM ({_LEGACY_DEPENDENCIES}) WHERE item IN ({marks}) AND fact IN ({marks})")
-        for item_id, fact_id in db.execute(dep_sql, [*mem_ids, *mem_ids]):
-            add_mem_edge(fact_id, item_id, "depend")
+        action_ids = [mid for mid, (row, _, _) in selected.items() if row["kind"] in ACTION_KINDS]
+        fact_ids = [mid for mid, (row, _, _) in selected.items() if row["kind"] == "fact"]
+        if action_ids and fact_ids:
+            a_marks = ",".join("?" for _ in action_ids)
+            f_marks = ",".join("?" for _ in fact_ids)
+            dep_sql = (f"SELECT item,fact FROM action_facts WHERE item IN ({a_marks}) AND fact IN ({f_marks})"
+                       if has_action_facts else
+                       f"SELECT item,fact FROM ({_LEGACY_DEPENDENCIES}) WHERE item IN ({a_marks}) AND fact IN ({f_marks})")
+            for item_id, fact_id in db.execute(dep_sql, [*action_ids, *fact_ids]):
+                add_mem_edge(fact_id, item_id, "depend")
 
         # Visible raw evidence backing these memories (direct citations first, then un-cited model basis)
         cited_pairs: set[tuple[str, str]] = set()
