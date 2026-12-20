@@ -46,6 +46,7 @@ session 和 source 使用宿主稳定 ID。跨运行重试时保留 branch 和�
 | memories、distribution | 按 kind、入口、会话、分支或生成时间筛选。memories 的 state 可选 current（默认）、historical、adopted、pending、rejected、all。distribution 给出同范围内所有生效记忆的总数和各类数量。 |
 | evidence_detail、memory_detail | 以 id 取原话全文或记忆详情。直接引文有证据 ID 与字符起止位置；basis 是模型生成时用到的可见输入，可能多于直接引文。 |
 | related、fact_versions、fact_dependencies | 用原话 id 反查关联记忆；用 slot 查看同一事实历次版本；用记忆 id 翻查所依赖的事实版本。 |
+| graph | 返回当前授权范围内的记忆、主题与可见原话节点，以及引文、背景、演变修订、事实依赖与梦境融合边；支持 state、kind、topic 与 limit（1–120，默认 60）。 |
 | changes | 携带上次 next_cursor 读取新增、移除和派生视图失效。limit 为 1–100。 |
 | runs | 需要 browse_jobs。支持 kind、state、run_id、cursor，limit 为 1–25。返回开始、结果、重试时间，转换和校验阶段丢弃数量，以及当前可见的输入、上下文和产出 ID。输入关联记录本次调用所选材料。提供方超时等情况下无法据此判断远端是否已收到材料。尚未提交结果时计数为空。 |
 

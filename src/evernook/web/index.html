@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="/watch.css">
   <script defer src="/watch.js"></script>
   <script defer src="/explorer.js"></script>
+  <script defer src="/graph.js"></script>
 </head>
 <body>
   <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -41,6 +42,7 @@
       </div>
       <nav class="views" aria-label="观察视图">
         <button type="button" id="overview-tab" aria-controls="overview" aria-pressed="true">系统概览</button>
+        <button type="button" id="graph-tab" aria-controls="graph-view" aria-pressed="false">记忆图谱</button>
         <button type="button" id="records-tab" aria-controls="records" aria-pressed="false">记忆与原话</button>
       </nav>
       <div class="reading-status">
@@ -155,6 +157,74 @@
         </section>
       </div>
     </div>
+
+    <section class="panel graph-shell" id="graph-view" hidden aria-labelledby="graph-heading">
+      <div class="graph-toolbar">
+        <div class="graph-title-bar">
+          <h2 id="graph-heading" tabindex="-1">记忆图谱</h2>
+          <span class="limit" id="graph-stats"></span>
+        </div>
+        <div class="graph-filters">
+          <div class="graph-seg" role="group" aria-label="图谱布局">
+            <button type="button" data-graph-layout="chain" aria-pressed="true">思维链</button>
+            <button type="button" data-graph-layout="constellation" aria-pressed="false">星图</button>
+          </div>
+          <select id="graph-state" aria-label="记忆状态范围">
+            <option value="all">全部演进</option>
+            <option value="current">仅当前生效</option>
+            <option value="adopted">历次采纳</option>
+            <option value="pending">待确认提案</option>
+          </select>
+          <select id="graph-topic" aria-label="按主题筛选">
+            <option value="">全部主题</option>
+          </select>
+          <div class="graph-toggles" role="group" aria-label="显示图层">
+            <button type="button" class="toggle-chip" id="graph-toggle-evidence" aria-pressed="true">原话</button>
+            <button type="button" class="toggle-chip" id="graph-toggle-topics" aria-pressed="false">主题</button>
+            <button type="button" class="toggle-chip" id="graph-toggle-basis" aria-pressed="true">背景</button>
+          </div>
+          <input id="graph-filter" type="search" placeholder="高亮关键词…" aria-label="高亮图谱节点" maxlength="80">
+        </div>
+      </div>
+
+      <div class="graph-stage">
+        <div class="graph-canvas-wrap">
+          <svg id="graph-svg" class="graph-svg" role="img" aria-label="记忆关联图谱"></svg>
+          <div id="graph-empty" class="graph-empty" hidden>
+            <p>暂无可连线的记忆节点。</p>
+            <p class="section-note">保存手记或采集对话后，引文、修订演变、事实依赖与梦境融合将在这里自动生成图谱。</p>
+          </div>
+          <div class="graph-controls" role="group" aria-label="画布缩放">
+            <button type="button" id="graph-zoom-out" aria-label="缩小">−</button>
+            <span id="graph-zoom-pct">100%</span>
+            <button type="button" id="graph-zoom-in" aria-label="放大">+</button>
+            <button type="button" id="graph-fit">适配</button>
+          </div>
+          <div class="graph-legend" aria-hidden="true">
+            <span><i class="lg-dot lg-topic"></i>主题</span>
+            <span><i class="lg-dot lg-evidence"></i>原话</span>
+            <span><i class="lg-dot lg-fact"></i>事实</span>
+            <span><i class="lg-dot lg-episode"></i>经历</span>
+            <span><i class="lg-dot lg-profile"></i>画像/人设</span>
+            <span><i class="lg-dot lg-action"></i>待办</span>
+            <span><i class="lg-dot lg-insight"></i>洞见/经验</span>
+            <span class="lg-sep"></span>
+            <span><i class="lg-line lg-cite"></i>引文</span>
+            <span><i class="lg-line lg-revise"></i>演变</span>
+            <span><i class="lg-line lg-depend"></i>依赖</span>
+            <span><i class="lg-line lg-merge"></i>融合</span>
+          </div>
+        </div>
+
+        <aside id="graph-inspector" class="graph-inspector" hidden aria-label="节点详情">
+          <div class="gi-head">
+            <h3>节点溯源</h3>
+            <button type="button" id="graph-inspector-close" aria-label="关闭节点详情">×</button>
+          </div>
+          <div id="graph-inspector-body"></div>
+        </aside>
+      </div>
+    </section>
 
     <section class="panel" id="records" hidden aria-labelledby="catalog-heading">
       <div class="section-head catalog-head">

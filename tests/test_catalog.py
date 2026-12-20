@@ -266,3 +266,64 @@ class CatalogTests(TestCase):
         for ceiling in (2, -1, True):
             with self.assertRaises(MemoryFailure):
                 self.read("evidence", ceiling)
+
+    def test_graph_projects_provenance_chains_and_respects_privacy_and_visibility(self):
+        from evernook import consolidation
+
+        self.ledger.ensure_tables(consolidation.TABLE)
+        first = self.source("first", "合成展会在东门集合")
+        second = self.source("second", "合成展会改到北门签到，编号 CY-123")
+        bg = self.source("bg", "背景日程参考")
+        private = self.source("priv", "私密备忘 X-999", level=Privacy.PRIVATE)
+
+        f1 = self.publish(Draft("fact", "gate", "合成展会在东门集合", (first,), topic="工作项目"))
+        f2 = self.publish(Draft("fact", "gate", "合成展会改到北门签到，编号 CY-123", (second,),
+                                action="change", target=f1, topic="工作项目"))
+        task = self.publish(Draft("active", "prep", "提前到北门核对签到台", (second,),
+                                  fact_versions=(f2,), topic="工作项目"))
+        with self.ledger.transaction(write=True) as db:
+            ep1 = self.memory._propose(db, Draft("episode", "e1", "首次勘察东门", (first,), topic="共同经历"),
+                                       materialize=True, basis=frozenset((first.id, bg.id)))
+            ep2 = self.memory._propose(db, Draft("episode", "e2", "改签北门确认", (second,), topic="共同经历"),
+                                       materialize=True)
+            insight = self.memory._propose(db, Draft("insight", "gate-merge", "展会入口变更为北门", (first, second),
+                                                     topic="共同经历"), materialize=True)
+            db.execute("INSERT INTO dream_merges VALUES (?,?)", (insight, ep1))
+            db.execute("INSERT INTO dream_merges VALUES (?,?)", (insight, ep2))
+        self.publish(Draft("fact", "secret-slot", "私密事实 X-999", (private,), topic="工作项目"))
+
+        graph = self.read("graph")
+        node_ids = {n["id"] for n in graph["nodes"]}
+        edges = {(e["source"], e["target"], e["relation"]) for e in graph["edges"]}
+        self.assertIn("m:" + f1, node_ids)
+        self.assertIn("m:" + f2, node_ids)
+        self.assertIn("m:" + task, node_ids)
+        self.assertIn("m:" + insight, node_ids)
+        self.assertIn("e:" + first.id, node_ids)
+        self.assertIn("e:" + bg.id, node_ids)
+        self.assertIn("t:工作项目", node_ids)
+        self.assertNotIn("X-999", encode(graph))
+        self.assertNotIn("@owner", encode(graph))
+        self.assertIn(("e:" + first.id, "m:" + f1, "cite"), edges)
+        self.assertIn(("e:" + bg.id, "m:" + ep1, "basis"), edges)
+        self.assertIn(("m:" + f1, "m:" + f2, "revise"), edges)
+        self.assertIn(("m:" + f2, "m:" + task, "depend"), edges)
+        self.assertIn(("m:" + ep1, "m:" + insight, "merge"), edges)
+        self.assertIn(("t:工作项目", "m:" + f2, "topic"), edges)
+
+        # Filtering by topic and current-only state narrows nodes cleanly.
+        work_current = self.read("graph", topic="工作项目", state="current")
+        work_ids = {n["raw_id"] for n in work_current["nodes"] if n["type"] == "memory"}
+        self.assertEqual(work_ids, {f2, task})
+
+        # Private ceiling sees private fact; hiding evidence removes dependent nodes/edges.
+        self.assertIn("X-999", encode(self.read("graph", ceiling=1)))
+        self.ledger.hide(bg.id)
+        after_hide = self.read("graph")
+        self.assertNotIn("e:" + bg.id, {n["id"] for n in after_hide["nodes"]})
+        self.assertNotIn("m:" + ep1, {n["id"] for n in after_hide["nodes"]})
+
+        # Invalid arguments fail closed.
+        for bad in ({"limit": 0}, {"limit": 121}, {"limit": True}, {"topic": "不存在主题"}, {"state": "bad"}):
+            with self.subTest(bad=bad), self.assertRaises(MemoryFailure):
+                self.read("graph", **bad)

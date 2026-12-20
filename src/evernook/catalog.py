@@ -7,6 +7,7 @@ import json
 import sqlite3
 from typing import Any
 
+from . import topics
 from .citations import CONTROLS, LITERAL, PRIOR_JOIN, SOURCE_VISIBLE, catalog_supports
 from .memory import ACTION_KINDS, KINDS, USER_CONFLICT, Memory, _explicit_action
 from .memory import NO_RECEIPTS as NO_RECEIPTS
@@ -18,6 +19,7 @@ ARGS = {
     "sessions": PAGE | SCOPE, "evidence": PAGE | SCOPE | {"search"}, "evidence_detail": {"id"},
     "memories": PAGE | SCOPE | {"state", "kind", "search"}, "memory_detail": {"id"},
     "fact_dependencies": PAGE | {"id"}, "distribution": SCOPE | {"kind"}, "fact_versions": PAGE | {"slot"}, "related": PAGE | {"id"},
+    "graph": {"state", "kind", "topic", "limit"},
 }
 STATES = {"all", "current", "historical", "adopted", "pending", "rejected"}
 DIALOGUE = """e.hidden=0 AND e.privacy<=? AND NOT EXISTS
@@ -386,6 +388,248 @@ def _memories(db: sqlite3.Connection, ceiling: int, resource: str, args: dict[st
     return {"total": total, "items": items, "next_cursor": _pack((last["known"], last["id"])) if last else None}
 
 
+def _short_label(text: str, width: int = 34) -> str:
+    compact = " ".join(text.split())
+    return compact[:width] + "…" if len(compact) > width else compact
+
+
+def _graph(db: sqlite3.Connection, ceiling: int, args: dict[str, Any]) -> dict[str, Any]:
+    """Bounded, read-only knowledge graph of readable memories, topics, evidence and provenance links."""
+    limit = args.get("limit", 60)
+    if type(limit) is not int or not 1 <= limit <= 120:
+        raise MemoryFailure("invalid_limit")
+    state = args.get("state", "all")
+    has_topics = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_topics'").fetchone())
+    has_merges = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dream_merges'").fetchone())
+    has_action_facts = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='action_facts'").fetchone())
+
+    conditions = [_SOURCE_VISIBLE, _ACTION_VISIBLE]
+    params: list[Any] = []
+    if state in {"adopted", "historical"}:
+        conditions.append("m.state IN ('active','archived')")
+    elif state == "current":
+        conditions.append("m.state='active'")
+    elif state in {"pending", "rejected"}:
+        conditions.append("m.state=?")
+        params.append(state)
+    if "kind" in args:
+        conditions.append("m.kind=?")
+        params.append(args["kind"])
+    if "topic" in args:
+        if has_topics:
+            conditions.append("EXISTS (SELECT 1 FROM memory_topics t WHERE t.memory=m.id AND t.topic=?)")
+            params.append(args["topic"])
+        else:
+            matching_kinds = [k for k, t in topics.DEFAULTS.items() if t == args["topic"]]
+            if not matching_kinds:
+                return {"nodes": [], "edges": [], "total_memories": 0, "shown_memories": 0, "truncated": False}
+            marks = ",".join("?" for _ in matching_kinds)
+            conditions.append(f"m.kind IN ({marks})")
+            params.extend(matching_kinds)
+
+    ctes = _catalog_ctes(db)
+    scope = " FROM memories m WHERE " + " AND ".join(conditions)
+    if state in {"current", "historical"}:
+        scope += f" AND ({_STATUS})=?"
+        params.append(state)
+    values = [ceiling, timestamp(), *params]
+    total = int(db.execute(ctes + " SELECT count(*)" + scope, values).fetchone()[0])
+    topic_col = "coalesce((SELECT topic FROM memory_topics WHERE memory=m.id), '') AS topic" if has_topics else "'' AS topic"
+    rows = db.execute(
+        ctes + f" SELECT m.*,({_STATUS}) AS status,{topic_col}" + scope + " ORDER BY m.known DESC,m.id DESC LIMIT ?",
+        [*values, limit],
+    ).fetchall()
+
+    selected: dict[str, tuple[sqlite3.Row, str, str]] = {}
+    for row in rows:
+        topic_name = row["topic"] or topics.DEFAULTS.get(row["kind"], row["kind"])
+        selected[row["id"]] = (row, row["status"], topic_name)
+
+    # Pull immediate readable revision, merge, and dependency neighbors so provenance chains stay connected.
+    if selected and state == "all" and "kind" not in args and "topic" not in args:
+        classify = _classifier(db, ceiling)
+        neighbor_ids: list[str] = []
+        ids_list = list(selected)
+        marks = ",".join("?" for _ in ids_list)
+        for row, _, _ in selected.values():
+            for ref_key in (row["target"], row["base"]):
+                if ref_key and ref_key not in selected:
+                    neighbor_ids.append(ref_key)
+        if has_merges:
+            for parent, derived in db.execute(
+                f"SELECT parent,derived FROM dream_merges WHERE derived IN ({marks}) OR parent IN ({marks})",
+                [*ids_list, *ids_list],
+            ):
+                for key in (parent, derived):
+                    if key not in selected:
+                        neighbor_ids.append(key)
+        if has_action_facts:
+            for item_id, fact_id in db.execute(
+                f"SELECT item,fact FROM action_facts WHERE item IN ({marks}) OR fact IN ({marks})",
+                [*ids_list, *ids_list],
+            ):
+                for key in (item_id, fact_id):
+                    if key not in selected:
+                        neighbor_ids.append(key)
+        extra_budget = 40
+        for key in dict.fromkeys(neighbor_ids):
+            if extra_budget <= 0:
+                break
+            extra = readable_memory(db, ceiling, key)
+            if extra is None:
+                continue
+            topic_row = (db.execute("SELECT topic FROM memory_topics WHERE memory=?", (key,)).fetchone()
+                         if has_topics else None)
+            topic_name = topic_row[0] if topic_row else topics.DEFAULTS.get(extra["kind"], extra["kind"])
+            selected[key] = (extra, classify(extra), topic_name)
+            extra_budget -= 1
+
+    if not selected:
+        return {"nodes": [], "edges": [], "total_memories": total, "shown_memories": 0, "truncated": False}
+
+    nodes: list[dict[str, Any]] = []
+    edges: list[dict[str, Any]] = []
+    topic_counts: dict[str, int] = {}
+    mem_ids = list(selected)
+    marks = ",".join("?" for _ in mem_ids)
+
+    for mid, (row, status, topic_name) in selected.items():
+        body = row["body"]
+        topic_counts[topic_name] = topic_counts.get(topic_name, 0) + 1
+        nodes.append({
+            "id": "m:" + mid,
+            "raw_id": mid,
+            "type": "memory",
+            "kind": row["kind"],
+            "state": status,
+            "current": status == "current",
+            "action": row["action"],
+            "slot": row["slot"],
+            "topic": topic_name,
+            "label": _short_label(body),
+            "text": body[:280],
+            "clipped": len(body) > 280,
+            "created_at": row["known"],
+            "valid_at": row["valid"],
+            "decided_at": row["decided"],
+            "expires_at": row["expires"],
+            "confirmed": bool(row["approval"]),
+            "archived": row["state"] == "archived",
+        })
+        edges.append({"source": "t:" + topic_name, "target": "m:" + mid, "relation": "topic"})
+
+    for topic_name, count in sorted(topic_counts.items(), key=lambda kv: (-kv[1], kv[0])):
+        nodes.append({
+            "id": "t:" + topic_name,
+            "raw_id": topic_name,
+            "type": "topic",
+            "label": topic_name,
+            "count": count,
+        })
+
+    # Memory -> Memory provenance edges (revisions, merges, fact dependencies)
+    seen_mem_edges: set[tuple[str, str, str]] = set()
+
+    def add_mem_edge(src: str, dst: str, relation: str, **extra: Any) -> None:
+        if src == dst or src not in selected or dst not in selected:
+            return
+        key = (src, dst, relation)
+        if key not in seen_mem_edges:
+            seen_mem_edges.add(key)
+            edges.append({"source": "m:" + src, "target": "m:" + dst, "relation": relation, **extra})
+
+    for mid, (row, _, _) in selected.items():
+        prior = row["target"] if row["target"] in selected else (row["base"] if row["base"] in selected else None)
+        if prior:
+            add_mem_edge(prior, mid, "revise", action=row["action"])
+
+    if has_merges:
+        for parent, derived in db.execute(
+            f"SELECT parent,derived FROM dream_merges WHERE derived IN ({marks}) AND parent IN ({marks})",
+            [*mem_ids, *mem_ids],
+        ):
+            add_mem_edge(parent, derived, "merge")
+
+    dep_sql = (f"SELECT item,fact FROM action_facts WHERE item IN ({marks}) AND fact IN ({marks})"
+               if has_action_facts else
+               f"SELECT item,fact FROM ({_LEGACY_DEPENDENCIES}) WHERE item IN ({marks}) AND fact IN ({marks})")
+    for item_id, fact_id in db.execute(dep_sql, [*mem_ids, *mem_ids]):
+        add_mem_edge(fact_id, item_id, "depend")
+
+    # Visible raw evidence backing these memories (direct citations first, then un-cited model basis)
+    ev_nodes: dict[str, dict[str, Any]] = {}
+    cited_pairs: set[tuple[str, str]] = set()
+    for row in db.execute(
+        f"""SELECT r.memory,r.start,r.end,{EV_FIELDS},e.body AS text
+            FROM refs r JOIN evidence e ON e.id=r.evidence
+            WHERE r.memory IN ({marks}) AND {DIALOGUE}
+            ORDER BY e.occurred,e.id,r.start,r.end""",
+        [*mem_ids, ceiling],
+    ):
+        eid, mid = row["id"], row["memory"]
+        if eid not in ev_nodes:
+            body = row["text"]
+            ev_nodes[eid] = {
+                "id": "e:" + eid,
+                "raw_id": eid,
+                "type": "evidence",
+                "entry": row["entry"],
+                "session": row["session"],
+                "branch": row["branch"],
+                "role": row["role"],
+                "occurred_at": row["occurred_at"],
+                "recorded_at": row["recorded_at"],
+                "label": _short_label(body),
+                "text": body[:280],
+                "clipped": len(body) > 280,
+            }
+        pair = (eid, mid)
+        if pair not in cited_pairs:
+            cited_pairs.add(pair)
+            edges.append({"source": "e:" + eid, "target": "m:" + mid, "relation": "cite",
+                          "start": row["start"], "end": row["end"]})
+
+    seen_basis: set[tuple[str, str]] = set()
+    for row in db.execute(
+        f"""SELECT b.memory,{EV_FIELDS},e.body AS text
+            FROM memory_basis b JOIN evidence e ON e.id=b.evidence
+            WHERE b.memory IN ({marks}) AND {DIALOGUE}
+            ORDER BY e.occurred,e.id""",
+        [*mem_ids, ceiling],
+    ):
+        eid, mid = row["id"], row["memory"]
+        pair = (eid, mid)
+        if pair in cited_pairs or pair in seen_basis:
+            continue
+        seen_basis.add(pair)
+        if eid not in ev_nodes:
+            body = row["text"]
+            ev_nodes[eid] = {
+                "id": "e:" + eid,
+                "raw_id": eid,
+                "type": "evidence",
+                "entry": row["entry"],
+                "session": row["session"],
+                "branch": row["branch"],
+                "role": row["role"],
+                "occurred_at": row["occurred_at"],
+                "recorded_at": row["recorded_at"],
+                "label": _short_label(body),
+                "text": body[:280],
+                "clipped": len(body) > 280,
+            }
+        edges.append({"source": "e:" + eid, "target": "m:" + mid, "relation": "basis"})
+
+    nodes.extend(ev_nodes.values())
+    return {
+        "nodes": nodes,
+        "edges": edges,
+        "total_memories": total,
+        "shown_memories": len(selected),
+        "truncated": total > len(rows),
+    }
+
+
 def query(db: sqlite3.Connection, ceiling: int, resource: str, **args: Any) -> dict[str, Any]:
     if type(ceiling) is not int or ceiling not in (0, 1):
         raise MemoryFailure("invalid_privacy")
@@ -393,6 +637,8 @@ def query(db: sqlite3.Connection, ceiling: int, resource: str, **args: Any) -> d
         raise MemoryFailure("invalid_arguments")
     if "search" in args and len(bounded_text(args["search"], 480)) > 120:
         raise MemoryFailure("invalid_text")
+    if "topic" in args:
+        topics.validate(args["topic"])
     for field in {"entry", "session", "branch", "id", "slot"} & args.keys():
         if not isinstance(args[field], str) or not args[field].isascii() or not 1 <= len(args[field]) <= 160:
             raise MemoryFailure("invalid_identifier")
@@ -414,4 +660,6 @@ def query(db: sqlite3.Connection, ceiling: int, resource: str, **args: Any) -> d
         return _dependency_page(db, ceiling, args)
     if resource == "memory_detail":
         return _memory_detail(db, ceiling, args["id"])
+    if resource == "graph":
+        return _graph(db, ceiling, args)
     return _memories(db, ceiling, resource, args)

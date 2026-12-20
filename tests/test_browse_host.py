@@ -135,3 +135,7 @@ class BrowseHostTests(TestCase):
         self.assertEqual(reader.call("browse",resource="evidence_detail",id=private_id)["text"], "private")
         self.assertEqual(reader.call("browse",resource="runs")["total"], 0)
         self.assertEqual(self.post({"resource":"evidence_detail","id":private_id})[0], 400)
+        status, web_graph = self.post({"resource": "graph"})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.reader.call("browse", resource="graph"), web_graph)
+        self.assertNotIn("private", json.dumps(web_graph))

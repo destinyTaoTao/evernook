@@ -75,7 +75,7 @@ const explorer = (() => {
     extra.querySelector("summary").textContent = ["来源与日期", ...selectedFilters].join(" · ");
     lookup("catalog-heading").textContent = route.resource === "memories" && route.state === "pending" ?
       "待确认记忆" : names[route.resource];
-    lookup("catalog-back").textContent = stack.length ? "返回上一页" : "返回概览";
+    lookup("catalog-back").textContent = stack.length ? "返回上一页" : (lastMainView === "graph" ? "返回图谱" : "返回概览");
     const selected = route;
     const ready = showRecords(true);
     lookup("catalog-heading").focus({preventScroll:true});
@@ -187,17 +187,22 @@ const explorer = (() => {
     el.append(node("div",isEvidence ? (roles[row.role] || row.role) + "原话" :
       (kinds[row.kind] || row.kind) + " · " + (states[row.state] || row.state),"detail-kind"),body);
     attribute("记录 ID",row.id);
+    const graphLocate = node("button", "在图谱中定位", "record-link");
+    graphLocate.type = "button";
+    graphLocate.addEventListener("click", () => memoryGraph.open((isEvidence ? "e:" : "m:") + row.id));
     if (isEvidence) {
       attribute("入口",row.entry); attribute("会话",row.session); attribute("分支",row.branch);
       attribute("发生时间",format(row.occurred_at)); attribute("接收时间",format(row.recorded_at));
       el.append(link("反查关联记忆",{resource:"related",id:row.id}),
-        link("同一会话",{resource:"evidence",entry:row.entry,session:row.session,branch:row.branch}));
+        link("同一会话",{resource:"evidence",entry:row.entry,session:row.session,branch:row.branch}),
+        graphLocate);
     } else {
       attribute("生成时间",format(row.created_at)); attribute("生效时间",format(row.valid_at));
       if (row.decided_at) attribute("决定时间",format(row.decided_at));
       if (row.expires_at) attribute("到期时间",format(row.expires_at));
       attribute("条目标识",row.slot); attribute("操作",actions[row.action] || row.action);
       if (row.archived) attribute("归档","已归档");
+      el.append(graphLocate);
       if (row.target) el.append(memoryLink(row.target,"查看此次操作指向的版本"));
       if (row.kind === "fact") el.append(link("查看这个事实的历次版本",{resource:"fact_versions",slot:row.slot}));
       if (row.fact_versions.length) el.append(link("查看依赖的事实版本",{resource:"fact_dependencies",id:row.id}));

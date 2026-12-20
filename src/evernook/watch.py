@@ -134,6 +134,7 @@ def snapshot(ledger: Ledger, *, jobs: bool = False, previews: bool = True,
 
 ASSETS = {"/": ("index.html", "text/html"), "/watch.js": ("watch.js", "text/javascript"),
           "/explorer.js": ("explorer.js", "text/javascript"),
+          "/graph.js": ("graph.js", "text/javascript"),
           "/watch.css": ("watch.css", "text/css")}
 
 

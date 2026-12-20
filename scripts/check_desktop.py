@@ -65,7 +65,7 @@ def check(core, root):
         send(op="note", text="私密纸样 NK-521 临时材料", id="secret", privacy="private")
         url = urlsplit(info["viewer"])
         opener = build_opener(ProxyHandler({}))
-        for resource in ("/", "/watch.js", "/watch.css", "/explorer.js", "/snapshot"):
+        for resource in ("/", "/watch.js", "/watch.css", "/explorer.js", "/graph.js", "/snapshot"):
             req = Request(f"http://{url.netloc}{resource}", headers={"Authorization": "Bearer " + url.fragment})
             with opener.open(req, timeout=5) as response:
                 body = response.read().decode()

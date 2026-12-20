@@ -147,6 +147,7 @@ class WatchTests(TestCase):
                 self.assertEqual(json.loads(body), snapshot(self.ledger))
                 self.assertEqual(read("/snapshot?jobs=1", auth)[0], 404)
                 self.assertEqual(read("/rpc", auth)[0], 404)
+                self.assertEqual(read("/graph.js", {})[0], 200)
                 self.assertNotIn(b"fixture-access", read("/", {})[1])
             finally:
                 server.shutdown()

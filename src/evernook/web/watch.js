@@ -35,6 +35,8 @@ let data;
 let traceId;
 let timer;
 let generation = 0;
+let activeView = "overview";
+let lastMainView = "overview";
 
 function node(tag, text, className) {
   const el = document.createElement(tag);
@@ -55,17 +57,27 @@ function byline(row) {
   return [date(row.occurred), roles[row.role] || row.role, entryName(row.entry)].join(" · ");
 }
 
-function showRecords(records) {
-  lookup("records").hidden = !records;
-  lookup("overview").hidden = records;
-  lookup("quick-search").hidden = records;
-  lookup("records-tab").setAttribute("aria-pressed", String(records));
-  lookup("overview-tab").setAttribute("aria-pressed", String(!records));
-  if (records) return explorer.refresh();
+function showView(name) {
+  activeView = name;
+  if (name === "overview" || name === "graph") lastMainView = name;
+  lookup("overview").hidden = name !== "overview";
+  lookup("graph-view").hidden = name !== "graph";
+  lookup("records").hidden = name !== "records";
+  lookup("quick-search").hidden = name !== "overview";
+  lookup("overview-tab").setAttribute("aria-pressed", String(name === "overview"));
+  lookup("graph-tab").setAttribute("aria-pressed", String(name === "graph"));
+  lookup("records-tab").setAttribute("aria-pressed", String(name === "records"));
+  if (name === "records") return explorer.refresh();
   explorer.clear();
+  if (name === "graph") return memoryGraph.refresh(data?.checkpoint);
 }
 
-lookup("overview-tab").addEventListener("click", () => showRecords(false));
+function showRecords(records) {
+  return showView(records ? "records" : lastMainView);
+}
+
+lookup("overview-tab").addEventListener("click", () => showView("overview"));
+lookup("graph-tab").addEventListener("click", () => showView("graph"));
 lookup("records-tab").addEventListener("click", () => {
   if (lookup("records").hidden) explorer.open({resource:data?.distribution.total ? "memories" : "evidence"});
 });
@@ -78,8 +90,12 @@ lookup("quick-search").addEventListener("submit", event => {
 document.addEventListener("keydown", event => {
   if (event.isComposing || event.altKey || event.metaKey || event.ctrlKey) return;
   if (event.key === "Escape") {
-    if (document.activeElement?.matches("#quick-text")) {
+    if (document.activeElement?.matches("#quick-text, #graph-filter")) {
       document.activeElement.blur();
+      return;
+    }
+    if (activeView === "graph" && !lookup("graph-inspector").hidden) {
+      lookup("graph-inspector-close").click();
       return;
     }
     if (!lookup("records").hidden && !event.target.closest("input,select,textarea,[contenteditable]")) {
@@ -88,8 +104,8 @@ document.addEventListener("keydown", event => {
     return;
   }
   if (event.key !== "/" || event.target.closest("input,select,textarea,[contenteditable]")) return;
-  const input = lookup(lookup("records").hidden ? "quick-text" : "search");
-  if (input.closest("[hidden]")) return;
+  const input = lookup(activeView === "graph" ? "graph-filter" : lookup("records").hidden ? "quick-text" : "search");
+  if (!input || input.closest("[hidden]")) return;
   event.preventDefault();
   input.focus();
   input.select();
@@ -217,11 +233,14 @@ function drawTrace(rows) {
   const output = node("div", null, "trace-output");
   const state = row.state === "current" ? "当前生效" : "历史版本";
   const details = explorer.link("查看记忆详情", {resource:"memory_detail",id:row.id});
+  const graphBtn = node("button", "在图谱中展开", "record-link");
+  graphBtn.type = "button";
+  graphBtn.addEventListener("click", () => memoryGraph.open("m:" + row.id));
   if (row.manual) {
     const source = row.sources[0];
     const links = node("div", null, "note-links");
     links.append(explorer.link("查看原话", {resource:"evidence_detail",id:source.id},
-      {start:source.start,end:source.end}), details);
+      {start:source.start,end:source.end}), details, graphBtn);
     output.classList.add("manual");
     output.append(node("h3","本机手记 · " + state), node("p",row.text),
       node("div","逐字保存于 " + date(source.occurred), "meta"), links);
@@ -233,8 +252,10 @@ function drawTrace(rows) {
     const joint = node("i", null, "joint");
     joint.setAttribute("aria-hidden", "true");
     link.append(joint, node("span", row.confirmed ? "人工确认" : "自动采纳"));
+    const links = node("div", null, "note-links");
+    links.append(details, graphBtn);
     output.append(node("h3", (kinds[row.kind] || row.kind) + " · " + state), node("p", row.text),
-      node("div", "采纳于 " + date(row.decided), "meta"), details);
+      node("div", "采纳于 " + date(row.decided), "meta"), links);
     flow.append(input, link);
   }
   flow.append(output);
@@ -376,6 +397,7 @@ function clearData(message) {
   lookup("signal").classList.remove("live");
   lookup("sync").textContent = "每 3 秒刷新";
   explorer.clear();
+  if (typeof memoryGraph !== "undefined") memoryGraph.clear();
   for (const id of ["today-open","pending-open","runs-open"]) lookup(id).disabled = true;
   lookup("pending-open").classList.remove("has-pending");
   for (const id of ["today-count","pending-count","queue-state"]) lookup(id).textContent = "—";
@@ -417,6 +439,7 @@ async function refresh() {
     if (!previous || previous.dream_at !== next.dream_at || JSON.stringify(previous.diagnostics) !== JSON.stringify(next.diagnostics))
       drawJobs(next.diagnostics, next.dream_at, next.local_mode, next.desktop);
     if (!lookup("records").hidden) await explorer.refresh(next.checkpoint);
+    if (!lookup("graph-view").hidden) await memoryGraph.refresh(next.checkpoint);
     if (request !== generation) return;
     lookup("signal").textContent = "观察台已连接";
     lookup("signal").classList.add("live");
