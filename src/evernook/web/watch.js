@@ -37,6 +37,7 @@ let timer;
 let generation = 0;
 let activeView = "overview";
 let lastMainView = "overview";
+let overviewEtag = null;
 
 function node(tag, text, className) {
   const el = document.createElement(tag);
@@ -389,13 +390,20 @@ function drawJobs(diagnostics, at, local, desktop) {
   target.append(explorer.link("查看逐次运行记录", {resource:"runs"}));
 }
 
-function clearData(message) {
+function clearData(message, { banner = "", retryable = false } = {}) {
   data = undefined;
   traceId = undefined;
+  overviewEtag = null;
   lookup("trace-prev").disabled = lookup("trace-next").disabled = true;
   lookup("signal").textContent = message;
   lookup("signal").classList.remove("live");
   lookup("sync").textContent = "每 3 秒刷新";
+  const bar = lookup("offline-bar");
+  if (bar) {
+    bar.hidden = !banner;
+    lookup("offline-reason").textContent = banner;
+    lookup("offline-retry").hidden = !retryable;
+  }
   explorer.clear();
   if (typeof memoryGraph !== "undefined") memoryGraph.clear();
   for (const id of ["today-open","pending-open","runs-open"]) lookup(id).disabled = true;
@@ -411,21 +419,40 @@ function clearData(message) {
     "distribution-total","reviews","jobs","trace-body","trace-index"]) lookup(id).replaceChildren();
 }
 
+lookup("offline-retry")?.addEventListener("click", refresh);
+
 async function refresh() {
   const request = ++generation;
   clearTimeout(timer);
   if (document.hidden) { clearData("已暂停"); return; }
   try {
-    const response = await fetch("/overview", {headers:{Authorization:"Bearer " + (access || "")},
-      cache:"no-store", signal:AbortSignal.timeout(5000)});
+    const headers = { Authorization: "Bearer " + (access || "") };
+    if (overviewEtag && data) headers["If-None-Match"] = overviewEtag;
+    const response = await fetch("/overview", {
+      headers, cache: "no-store", signal: AbortSignal.timeout(5000)
+    });
     if (request !== generation) return;
     if (response.status === 403) {
-      clearData("请打开终端中的完整链接");
+      clearData("链接未授权或已过期", {
+        banner: "观察链接未授权或已失效，请从桌面端或本机终端重新打开完整链接。",
+        retryable: false
+      });
+      return;
+    }
+    if (response.status === 304 && data) {
+      if (lookup("offline-bar")) lookup("offline-bar").hidden = true;
+      lookup("signal").textContent = "观察台已连接";
+      lookup("signal").classList.add("live");
+      lookup("sync").textContent = "同步于 " + new Date().toLocaleTimeString("zh-CN", {hour12:false});
+      timer = setTimeout(refresh, 3000);
       return;
     }
     if (!response.ok) throw new Error();
+    const etag = response.headers.get("ETag");
     const next = await response.json();
     if (request !== generation) return;
+    overviewEtag = etag;
+    if (lookup("offline-bar")) lookup("offline-bar").hidden = true;
     const previous = data;
     data = next;
     lookup("pending-count").textContent = String(next.pending_total);
@@ -445,7 +472,10 @@ async function refresh() {
     lookup("signal").classList.add("live");
     lookup("sync").textContent = "同步于 " + new Date().toLocaleTimeString("zh-CN", {hour12:false});
   } catch {
-    if (request === generation) clearData("暂时无法读取，正在重试");
+    if (request === generation) clearData("暂时无法读取，正在重试", {
+      banner: "无法连接到本机观察服务，请确认 EverNook 桌面端或终端服务仍在运行。",
+      retryable: true
+    });
   }
   if (request === generation) timer = setTimeout(refresh, 3000);
 }

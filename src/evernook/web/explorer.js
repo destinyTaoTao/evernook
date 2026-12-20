@@ -124,6 +124,56 @@ const explorer = (() => {
     return text;
   }
 
+  function inlineQuotes(memoryId) {
+    const details = node("details", null, "inline-quotes");
+    const summary = node("summary", "展开引文");
+    const body = node("div", null, "inline-quotes-body");
+    details.append(summary, body);
+    let loaded = false;
+    details.addEventListener("toggle", async () => {
+      if (!details.open || loaded) return;
+      loaded = true;
+      body.replaceChildren(node("p", "正在读取引文…", "meta"));
+      try {
+        const res = await fetch("/query", {
+          method: "POST",
+          cache: "no-store",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer " + (access || "") },
+          body: JSON.stringify({ resource: "memory_detail", id: memoryId }),
+          signal: AbortSignal.timeout(8000)
+        });
+        if (!res.ok) throw new Error();
+        const item = await res.json();
+        if (!item.sources?.length) {
+          body.replaceChildren(node("p", "该条目暂无直接引文。", "meta"));
+          return;
+        }
+        const frag = document.createDocumentFragment();
+        for (const s of item.sources) {
+          const q = node("blockquote", s.quote + (s.clipped ? "…" : ""));
+          field(q, entryName(s.entry), s.start + "–" + s.end);
+          q.append(evidenceLink(s.id, "核对原话", { start: s.start, end: s.end }));
+          frag.append(q);
+        }
+        body.replaceChildren(frag);
+      } catch {
+        loaded = false;
+        body.replaceChildren(node("p", "未能加载引文，可点击展开重试。", "meta"));
+      }
+    });
+    return details;
+  }
+
+  function skeletonRows() {
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < 3; i++) {
+      const row = node("div", null, "skeleton-row");
+      row.append(node("span", null, "sk-bar sk-short"), node("span", null, "sk-bar sk-long"));
+      frag.append(row);
+    }
+    return frag;
+  }
+
   function record(row) {
     const el = node("article",null,"memory");
     const range = row.match_start != null ? {start:row.match_start,end:row.match_end} : undefined;
@@ -165,7 +215,13 @@ const explorer = (() => {
           node("time",format(row.created_at)));
         el.append(heading,passage(row,range,true));
         if (version) field(el,"生效",format(row.valid_at));
-        el.append(memoryLink(row.id,"查看详情与来源",range));
+        const actionRow = node("div", null, "record-actions");
+        actionRow.append(memoryLink(row.id,"查看详情与来源",range));
+        const graphLink = node("button", "在图谱中定位", "record-link");
+        graphLink.type = "button";
+        graphLink.addEventListener("click", () => memoryGraph.open("m:" + row.id));
+        actionRow.append(graphLink);
+        el.append(actionRow, inlineQuotes(row.id));
         if (row.relation) field(el,"关联",row.relation === "citation" ? "直接引用" : "参与生成");
     }
     return el;
@@ -233,6 +289,7 @@ const explorer = (() => {
     if (!previous) {
       info.textContent = "正在查询…";
       results.setAttribute("aria-busy", "true");
+      results.replaceChildren(skeletonRows());
     }
     try {
       const response = await fetch("/query",{method:"POST",cache:"no-store",headers:{"Content-Type":"application/json",

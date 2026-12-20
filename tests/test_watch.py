@@ -227,29 +227,42 @@ class WatchTests(TestCase):
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                def fetch_overview():
+                def fetch_overview(etag=None):
                     conn = HTTPConnection("127.0.0.1", server.server_port, timeout=3)
                     try:
-                        conn.request("GET", "/overview", headers={"Authorization": "Bearer cache-token"})
+                        headers = {"Authorization": "Bearer cache-token"}
+                        if etag:
+                            headers["If-None-Match"] = etag
+                        conn.request("GET", "/overview", headers=headers)
                         response = conn.getresponse()
-                        self.assertEqual(response.status, 200)
-                        return json.loads(response.read())
+                        raw = response.read()
+                        return response.status, response.getheader("ETag"), json.loads(raw) if raw else None
                     finally:
                         conn.close()
 
                 with patch("evernook.watch._reviews", wraps=__import__("evernook.watch", fromlist=["_reviews"])._reviews) as reviews_spy:
-                    first = fetch_overview()
-                    second = fetch_overview()
-                    self.assertEqual(first, second)
+                    status1, etag1, first = fetch_overview()
+                    self.assertEqual(status1, 200)
+                    self.assertTrue(etag1 and etag1.startswith('W/"'))
+                    status2, etag2, second = fetch_overview()
+                    self.assertEqual((status2, etag2, second), (200, etag1, first))
+                    self.assertEqual(reviews_spy.call_count, 1)
+
+                    status304, etag304, empty = fetch_overview(etag1)
+                    self.assertEqual((status304, etag304, empty), (304, etag1, None))
                     self.assertEqual(reviews_spy.call_count, 1)
 
                     dream_schedule.set_time(self.ledger, "03:30", datetime.now().astimezone())
-                    updated_schedule = fetch_overview()
+                    status_sched, etag_sched, updated_schedule = fetch_overview(etag1)
+                    self.assertEqual(status_sched, 200)
+                    self.assertNotEqual(etag_sched, etag1)
                     self.assertEqual(updated_schedule["dream_at"], "03:30")
                     self.assertEqual(reviews_spy.call_count, 1)
 
                     Memory(self.ledger).note("合成缓存失效样例 JM-901")
-                    after_write = fetch_overview()
+                    status_write, etag_write, after_write = fetch_overview(etag_sched)
+                    self.assertEqual(status_write, 200)
+                    self.assertNotEqual(etag_write, etag_sched)
                     self.assertEqual(after_write["entry_total"], 1)
                     self.assertEqual(len(after_write["reviews"]), 1)
                     self.assertEqual(reviews_spy.call_count, 2)

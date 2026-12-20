@@ -3,6 +3,7 @@
 from datetime import UTC, datetime, time, timedelta
 from collections.abc import Callable
 import errno
+import hashlib
 from hmac import compare_digest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
@@ -142,7 +143,7 @@ def viewer_server(ledger: Ledger, access: str, *, jobs: bool = False, local_mode
                   desktop: bool = False) -> ThreadingHTTPServer:
     cache_lock = Lock()
     cached_totals: tuple[str, dict[str, Any]] | None = None
-    cached_overview: tuple[str, str, dict[str, Any], bytes | None] | None = None
+    cached_overview: tuple[str, str, dict[str, Any], bytes | None, str | None] | None = None
     flags: dict[str, Any] = {}
     if local_mode:
         flags["local_mode"] = True
@@ -161,7 +162,7 @@ def viewer_server(ledger: Ledger, access: str, *, jobs: bool = False, local_mode
             cached_totals = (stamp, values)
         return values
 
-    def overview_body() -> bytes:
+    def overview_body() -> tuple[bytes, str]:
         nonlocal cached_overview
         now = timestamp()
         today = datetime.fromisoformat(now).astimezone().date().isoformat()
@@ -171,8 +172,8 @@ def viewer_server(ledger: Ledger, access: str, *, jobs: bool = False, local_mode
             with cache_lock:
                 previous = cached_overview
             if previous is not None and previous[0] == stamp and previous[1] == today:
-                if not jobs and previous[3] is not None:
-                    return previous[3]
+                if not jobs and previous[3] is not None and previous[4] is not None:
+                    return previous[3], previous[4]
                 base = previous[2]
             else:
                 base = {
@@ -183,12 +184,14 @@ def viewer_server(ledger: Ledger, access: str, *, jobs: bool = False, local_mode
                     **flags,
                 }
                 encoded = None if jobs else encode(base).encode()
+                tag = f'W/"{hashlib.sha256(encoded).hexdigest()[:24]}"' if encoded is not None else None
                 with cache_lock:
-                    cached_overview = (stamp, today, base, encoded)
-                if encoded is not None:
-                    return encoded
+                    cached_overview = (stamp, today, base, encoded, tag)
+                if encoded is not None and tag is not None:
+                    return encoded, tag
             payload = {**base, **_diagnostics(db)}
-        return encode(payload).encode()
+        body = encode(payload).encode()
+        return body, f'W/"{hashlib.sha256(body).hexdigest()[:24]}"'
 
     class Handler(BaseHTTPRequestHandler):
         def setup(self) -> None:
@@ -198,17 +201,22 @@ def viewer_server(ledger: Ledger, access: str, *, jobs: bool = False, local_mode
         def log_message(self, format: str, *args: Any) -> None:
             pass
 
-        def _send(self, status: int, body: bytes = b"", mime: str = "text/plain") -> None:
+        def _send(self, status: int, body: bytes = b"", mime: str = "text/plain", *, etag: str | None = None) -> None:
             self.send_response(status)
-            self.send_header("Content-Type", mime + "; charset=utf-8")
+            if status != 304:
+                self.send_header("Content-Type", mime + "; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; "
                              "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
-            self.send_header("Content-Length", str(len(body)))
+            if etag is not None:
+                self.send_header("ETag", etag)
+            if status != 304:
+                self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            if status != 304:
+                self.wfile.write(body)
 
         def _local(self) -> bool:
             host = "127.0.0.1:" + str(cast(tuple[str, int], self.server.server_address)[1])
@@ -238,11 +246,16 @@ def viewer_server(ledger: Ledger, access: str, *, jobs: bool = False, local_mode
                 return
             try:
                 if self.path == "/overview":
-                    body = overview_body()
-                else:
-                    overview = snapshot(ledger, jobs=jobs, previews=True, totals=counts)
-                    overview.update(flags)
-                    body = encode(overview).encode()
+                    body, etag = overview_body()
+                    inm = self.headers.get("If-None-Match", "")
+                    if inm and any(compare_digest(part.strip(), etag) for part in inm.split(",")):
+                        self._send(304, etag=etag)
+                        return
+                    self._send(200, body, "application/json", etag=etag)
+                    return
+                overview = snapshot(ledger, jobs=jobs, previews=True, totals=counts)
+                overview.update(flags)
+                body = encode(overview).encode()
             except (MemoryFailure, OSError, sqlite3.Error):
                 self._send(503)
                 return

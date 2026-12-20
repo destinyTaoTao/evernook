@@ -451,6 +451,7 @@ const memoryGraph = (() => {
 
     const focusActive = Boolean(chainNodes || searchMatches);
     svg.classList.toggle("has-focus", focusActive);
+    svg.classList.toggle("is-ego", Boolean(egoFocusId));
 
     for (const [id, el] of nodeElements) {
       const onChain = chainNodes ? chainNodes.has(id) : false;
