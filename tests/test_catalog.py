@@ -324,6 +324,45 @@ class CatalogTests(TestCase):
         self.assertNotIn("m:" + ep1, {n["id"] for n in after_hide["nodes"]})
 
         # Invalid arguments fail closed.
-        for bad in ({"limit": 0}, {"limit": 121}, {"limit": True}, {"topic": "不存在主题"}, {"state": "bad"}):
+        for bad in ({"limit": 0}, {"limit": 121}, {"limit": True}, {"topic": "不存在主题"}, {"state": "bad"},
+                    {"focus_id": "missing"}, {"focus_id": private.id}):
             with self.subTest(bad=bad), self.assertRaises(MemoryFailure):
                 self.read("graph", **bad)
+
+    def test_graph_focus_id_locates_older_memory_or_evidence_beyond_recent_limit(self):
+        old_ev = self.source("old-ev", "历史纸样编号 OLD-808")
+        old_f1 = self.publish(Draft("fact", "old_code", "旧编号 OLD-808", (old_ev,), topic="工作项目"))
+        old_ev2 = self.source("old-ev2", "更正为 NEW-909")
+        old_f2 = self.publish(Draft("fact", "old_code", "新编号 NEW-909", (old_ev2,),
+                                    action="change", target=old_f1, topic="工作项目"))
+        old_task = self.publish(Draft("active", "old_task", "核对 NEW-909 纸样", (old_ev2,),
+                                      fact_versions=(old_f2,), topic="工作项目"))
+        # Add newer unrelated memories so the old chain falls outside limit=2.
+        filler = self.source("filler", "近期无关记录")
+        with self.ledger.transaction(write=True) as db:
+            for i in range(6):
+                self.memory._propose(db, Draft("episode", f"recent-{i}", f"近期摘要 {i}", (filler,)), materialize=True)
+
+        recent_only = self.read("graph", limit=2)
+        self.assertNotIn("m:" + old_f1, {n["id"] for n in recent_only["nodes"]})
+
+        # Focusing on the older fact pulls its entire 3-hop chain (revision + dependent task + citations).
+        focused = self.read("graph", focus_id=old_f1, limit=10)
+        self.assertEqual(focused["focus"], "m:" + old_f1)
+        f_ids = {n["id"] for n in focused["nodes"]}
+        self.assertTrue({"m:" + old_f1, "m:" + old_f2, "m:" + old_task, "e:" + old_ev.id, "e:" + old_ev2.id} <= f_ids)
+        self.assertNotIn("e:" + filler.id, f_ids)
+
+        # Focusing directly on raw evidence (including an un-consolidated one) works cleanly.
+        unlinked = self.source("raw-only", "独立未沉淀原话")
+        ev_focused = self.read("graph", focus_id=unlinked.id)
+        self.assertEqual(ev_focused["focus"], "e:" + unlinked.id)
+        self.assertEqual([n["id"] for n in ev_focused["nodes"]], ["e:" + unlinked.id])
+
+        # Hidden evidence or approval receipt fails closed with item_unavailable.
+        receipt = self.read("memory_detail", id=old_f1)["approval_id"]
+        with self.assertRaisesRegex(MemoryFailure, "item_unavailable"):
+            self.read("graph", focus_id=receipt)
+        self.ledger.hide(unlinked.id)
+        with self.assertRaisesRegex(MemoryFailure, "item_unavailable"):
+            self.read("graph", focus_id=unlinked.id)

@@ -42,9 +42,11 @@ const memoryGraph = (() => {
   let showTopics = false;
   let showBasis = true;
   let filterText = "";
+  let filterTimer = null;
   let selectedId = null;
   let hoveredId = null;
   let pendingFocusId = null;
+  let egoFocusId = null; // raw_id when querying focused ego-graph from backend
 
   let visNodes = [];
   let visEdges = [];
@@ -614,6 +616,11 @@ const memoryGraph = (() => {
       openBtn.type = "button";
       openBtn.addEventListener("click", () => explorer.open({ resource: "memory_detail", id: n.raw_id }));
       actions.append(openBtn);
+      const isFocusedHere = egoFocusId === n.raw_id;
+      const focusBtn = node("button", isFocusedHere ? "返回全局" : "聚焦子图", "gi-secondary");
+      focusBtn.type = "button";
+      focusBtn.addEventListener("click", () => isFocusedHere ? clearEgoFocus() : focusEgo(n.id));
+      actions.append(focusBtn);
       if (n.kind === "fact") {
         const verBtn = node("button", "历次版本", "gi-secondary");
         verBtn.type = "button";
@@ -625,10 +632,16 @@ const memoryGraph = (() => {
       openBtn.type = "button";
       openBtn.addEventListener("click", () => explorer.open({ resource: "evidence_detail", id: n.raw_id }));
       actions.append(openBtn);
+      const isFocusedHere = egoFocusId === n.raw_id;
+      const focusBtn = node("button", isFocusedHere ? "返回全局" : "聚焦子图", "gi-secondary");
+      focusBtn.type = "button";
+      focusBtn.addEventListener("click", () => isFocusedHere ? clearEgoFocus() : focusEgo(n.id));
+      actions.append(focusBtn);
     } else if (n.type === "topic") {
       const openBtn = node("button", "按此主题筛选图谱", "gi-primary");
       openBtn.type = "button";
       openBtn.addEventListener("click", () => {
+        egoFocusId = null;
         lookup("graph-topic").value = n.raw_id;
         load(true);
       });
@@ -803,6 +816,10 @@ const memoryGraph = (() => {
           selectNode(selectedId === n.id ? null : n.id);
         }
       });
+      g.addEventListener("dblclick", event => {
+        event.stopPropagation();
+        if (n.type === "memory" || n.type === "evidence") focusEgo(n.id);
+      });
 
       nodesLayer.append(g);
       nodeElements.set(n.id, g);
@@ -841,6 +858,118 @@ const memoryGraph = (() => {
     }
   }
 
+  function syncFocusUI() {
+    const pill = lookup("graph-focus-pill");
+    if (pill) pill.hidden = !egoFocusId;
+    const stateSel = lookup("graph-state");
+    const topicSel = lookup("graph-topic");
+    if (stateSel) stateSel.disabled = Boolean(egoFocusId);
+    if (topicSel) topicSel.disabled = Boolean(egoFocusId);
+  }
+
+  function focusEgo(nodeId) {
+    if (!nodeId || !(nodeId.startsWith("m:") || nodeId.startsWith("e:"))) return;
+    egoFocusId = nodeId.slice(2);
+    pendingFocusId = nodeId;
+    if (nodeId.startsWith("e:") && !showEvidence) {
+      showEvidence = true;
+      lookup("graph-toggle-evidence").setAttribute("aria-pressed", "true");
+    }
+    syncFocusUI();
+    load(true);
+  }
+
+  function clearEgoFocus() {
+    egoFocusId = null;
+    pendingFocusId = null;
+    selectedId = null;
+    syncFocusUI();
+    load(true);
+  }
+
+  function exportSvg() {
+    const svg = lookup("graph-svg");
+    const world = lookup("graph-world");
+    if (!svg || !world || !visNodes.length) return;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const n of visNodes) {
+      const p = positions.get(n.id);
+      if (!p) continue;
+      const d = nodeDims(n);
+      minX = Math.min(minX, p.x - d.w / 2);
+      maxX = Math.max(maxX, p.x + d.w / 2);
+      minY = Math.min(minY, p.y - d.h / 2 - (layoutMode === "chain" ? 36 : 0));
+      maxY = Math.max(maxY, p.y + d.h / 2);
+    }
+    if (!Number.isFinite(minX)) return;
+    const pad = 40;
+    const w = Math.ceil(maxX - minX + pad * 2);
+    const h = Math.ceil(maxY - minY + pad * 2);
+    const cs = getComputedStyle(document.documentElement);
+    const v = name => cs.getPropertyValue(name).trim();
+    const clone = svg.cloneNode(true);
+    clone.setAttribute("xmlns", SVG_NS);
+    clone.setAttribute("width", String(w));
+    clone.setAttribute("height", String(h));
+    clone.setAttribute("viewBox", `${Math.floor(minX - pad)} ${Math.floor(minY - pad)} ${w} ${h}`);
+    const cloneWorld = clone.querySelector("#graph-world");
+    if (cloneWorld) cloneWorld.removeAttribute("transform");
+    const bg = svgEl("rect", {
+      x: Math.floor(minX - pad), y: Math.floor(minY - pad), width: w, height: h, fill: v("--bg-inset")
+    });
+    clone.insertBefore(bg, clone.firstChild);
+    const styleEl = svgEl("style");
+    styleEl.textContent = [
+      `text { font-family: ${v("--font-sans")}; }`,
+      `.g-lane-title { fill: ${v("--ink-secondary")}; font-size: 13px; font-weight: 600; font-family: ${v("--font-mono")}; }`,
+      `.g-card { fill: ${v("--bg-surface")}; stroke: ${v("--border-strong")}; stroke-width: 1; }`,
+      `.g-node.is-selected .g-card { stroke: ${v("--accent")}; stroke-width: 2; fill: ${v("--bg-elevated")}; }`,
+      `.g-state-historical .g-card { stroke-dasharray: 4 3; }`,
+      `.g-kind-topic .g-card { fill: ${v("--bg-elevated")}; }`,
+      `.g-kind-topic .g-accent-dot { fill: ${v("--ink-secondary")}; }`,
+      `.g-kind-evidence .g-accent-bar { fill: ${v("--graph-slate")}; }`,
+      `.g-kind-fact .g-accent-bar { fill: ${v("--accent")}; }`,
+      `.g-kind-episode .g-accent-bar { fill: ${v("--graph-cyan")}; }`,
+      `.g-kind-profile .g-accent-bar { fill: ${v("--graph-indigo")}; }`,
+      `.g-kind-action .g-accent-bar { fill: ${v("--amber")}; }`,
+      `.g-kind-insight .g-accent-bar { fill: ${v("--graph-teal")}; }`,
+      `.g-node-meta { fill: ${v("--ink-muted")}; font-size: 11px; font-weight: 550; }`,
+      `.g-node-label, .g-topic-label { fill: ${v("--ink")}; font-size: 12.5px; font-weight: 560; }`,
+      `.g-status-dot.live { fill: ${v("--accent")}; }`,
+      `.g-status-dot.pending { fill: ${v("--amber")}; }`,
+      `.g-status-dot.historical { fill: ${v("--ink-muted")}; }`,
+      `.g-status-dot.rejected { fill: ${v("--danger")}; }`,
+      `.g-edge-path { fill: none; stroke-width: 1.5; stroke-linecap: round; opacity: 0.62; }`,
+      `.g-edge-cite .g-edge-path { stroke: ${v("--accent")}; }`,
+      `.g-edge-basis .g-edge-path { stroke: ${v("--graph-slate")}; stroke-dasharray: 4 4; opacity: 0.4; }`,
+      `.g-edge-revise .g-edge-path { stroke: ${v("--graph-cyan")}; stroke-width: 1.9; opacity: 0.85; }`,
+      `.g-edge-depend .g-edge-path { stroke: ${v("--amber")}; stroke-width: 1.8; opacity: 0.8; }`,
+      `.g-edge-merge .g-edge-path { stroke: ${v("--graph-teal")}; stroke-width: 1.9; opacity: 0.85; }`,
+      `.g-edge-topic .g-edge-path { stroke: ${v("--ink-muted")}; stroke-dasharray: 2 4; opacity: 0.35; }`,
+      `.g-arrow-cite { fill: ${v("--accent")}; } .g-arrow-basis { fill: ${v("--graph-slate")}; }`,
+      `.g-arrow-revise { fill: ${v("--graph-cyan")}; } .g-arrow-depend { fill: ${v("--amber")}; }`,
+      `.g-arrow-merge { fill: ${v("--graph-teal")}; } .g-arrow-topic { fill: ${v("--ink-muted")}; }`,
+      `.g-edge-label { opacity: 0; } .g-edge.is-chain .g-edge-label { opacity: 1; }`,
+      `.g-edge.is-chain .g-edge-path { opacity: 1; stroke-width: 2.4; }`,
+      `.g-edge-label rect { fill: ${v("--bg-surface")}; stroke: ${v("--border-strong")}; stroke-width: 1; }`,
+      `.g-edge-label text { fill: ${v("--ink")}; font-size: 11.5px; font-weight: 600; }`,
+      `.has-focus .g-node:not(.is-chain):not(.is-selected) { opacity: 0.17; }`,
+      `.has-focus .g-edge:not(.is-chain) .g-edge-path { opacity: 0.08; }`
+    ].join("\n");
+    clone.insertBefore(styleEl, clone.firstChild);
+    const xml = '<?xml version="1.0" encoding="UTF-8"?>\n' + new XMLSerializer().serializeToString(clone);
+    const blob = new Blob([xml], { type: "image/svg+xml;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const stamp = new Date().toISOString().slice(0, 10);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `evernook-memory-graph-${stamp}.svg`;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   async function load(force = false, overviewCheckpoint) {
     if (lookup("graph-view").hidden || document.hidden) return;
     if (!force && activeRequest) return;
@@ -848,12 +977,17 @@ const memoryGraph = (() => {
     activeRequest?.abort();
     const controller = new AbortController();
     activeRequest = controller;
+    syncFocusUI();
 
     const args = { resource: "graph", limit: 80 };
-    const stateVal = lookup("graph-state").value;
-    if (stateVal) args.state = stateVal;
-    const topicVal = lookup("graph-topic").value;
-    if (topicVal) args.topic = topicVal;
+    if (egoFocusId) {
+      args.focus_id = egoFocusId;
+    } else {
+      const stateVal = lookup("graph-state").value;
+      if (stateVal) args.state = stateVal;
+      const topicVal = lookup("graph-topic").value;
+      if (topicVal) args.topic = topicVal;
+    }
 
     try {
       const response = await fetch("/query", {
@@ -863,7 +997,16 @@ const memoryGraph = (() => {
         body: JSON.stringify(args),
         signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)])
       });
-      if (!response.ok) throw new Error("unavailable");
+      if (!response.ok) {
+        if (egoFocusId && response.status === 400) {
+          egoFocusId = null;
+          pendingFocusId = null;
+          syncFocusUI();
+          activeRequest = undefined;
+          return load(true);
+        }
+        throw new Error("unavailable");
+      }
       const payload = await response.json();
       if (controller !== activeRequest) return;
       readCheckpoint = payload.checkpoint;
@@ -890,6 +1033,8 @@ const memoryGraph = (() => {
     if (raw && nodeId && nodeMap.has(nodeId)) {
       pendingFocusId = null;
       selectNode(nodeId);
+    } else if (nodeId && (nodeId.startsWith("m:") || nodeId.startsWith("e:"))) {
+      focusEgo(nodeId);
     } else {
       load(true);
     }
@@ -902,6 +1047,8 @@ const memoryGraph = (() => {
     readCheckpoint = undefined;
     selectedId = null;
     hoveredId = null;
+    egoFocusId = null;
+    syncFocusUI();
     lookup("graph-svg")?.replaceChildren();
     lookup("graph-inspector").hidden = true;
   }
@@ -1014,6 +1161,22 @@ const memoryGraph = (() => {
     lookup("graph-filter").addEventListener("input", event => {
       filterText = event.target.value;
       applyHighlight();
+      clearTimeout(filterTimer);
+      const q = filterText.trim().toLowerCase();
+      if (q) {
+        filterTimer = setTimeout(() => {
+          const matches = visNodes.filter(n =>
+            (n.text || "").toLowerCase().includes(q) ||
+            (n.label || "").toLowerCase().includes(q) ||
+            (n.topic || "").toLowerCase().includes(q) ||
+            (n.entry || "").toLowerCase().includes(q) ||
+            (n.slot || "").toLowerCase().includes(q)
+          );
+          if (matches.length) fitSubset(matches, 1.0, 64);
+        }, 180);
+      } else {
+        fitCanvas();
+      }
     });
 
     const zoomBy = factor => {
@@ -1028,6 +1191,8 @@ const memoryGraph = (() => {
     lookup("graph-zoom-in").addEventListener("click", () => zoomBy(1.2));
     lookup("graph-zoom-out").addEventListener("click", () => zoomBy(0.83));
     lookup("graph-fit").addEventListener("click", fitCanvas);
+    lookup("graph-export").addEventListener("click", exportSvg);
+    lookup("graph-focus-pill").addEventListener("click", clearEgoFocus);
     lookup("graph-inspector-close").addEventListener("click", () => selectNode(null));
   }
 

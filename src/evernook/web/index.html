@@ -162,6 +162,7 @@
       <div class="graph-toolbar">
         <div class="graph-title-bar">
           <h2 id="graph-heading" tabindex="-1">记忆图谱</h2>
+          <button type="button" id="graph-focus-pill" class="focus-pill" hidden>聚焦子图 · 返回全局</button>
           <span class="limit" id="graph-stats"></span>
         </div>
         <div class="graph-filters">
@@ -199,6 +200,7 @@
             <span id="graph-zoom-pct">100%</span>
             <button type="button" id="graph-zoom-in" aria-label="放大">+</button>
             <button type="button" id="graph-fit">适配</button>
+            <button type="button" id="graph-export" title="导出当前图谱为本地 SVG 文件">导出 SVG</button>
           </div>
           <div class="graph-legend" aria-hidden="true">
             <span><i class="lg-dot lg-topic"></i>主题</span>

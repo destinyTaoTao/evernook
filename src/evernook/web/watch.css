@@ -1813,8 +1813,25 @@ blockquote .meta {
 
 .graph-title-bar {
   display: flex;
-  align-items: baseline;
-  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+}
+
+.focus-pill {
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--amber);
+  background: var(--amber-soft);
+  border: 1px solid var(--amber-border);
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.focus-pill:hover {
+  background: var(--amber);
+  color: #ffffff;
 }
 
 .graph-filters {
