@@ -35,6 +35,8 @@ const captureLabels = { off: "仅读取", normal: "普通问答", private: "私�
 
 let online = false, busy = false, checking = false, pending = null, quitPending = false;
 let selected = "codex", profiles = [], checked = false;
+const sessionNotes = [];
+const currentTheme = () => document.documentElement.dataset.theme === "light" ? "light" : "dark";
 const mode = () => $("compose").elements.privacy.value;
 const capture = () => $("pair").elements.capture.value;
 const byteLength = () => encoder.encode($("text").value).length;
@@ -165,6 +167,47 @@ function edit() {
   sync();
 }
 
+function renderRecentNotes() {
+  const box = $("recent-notes");
+  const list = $("recent-list");
+  if (!sessionNotes.length) {
+    box.hidden = true;
+    list.replaceChildren();
+    return;
+  }
+  box.hidden = false;
+  $("recent-viewer").hidden = !sessionNotes.some(item => item.privacy === "normal");
+  const frag = document.createDocumentFragment();
+  for (const item of sessionNotes) {
+    const li = document.createElement("li");
+    const tag = document.createElement("span");
+    tag.className = "recent-tag" + (item.privacy === "private" ? " private" : "");
+    tag.textContent = item.privacy === "private" ? "私密" : "普通";
+    const snippet = document.createElement("span");
+    snippet.className = "recent-snippet";
+    snippet.textContent = item.label;
+    const at = document.createElement("span");
+    at.className = "recent-time";
+    at.textContent = item.at;
+    li.append(tag, snippet, at);
+    frag.append(li);
+  }
+  list.replaceChildren(frag);
+}
+
+function recordSessionNote(saved, text, privacy) {
+  const compact = " ".concat(text).trim().replace(/\s+/g, " ");
+  const label = privacy === "private"
+    ? "私密手记已入账 · 回执 " + String(saved.id || "").slice(0, 8)
+    : (compact.length > 44 ? compact.slice(0, 44) + "…" : compact);
+  const at = new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+  if (!sessionNotes.some(item => item.id && item.id === saved.id)) {
+    sessionNotes.unshift({ id: saved.id, privacy, label, at });
+    if (sessionNotes.length > 5) sessionNotes.pop();
+    renderRecentNotes();
+  }
+}
+
 $("compose").addEventListener("input", edit);
 $("compose").addEventListener("submit", event => {
   event.preventDefault();
@@ -181,6 +224,7 @@ $("compose").addEventListener("submit", event => {
       feedback("note-status", "正在保存…");
       const saved = await invoke(pending);
       pending = null;
+      recordSessionNote(saved, text, privacy);
       $("text").value = "";
       edit();
       feedback("note-status", (saved.created ? "已保存" : "已核对，手记已存在") +
@@ -305,9 +349,11 @@ function page(id) {
   }
 }
 
+const openViewer = () => run(() => invoke({ op: "viewer", theme: currentTheme() }));
 for (const tab of tabs) tab.onclick = () => page(tab.dataset.tab);
 $("refresh").onclick = () => run(() => inspect(true), "agent-status");
-$("viewer").onclick = () => run(() => invoke({ op: "viewer" }));
+$("viewer").onclick = openViewer;
+$("recent-viewer").onclick = openViewer;
 $("folder").onclick = () => run(() => invoke({ op: "open" }));
 $("profile-folder").onclick = () => run(() => invoke({ op: "open", host: selected }));
 $("retry").onclick = start;

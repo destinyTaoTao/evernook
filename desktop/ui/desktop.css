@@ -663,6 +663,85 @@ kbd {
   color: var(--danger);
 }
 
+/* Session-Only Saved Receipts Strip */
+.recent-notes {
+  margin-top: 18px;
+  padding: 13px 16px;
+  border-radius: 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+}
+
+.recent-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  margin-bottom: 8px;
+}
+
+.text-link {
+  padding: 2px 6px;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--accent);
+}
+
+.text-link:hover:not(:disabled) {
+  background: var(--accent-soft);
+}
+
+#recent-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+
+#recent-list li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--bg-inset);
+}
+
+.recent-tag {
+  flex: none;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.recent-tag.private {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.recent-snippet {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+}
+
+.recent-time {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
 /* Agents Section */
 #host-list {
   display: flex;

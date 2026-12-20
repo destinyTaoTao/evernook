@@ -29,12 +29,22 @@ enum Host {
     Generic,
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Theme {
+    Dark,
+    Light,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 enum Action {
     Start,
     Ping,
-    Viewer,
+    Viewer {
+        #[serde(default)]
+        theme: Option<Theme>,
+    },
     Quit,
     Open {
         host: Option<Host>,
@@ -111,8 +121,26 @@ fn request_quit(app: &AppHandle) {
     let _ = app.emit_to("main", "request-quit", ());
 }
 
-fn viewer(app: &AppHandle, url: Url) -> Result<(), Failure> {
+fn viewer(app: &AppHandle, url: Url, theme: Option<Theme>) -> Result<(), Failure> {
+    let selected = theme.unwrap_or(Theme::Dark);
+    let init_script = match selected {
+        Theme::Light => "try{localStorage.setItem('evernook-theme','light')}catch{}",
+        Theme::Dark => "try{localStorage.setItem('evernook-theme','dark')}catch{}",
+    };
+    let live_script = match selected {
+        Theme::Light => {
+            "try{localStorage.setItem('evernook-theme','light');document.documentElement.dataset.theme='light'}catch{}"
+        }
+        Theme::Dark => {
+            "try{localStorage.setItem('evernook-theme','dark');document.documentElement.dataset.theme='dark'}catch{}"
+        }
+    };
+    let bg = match selected {
+        Theme::Light => Color(250, 250, 250, 255),
+        Theme::Dark => Color(20, 20, 20, 255),
+    };
     if let Some(window) = app.get_webview_window("viewer") {
+        let _ = window.eval(live_script);
         let _ = window.unminimize();
         let _ = window.show();
         return window.set_focus().map_err(|_| "window_failed");
@@ -122,7 +150,8 @@ fn viewer(app: &AppHandle, url: Url) -> Result<(), Failure> {
         .title("记忆观察台 · 忆栖")
         .inner_size(1150., 800.)
         .min_inner_size(640., 500.)
-        .background_color(Color(20, 20, 20, 255))
+        .background_color(bg)
+        .initialization_script(init_script)
         .incognito(true)
         .disable_drag_drop_handler()
         .on_navigation(move |url| {
@@ -175,7 +204,9 @@ fn execute(app: &AppHandle, action: Action) -> Result<Value, Failure> {
     }
     let core = slot.as_mut().ok_or("core_stopped")?;
     let request = match action {
-        Action::Start | Action::Ping | Action::Viewer | Action::Open { .. } => json!({"op":"ping"}),
+        Action::Start | Action::Ping | Action::Viewer { .. } | Action::Open { .. } => {
+            json!({"op":"ping"})
+        }
         _ => serde_json::to_value(&action).map_err(|_| "invalid_request")?,
     };
     let reply = match core.call(request) {
@@ -192,10 +223,10 @@ fn execute(app: &AppHandle, action: Action) -> Result<Value, Failure> {
     match action {
         Action::Start => Ok(json!({"root":core.ready.root, "port":core.ready.port,
                                    "version":env!("CARGO_PKG_VERSION")})),
-        Action::Viewer => {
+        Action::Viewer { theme } => {
             let url = viewer_url(&core.ready.viewer)?;
             drop(slot);
-            viewer(app, url)?;
+            viewer(app, url, theme)?;
             Ok(json!({}))
         }
         Action::Open { host } => {
@@ -324,8 +355,16 @@ mod tests {
             r#"{"op":"shell","command":"help"}"#,
             r#"{"op":"open","path":"C:/"}"#,
             r#"{"op":"connect","host":"../","capture":"normal"}"#,
+            r#"{"op":"viewer","theme":"script"}"#,
         ] {
             assert!(serde_json::from_str::<Action>(body).is_err());
+        }
+        for good in [
+            r#"{"op":"viewer"}"#,
+            r#"{"op":"viewer","theme":"dark"}"#,
+            r#"{"op":"viewer","theme":"light"}"#,
+        ] {
+            assert!(serde_json::from_str::<Action>(good).is_ok());
         }
     }
 }
