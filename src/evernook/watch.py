@@ -9,6 +9,7 @@ from importlib.resources import files
 import json
 import secrets
 import sqlite3
+from threading import Lock
 from typing import Any, cast
 import webbrowser
 
@@ -57,6 +58,36 @@ def _totals(db: sqlite3.Connection, distribution: Callable[[sqlite3.Connection],
             "pending_total": query(db, 0, "memories", state="pending", limit=1)["total"]}
 
 
+def _reviews(db: sqlite3.Connection) -> list[dict[str, Any]]:
+    # Model-produced drafts have a persisted input basis. Owner edits and direct proposals do not.
+    reviews = []
+    classify = _classifier(db, 0)
+    candidates = db.execute("""SELECT m.* FROM memories m WHERE m.state='active' AND m.privacy=0
+                               AND (EXISTS (SELECT 1 FROM memory_basis b WHERE b.memory=m.id)
+                               OR (m.kind='episode' AND m.slot GLOB 'note.*' AND EXISTS (
+                                   SELECT 1 FROM refs r JOIN evidence e ON e.id=r.evidence
+                                   WHERE r.memory=m.id AND e.entry='@notes' AND m.slot='note.'||e.id)))
+                               ORDER BY m.decided DESC,m.seq DESC LIMIT 60""")
+    for row in candidates:
+        if readable_memory(db, 0, row["id"]) is not None:
+            sources = _quotes(db, row["id"])
+            manual = any(r["entry"] == "@notes" and row["slot"] == "note." + r["id"] for r in sources)
+            reviews.append({"id": row["id"], "kind": row["kind"], "text": row["body"],
+                            "created": row["known"], "decided": row["decided"], "confirmed": bool(row["approval"]),
+                            "state": classify(row), "sources": sources, **({"manual": True} if manual else {})})
+            if len(reviews) == 10:
+                break
+    return reviews
+
+
+def _diagnostics(db: sqlite3.Connection) -> dict[str, Any]:
+    configured = db.execute("SELECT 1 FROM sqlite_master WHERE name='dream_schedule'").fetchone()
+    return {
+        "diagnostics": Meditation.job_status(db),
+        "dream_at": dream_schedule.read(db)[0] if configured else dream_schedule.DEFAULT_AT,
+    }
+
+
 def snapshot(ledger: Ledger, *, jobs: bool = False, previews: bool = True,
              distribution: Callable[[sqlite3.Connection], dict[str, Any]] | None = None,
              totals: Callable[[sqlite3.Connection], dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -81,24 +112,7 @@ def snapshot(ledger: Ledger, *, jobs: bool = False, previews: bool = True,
                 items.append({"id": row["id"], "kind": row["kind"], "text": row["body"],
                               "decided": row["decided"], "sources": _quotes(db, row["id"])})
 
-        # Model-produced drafts have a persisted input basis. Owner edits and direct proposals do not.
-        reviews = []
-        classify = _classifier(db, 0)
-        candidates = db.execute("""SELECT m.* FROM memories m WHERE m.state='active' AND m.privacy=0
-                                   AND (EXISTS (SELECT 1 FROM memory_basis b WHERE b.memory=m.id)
-                                   OR (m.kind='episode' AND m.slot GLOB 'note.*' AND EXISTS (
-                                       SELECT 1 FROM refs r JOIN evidence e ON e.id=r.evidence
-                                       WHERE r.memory=m.id AND e.entry='@notes' AND m.slot='note.'||e.id)))
-                                   ORDER BY m.decided DESC,m.seq DESC LIMIT 60""")
-        for row in candidates:
-            if readable_memory(db, 0, row["id"]) is not None:
-                sources = _quotes(db, row["id"])
-                manual = any(r["entry"] == "@notes" and row["slot"] == "note." + r["id"] for r in sources)
-                reviews.append({"id": row["id"], "kind": row["kind"], "text": row["body"],
-                                "created": row["known"], "decided": row["decided"], "confirmed": bool(row["approval"]),
-                                "state": classify(row), "sources": sources, **({"manual": True} if manual else {})})
-                if len(reviews) == 10:
-                    break
+        reviews = _reviews(db)
         if previews:
             recent = db.execute("""SELECT e.entry,e.role,e.occurred,substr(e.body,1,600) AS text,
                                    length(e.body)>600 AS clipped FROM evidence e
@@ -114,9 +128,7 @@ def snapshot(ledger: Ledger, *, jobs: bool = False, previews: bool = True,
         else:
             result["checkpoint"] = checkpoint(db, 0)
         if jobs:
-            result["diagnostics"] = Meditation.job_status(db)
-            configured = db.execute("SELECT 1 FROM sqlite_master WHERE name='dream_schedule'").fetchone()
-            result["dream_at"] = dream_schedule.read(db)[0] if configured else dream_schedule.DEFAULT_AT
+            result.update(_diagnostics(db))
         return result
 
 
@@ -127,17 +139,55 @@ ASSETS = {"/": ("index.html", "text/html"), "/watch.js": ("watch.js", "text/java
 
 def viewer_server(ledger: Ledger, access: str, *, jobs: bool = False, local_mode: bool = False,
                   desktop: bool = False) -> ThreadingHTTPServer:
-    cached: tuple[str, dict[str, Any]] | None = None
+    cache_lock = Lock()
+    cached_totals: tuple[str, dict[str, Any]] | None = None
+    cached_overview: tuple[str, str, dict[str, Any], bytes | None] | None = None
+    flags: dict[str, Any] = {}
+    if local_mode:
+        flags["local_mode"] = True
+    if desktop:
+        flags["desktop"] = True
 
     def counts(db: sqlite3.Connection) -> dict[str, Any]:
-        nonlocal cached
+        nonlocal cached_totals
         stamp = checkpoint(db, 0)
-        previous = cached
+        with cache_lock:
+            previous = cached_totals
         if previous and previous[0] == stamp:
             return previous[1]
         values = _totals(db)
-        cached = (stamp, values)
+        with cache_lock:
+            cached_totals = (stamp, values)
         return values
+
+    def overview_body() -> bytes:
+        nonlocal cached_overview
+        now = timestamp()
+        today = datetime.fromisoformat(now).astimezone().date().isoformat()
+        with ledger.transaction() as db:
+            db.execute("PRAGMA query_only=ON")
+            stamp = checkpoint(db, 0)
+            with cache_lock:
+                previous = cached_overview
+            if previous is not None and previous[0] == stamp and previous[1] == today:
+                if not jobs and previous[3] is not None:
+                    return previous[3]
+                base = previous[2]
+            else:
+                base = {
+                    "activity": _activity(db, now),
+                    "reviews": _reviews(db),
+                    **_totals(db),
+                    "checkpoint": stamp,
+                    **flags,
+                }
+                encoded = None if jobs else encode(base).encode()
+                with cache_lock:
+                    cached_overview = (stamp, today, base, encoded)
+                if encoded is not None:
+                    return encoded
+            payload = {**base, **_diagnostics(db)}
+        return encode(payload).encode()
 
     class Handler(BaseHTTPRequestHandler):
         def setup(self) -> None:
@@ -186,12 +236,12 @@ def viewer_server(ledger: Ledger, access: str, *, jobs: bool = False, local_mode
             if not self._authorized():
                 return
             try:
-                overview = snapshot(ledger, jobs=jobs, previews=self.path == "/snapshot", totals=counts)
-                if local_mode:
-                    overview["local_mode"] = True
-                if desktop:
-                    overview["desktop"] = True
-                body = encode(overview).encode()
+                if self.path == "/overview":
+                    body = overview_body()
+                else:
+                    overview = snapshot(ledger, jobs=jobs, previews=True, totals=counts)
+                    overview.update(flags)
+                    body = encode(overview).encode()
             except (MemoryFailure, OSError, sqlite3.Error):
                 self._send(503)
                 return

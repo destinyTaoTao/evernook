@@ -219,3 +219,39 @@ class WatchTests(TestCase):
             view = snapshot(self.ledger, jobs=jobs)
             self.assertEqual(view["reviews"], [])
             self.assertNotIn("样本来源 personal", str(view))
+
+    def test_overview_cache_reuses_unchanged_checkpoint_and_refreshes_on_write_or_schedule(self):
+        self.ledger.ensure_tables(dream_schedule.TABLE)
+        with viewer_server(self.ledger, "cache-token", jobs=True) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                def fetch_overview():
+                    conn = HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+                    try:
+                        conn.request("GET", "/overview", headers={"Authorization": "Bearer cache-token"})
+                        response = conn.getresponse()
+                        self.assertEqual(response.status, 200)
+                        return json.loads(response.read())
+                    finally:
+                        conn.close()
+
+                with patch("evernook.watch._reviews", wraps=__import__("evernook.watch", fromlist=["_reviews"])._reviews) as reviews_spy:
+                    first = fetch_overview()
+                    second = fetch_overview()
+                    self.assertEqual(first, second)
+                    self.assertEqual(reviews_spy.call_count, 1)
+
+                    dream_schedule.set_time(self.ledger, "03:30", datetime.now().astimezone())
+                    updated_schedule = fetch_overview()
+                    self.assertEqual(updated_schedule["dream_at"], "03:30")
+                    self.assertEqual(reviews_spy.call_count, 1)
+
+                    Memory(self.ledger).note("合成缓存失效样例 JM-901")
+                    after_write = fetch_overview()
+                    self.assertEqual(after_write["entry_total"], 1)
+                    self.assertEqual(len(after_write["reviews"]), 1)
+                    self.assertEqual(reviews_spy.call_count, 2)
+            finally:
+                server.shutdown()
+                thread.join()

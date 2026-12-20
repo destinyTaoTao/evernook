@@ -2,12 +2,10 @@
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
 import os
 from pathlib import Path
 import re
 import stat
-import subprocess
 import sys
 
 from ..models import MemoryFailure
@@ -46,21 +44,10 @@ def provision_private_directory(root: Path) -> None:
         root.mkdir(mode=0o700)
         verify_private_directory(root)
         return
-    root.mkdir()  # Refuse to overwrite or change permissions on an existing runtime directory.
-    directory = ctypes.create_unicode_buffer(wintypes.MAX_PATH)
-    if not ctypes.windll.kernel32.GetSystemDirectoryW(directory, len(directory)):
-        raise MemoryFailure("runtime_permissions_unavailable")
-    system = Path(directory.value)
-    try:
-        identity = subprocess.run([str(system / "whoami.exe"), "/user", "/fo", "csv", "/nh"],
-                                  capture_output=True, text=True, check=True, timeout=10)
-        match = re.search(r"S-1-\d+(?:-\d+)+", identity.stdout)
-        if not match:
-            raise MemoryFailure("runtime_permissions_unavailable")
-        subprocess.run([str(system / "icacls.exe"), str(root), "/inheritance:r", "/grant:r", f"*{match.group()}:(OI)(CI)F"],
-                       capture_output=True, check=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        raise MemoryFailure("runtime_permissions_unavailable") from None
+    from .windows_acl import create_private_directory
+
+    create_private_directory(root)
+    verify_private_directory(root)
 
 
 def private_opener(path: str, flags: int) -> int:

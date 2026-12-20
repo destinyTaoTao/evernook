@@ -5,6 +5,7 @@ import ctypes
 from ctypes import wintypes
 from functools import cache
 from pathlib import Path
+import re
 import struct
 
 from ..models import MemoryFailure
@@ -13,6 +14,16 @@ from ..models import MemoryFailure
 _FILE_ALL_ACCESS = 0x1F01FF
 _SE_DACL_PROTECTED = 0x1000
 _INHERIT_ONLY_ACE = 0x08
+_SDDL_REVISION_1 = 1
+_SID_TEXT = re.compile(r"S-1-\d+(?:-\d+)+")
+
+
+class _SECURITY_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [
+        ("nLength", wintypes.DWORD),
+        ("lpSecurityDescriptor", wintypes.LPVOID),
+        ("bInheritHandle", wintypes.BOOL),
+    ]
 
 
 @cache
@@ -24,6 +35,12 @@ def _apis() -> tuple[ctypes.WinDLL, ctypes.WinDLL]:
     advapi.GetTokenInformation.restype = wintypes.BOOL
     advapi.GetLengthSid.argtypes = (ptr,)
     advapi.GetLengthSid.restype = wintypes.DWORD
+    advapi.ConvertSidToStringSidW.argtypes = (ptr, ctypes.POINTER(ptr))
+    advapi.ConvertSidToStringSidW.restype = wintypes.BOOL
+    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = (
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ptr), wintypes.LPDWORD,
+    )
+    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
     advapi.GetNamedSecurityInfoW.argtypes = (wintypes.LPCWSTR, ctypes.c_int, wintypes.DWORD, ptr, ptr,
                                             ctypes.POINTER(ptr), ptr, ctypes.POINTER(ptr))
     advapi.GetNamedSecurityInfoW.restype = wintypes.DWORD
@@ -31,9 +48,43 @@ def _apis() -> tuple[ctypes.WinDLL, ctypes.WinDLL]:
     advapi.GetSecurityDescriptorControl.restype = wintypes.BOOL
     advapi.IsValidAcl.argtypes = (ptr,)
     advapi.IsValidAcl.restype = wintypes.BOOL
+    kernel.CreateDirectoryW.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(_SECURITY_ATTRIBUTES))
+    kernel.CreateDirectoryW.restype = wintypes.BOOL
     kernel.LocalFree.argtypes = (wintypes.HLOCAL,)
     kernel.LocalFree.restype = wintypes.HLOCAL
     return advapi, kernel
+
+
+def create_private_directory(path: Path) -> None:
+    """Create a directory atomically with a protected, current-user-only NTFS DACL."""
+    advapi, kernel = _apis()
+    sid = current_user_sid()
+    sid_buffer = ctypes.create_string_buffer(sid, len(sid))
+    sid_text_ptr = wintypes.LPVOID()
+    if not advapi.ConvertSidToStringSidW(sid_buffer, ctypes.byref(sid_text_ptr)) or not sid_text_ptr.value:
+        raise MemoryFailure("runtime_permissions_unavailable")
+    try:
+        sid_text = ctypes.wstring_at(sid_text_ptr.value)
+    finally:
+        kernel.LocalFree(sid_text_ptr)
+    if not _SID_TEXT.fullmatch(sid_text):
+        raise MemoryFailure("runtime_permissions_unavailable")
+    sddl = f"D:P(A;OICI;FA;;;{sid_text})"
+    descriptor = wintypes.LPVOID()
+    if not advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl, _SDDL_REVISION_1, ctypes.byref(descriptor), None
+    ) or not descriptor.value:
+        raise MemoryFailure("runtime_permissions_unavailable")
+    try:
+        attributes = _SECURITY_ATTRIBUTES(
+            nLength=ctypes.sizeof(_SECURITY_ATTRIBUTES),
+            lpSecurityDescriptor=descriptor,
+            bInheritHandle=False,
+        )
+        if not kernel.CreateDirectoryW(str(path), ctypes.byref(attributes)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel.LocalFree(descriptor)
 
 
 def current_user_sid() -> bytes:
