@@ -3,6 +3,7 @@
 const $ = id => document.getElementById(id);
 const bodies = document.querySelectorAll("main section");
 const tabs = document.querySelectorAll("[data-tab]");
+const encoder = new TextEncoder();
 const hosts = {
   codex: ["Codex", "config.toml", "将 hooks.json 合入专用配置后，在 /hooks 核对并信任。"],
   claude: ["Claude Code", ".mcp.json", "用 --settings 加载 settings.json 中的钩子。"],
@@ -30,23 +31,55 @@ const errors = {
   pairing_conflict: "已有的配对凭据不匹配，请核对助手使用的配置。",
   local_operation_failed: "请检查记忆目录、权限和磁盘空间后重试。"
 };
+const captureLabels = { off: "仅读取", normal: "普通问答", private: "私密问答" };
+
 let online = false, busy = false, checking = false, pending = null, quitPending = false;
 let selected = "codex", profiles = [], checked = false;
 const mode = () => $("compose").elements.privacy.value;
 const capture = () => $("pair").elements.capture.value;
-const bytes = () => new TextEncoder().encode($("text").value).length;
+const byteLength = () => encoder.encode($("text").value).length;
 const message = err => errors[err] || "操作未完成，请检查本机服务后重试。";
+
+function applyTheme(theme) {
+  const next = theme === "light" ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  $("theme-label").textContent = next === "dark" ? "浅色外观" : "深色外观";
+  $("theme-toggle").setAttribute("aria-label", next === "dark" ? "切换浅色外观" : "切换深色外观");
+  try { localStorage.setItem("evernook-theme", next); } catch {}
+}
+
+(() => {
+  let saved = "dark";
+  try { saved = localStorage.getItem("evernook-theme") || "dark"; } catch {}
+  applyTheme(saved);
+  $("theme-toggle").addEventListener("click", () => {
+    applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+  });
+})();
 
 function feedback(id, text, kind = "") {
   $(id).textContent = text;
-  $(id).className = "feedback " + kind;
+  $(id).className = "feedback" + (kind ? " " + kind : "");
+}
+
+function rowHealthy(row) {
+  return Boolean(row && !row.error && row.recall === "ok" && ["ok", "off"].includes(row.writer));
+}
+
+function syncHostDots() {
+  for (const button of $("host-list").children) {
+    const dot = button.querySelector(".host-dot");
+    if (!dot) continue;
+    const row = profiles.find(item => item.entry === button.value);
+    dot.className = "host-dot" + (!checked || !row ? "" : rowHealthy(row) ? " ok" : " err");
+  }
 }
 
 function sync() {
   document.body.classList.toggle("online", online);
   for (const button of document.querySelectorAll("[data-service]")) button.disabled = !online || busy;
   $("retry").disabled = busy;
-  $("save").disabled = !online || busy || !$("text").value.trim() || bytes() > 4096;
+  $("save").disabled = !online || busy || !$("text").value.trim() || byteLength() > 4096;
   const current = profiles.find(item => item.entry === selected);
   const fixed = current && current.capture !== "off";
   for (const input of $("pair").elements.capture) input.disabled = busy || !!fixed || !checked;
@@ -61,7 +94,9 @@ function offline(code) {
   $("failure").hidden = false;
   $("reason").textContent = message(code);
   $("health").textContent = "服务未启动";
+  $("port-badge").hidden = true;
   $("address").textContent = "当前无法连接本机服务。";
+  syncHostDots();
   sync();
 }
 
@@ -94,10 +129,13 @@ async function run(job, target = "message") {
 function start() {
   return run(async () => {
     $("health").textContent = "正在启动";
+    $("port-badge").hidden = true;
     try {
       const state = await invoke({ op: "start" });
       online = true;
       $("health").textContent = "本机运行中";
+      $("port-badge").textContent = ":" + state.port;
+      $("port-badge").hidden = false;
       $("failure").hidden = true;
       $("location").textContent = state.root;
       $("version").textContent = "EverNook " + state.version;
@@ -112,10 +150,17 @@ function start() {
 
 function edit() {
   const secret = mode() === "private";
+  const size = byteLength();
+  const ratio = Math.min(100, (size / 4096) * 100);
+  const state = size > 4096 ? "bad" : size >= 3480 ? "warn" : "";
+  $("compose").dataset.privacy = secret ? "private" : "normal";
   $("visibility").textContent = secret ? "仅限本机授权查看，观察台不可见" : "观察台可见，已配对助手可召回";
   $("text").placeholder = secret ? "写下仅供本机查看的内容…" : "写下想让助手记住的事…";
-  $("bytes").textContent = bytes() + " / 4096 字节";
-  $("bytes").classList.toggle("bad", bytes() > 4096);
+  $("bytes").textContent = size + " / 4096 B";
+  $("bytes").className = state;
+  const bar = $("byte-bar");
+  bar.style.width = ratio + "%";
+  bar.className = "meter-fill" + (state ? " " + state : "");
   feedback("note-status", secret ? "私密手记仍会写入本机账本。请勿输入密码或密钥。" : "手记以原文保存在这台电脑上。请勿输入密码或密钥。");
   sync();
 }
@@ -156,7 +201,7 @@ $("text").addEventListener("keydown", event => {
 
 function permission() {
   $("permission").textContent = {
-    off: "助手只能读取允许召回的普通记忆。不会自动保存对话。",
+    off: "助手只能读取允许召回的普通记忆，不会自动保存对话。",
     normal: "加载采集配置后，完整问答可被其他已授权助手召回。请只在专用会话启用。",
     private: "加载采集配置后，问答仅供本机授权查看。助手的只读工具仍只能查询普通记忆。"
   }[capture()];
@@ -166,19 +211,41 @@ function permission() {
 
 function selectHost(host) {
   selected = host;
-  for (const button of $("host-list").children) button.setAttribute("aria-pressed", button.value === host);
+  for (const button of $("host-list").children) button.setAttribute("aria-pressed", String(button.value === host));
   const row = profiles.find(item => item.entry === host);
+  const badge = $("agent-badge");
+  const metrics = $("agent-metrics");
   $("agent-heading").textContent = hosts[host][0];
+  $("agent-file").textContent = hosts[host][1];
   $("pair").elements.capture.value = row?.capture || "off";
   $("profile-folder").hidden = !row;
-  if (!checked) $("agent-summary").textContent = online ? "正在检查本机配对…" : "请先恢复本机服务。";
-  else if (!row) $("agent-summary").textContent = "还没有为此助手生成配置。";
-  else if (row.error || row.recall !== "ok" || !["ok", "off"].includes(row.writer)) {
+
+  if (!checked) {
+    badge.textContent = online ? "检查中" : "离线";
+    badge.className = "status-badge";
+    metrics.hidden = true;
+    $("agent-summary").textContent = online ? "正在检查本机配对…" : "请先恢复本机服务。";
+  } else if (!row) {
+    badge.textContent = "未配置";
+    badge.className = "status-badge";
+    metrics.hidden = true;
+    $("agent-summary").textContent = "还没有为此助手生成配置。点击下方按钮生成本地片段。";
+  } else if (!rowHealthy(row)) {
+    badge.textContent = "配置异常";
+    badge.className = "status-badge warn";
+    metrics.hidden = true;
     $("agent-summary").textContent = row.error === "port_mismatch" ? "配置端口与本次服务不同，已跳过。" : "配对检查失败，请核对本机配置。";
   } else {
-    $("agent-summary").textContent = "配对可用。请将 " + hosts[host][1] + " 合入宿主配置。" +
-      (row.capture === "off" ? "" : hosts[host][2] + " 待答 " + row.pending + "，待发 " + row.ready + "。");
+    badge.textContent = "配对可用";
+    badge.className = "status-badge ok";
+    metrics.hidden = false;
+    $("metric-recall").textContent = "正常";
+    $("metric-capture").textContent = captureLabels[row.capture] || row.capture;
+    $("metric-queue").textContent = row.capture === "off" ? "未开启" : "待答 " + row.pending + " · 待发 " + row.ready;
+    $("agent-summary").textContent = "请将 " + hosts[host][1] + " 合入宿主专用配置。" +
+      (row.capture === "off" ? "" : hosts[host][2]);
   }
+  syncHostDots();
   permission();
   sync();
 }
@@ -192,7 +259,7 @@ async function inspect(flush) {
   selectHost(selected);
   if (flush) {
     const total = key => profiles.reduce((sum, row) => sum + (row[key] || 0), 0);
-    const failed = profiles.some(row => row.error || row.recall !== "ok" || !["ok", "off"].includes(row.writer));
+    const failed = profiles.some(row => !rowHealthy(row));
     feedback("agent-status", "已检查 " + profiles.length + " 个入口，补投 " + total("delivered") +
       " 轮，来源已删除 " + total("source_deleted") + " 轮，冲突 " + total("source_conflict") + " 轮。" +
       (failed ? "部分入口异常，请逐项核对。" : ""), failed ? "bad" : "good");
@@ -201,8 +268,12 @@ async function inspect(flush) {
 
 for (const [host, description] of Object.entries(hosts)) {
   const button = document.createElement("button");
-  button.textContent = description[0];
+  button.type = "button";
   button.value = host;
+  const dot = document.createElement("i");
+  dot.className = "host-dot";
+  dot.setAttribute("aria-hidden", "true");
+  button.append(dot, document.createTextNode(description[0]));
   button.onclick = () => { feedback("agent-status", ""); selectHost(host); };
   $("host-list").append(button);
 }
@@ -241,6 +312,18 @@ $("folder").onclick = () => run(() => invoke({ op: "open" }));
 $("profile-folder").onclick = () => run(() => invoke({ op: "open", host: selected }));
 $("retry").onclick = start;
 $("leave").onclick = () => run(() => invoke({ op: "quit" }));
+
+$("copy-location").onclick = async () => {
+  const path = $("location").textContent.trim();
+  if (!path || !navigator.clipboard) return;
+  try {
+    await navigator.clipboard.writeText(path);
+    feedback("message", "已复制记忆目录路径。", "good");
+  } catch {
+    feedback("message", "未能写入剪贴板，请直接选中路径复制。", "bad");
+  }
+};
+
 function requestQuit() {
   if (busy) {
     quitPending = true;
@@ -255,20 +338,44 @@ function requestQuit() {
   $("back").focus();
 }
 $("quit").onclick = requestQuit;
-window.__TAURI__.event.listen("request-quit", requestQuit);
+window.__TAURI__?.event?.listen("request-quit", requestQuit);
 $("back").onclick = () => { page("write"); $("text").focus(); };
+
+document.addEventListener("keydown", event => {
+  if (event.isComposing) return;
+  if (event.key === "Escape" && !$("discard").hidden) {
+    $("discard").hidden = true;
+    $("quit").focus();
+    return;
+  }
+  if (event.altKey && !event.ctrlKey && !event.metaKey) {
+    const order = { "1": "write", "2": "agents", "3": "device" };
+    if (order[event.key]) {
+      event.preventDefault();
+      page(order[event.key]);
+    }
+  }
+});
+
 function date() {
   $("date").textContent = new Date().toLocaleDateString("zh-CN", { year: "numeric", month: "long", day: "numeric", weekday: "short" });
 }
-if (navigator.platform.includes("Mac")) $("shortcut").textContent = "⌘ + Enter";
+const platform = navigator.userAgentData?.platform || navigator.platform || "";
+if (/Mac/i.test(platform)) $("shortcut").textContent = "⌘ + Enter";
 date();
 edit();
 start();
-setInterval(async () => {
+
+async function heartbeat() {
   date();
-  if (!online || checking || busy) return;
+  if (document.hidden || !online || checking || busy) return;
   checking = true;
   try { await invoke({ op: "ping" }); }
   catch (error) { offline(error); }
   finally { checking = false; }
-}, 5000);
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) heartbeat();
+});
+setInterval(heartbeat, 5000);

@@ -16,6 +16,7 @@ use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     webview::NewWindowResponse,
+    window::Color,
 };
 
 #[derive(Deserialize, Serialize)]
@@ -113,6 +114,7 @@ fn request_quit(app: &AppHandle) {
 fn viewer(app: &AppHandle, url: Url) -> Result<(), Failure> {
     if let Some(window) = app.get_webview_window("viewer") {
         let _ = window.unminimize();
+        let _ = window.show();
         return window.set_focus().map_err(|_| "window_failed");
     }
     let origin = url.origin();
@@ -120,6 +122,7 @@ fn viewer(app: &AppHandle, url: Url) -> Result<(), Failure> {
         .title("记忆观察台 · 忆栖")
         .inner_size(1150., 800.)
         .min_inner_size(640., 500.)
+        .background_color(Color(20, 20, 20, 255))
         .incognito(true)
         .disable_drag_drop_handler()
         .on_navigation(move |url| {
@@ -256,6 +259,7 @@ fn main() {
                 .title("忆栖 · EverNook")
                 .inner_size(1000., 700.)
                 .min_inner_size(670., 530.)
+                .background_color(Color(20, 20, 20, 255))
                 .center()
                 .disable_drag_drop_handler()
                 .incognito(true)
