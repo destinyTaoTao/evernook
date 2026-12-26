@@ -494,19 +494,28 @@ const optionName = String.raw`[\p{L}\p{N}][\p{L}\p{N} _·-]{0,39}?`;
 const pairStatement = new RegExp(String.raw`^(?:(?:备选(?:项)?(?:是|有)|(?:有)?两个(?:备选|选项)[：:])\s*)?(${optionName})\s*(?:和|与|或(?:者)?|还是|、|及)\s*(${optionName})(?:都(?:在|位于|是|可选)([^，,。！？!?\n]{0,40}))?[，,。]\s*(?:我)?(?:还|尚)(?:没(?:有)?|未)(?:决定|确定|定|选好|选)(?:先)?(?:去|看|参加|选|用|做|办|拿|取|读|处理)?(?:哪(?:一)?${classifier})?[。.!！]?(?:\s*(?:这条)?只回(?:复)?收到[。.!！]?)?$`, "u");
 const quoteMark = /[「」『』“”‘’《》"'`]/u;
 
-function clarificationContext(previous, message) {
+const directionQuestion = /^(?:(?:我)?(?:刚|刚刚|已经)?(?:下车|到站|出站|下飞机|到了站)(?:了)?[，,。]\s*)?(?:接下来|现在|下一步)?(?:我)?(?:应该|该|要)?(?:往哪(?:里|儿|边)?走|怎么走|去哪(?:里|儿)?)[？?]$/u;
+const transitOnly = /^(?:我)?(?:(?:正|正在|在)?(?:坐车|乘车|坐地铁|坐公交车?|坐火车)|(?:还)?在(?:车上|路上))(?:了|呢)?[。.!！]?(?:\s*(?:这条)?只回(?:复)?收到[。.!！]?)?$/u;
+
+function clarificationContext(previous, message, onlyPrior = false) {
   if (message.id == null) return;
   const before = userText(previous);
   const question = userText(message);
-  const pair = pairStatement.exec(before);
+  const directions = directionQuestion.test(question);
+  // A progress update does not cancel a destination given on an earlier turn.
+  if (directions && onlyPrior && transitOnly.test(before)) {
+    return { previousId: previous.id, before, question, choices: [] };
+  }
+  const pair = pairStatement.exec(directions
+    ? before.replace(/的(?:地点|地址)(?:我)?(?:都)?(?=(?:还|尚)(?:没|未))/u, "，") : before);
   const reference = singleReference.exec(question);
-  if (!pair || !reference || quoteMark.test(question)
+  if (!pair || (!reference && !directions) || quoteMark.test(question)
     || /翻译|译成|换(?:个|一)?话题|改问|另(?:一个|一件|一场)|两[个项条份场件家种位本部笔台封次]|各自|分别|都(?:要|问|说)|前者|后者|第[一二三四五六七八九十]|最(?:先|后)|首(?:个|场)|选(?:了|定)|就选|改选|对比|比较|如果|假如|假设/u.test(question)) return;
   const choices = [pair[1].trim(), pair[2].trim()];
   if (choices.some(choice => /和|与|或|及|还是|(?:^|\s)(?:and|or)(?:$|\s)|^我|想去|要去|已经|没(?:有)?定|如果|例如|比如|翻译|转述|原(?:文|句|话)|理解|文本|引文/u.test(choice))
     || choices[0].includes(choices[1]) || choices[1].includes(choices[0]) || choices.some(choice => question.includes(choice))) return;
   const location = pair[3]?.replace(/^(?:这个|那个|同一个|同一处)/u, "").trim();
-  if (reference[1] && reference[1] !== location) return;
+  if (reference?.[1] && reference[1] !== location) return;
   return { previousId: previous.id, before, question, choices };
 }
 
@@ -524,6 +533,10 @@ function groundedQuestion(text, choices) {
 }
 
 function clarificationAnswer(text, choices, normalizeOnly = false) {
+  if (!choices.length) {
+    if (/^(?:请问[，,]?)?你(?:现在)?(?:打算|准备|想|要)?去哪(?:里|儿)?[？?]$/u.test(text.trim())) return;
+    return "你现在要去哪里？";
+  }
   if (normalizeOnly) {
     // With no restored prior turn, the model must already have asked about
     // both full options before any surrounding material can be stripped.
@@ -654,10 +667,10 @@ export function apply(ctx) {
     const numberEvidence = direct && !multiple ? currentNumberEvidence(agent.session, message) : undefined;
     const design = direct && !numberEvidence && independentDesign(text);
     let clarification, unsavedPrior;
-    if (direct && !multiple && !numberEvidence && !design && singleReference.test(text)) {
-      const previous = agent.session.deriveMessages?.().findLast(isUser);
-      clarification = clarificationContext(previous, message);
-      unsavedPrior = !previous;
+    if (direct && !multiple && !numberEvidence && !design && (singleReference.test(text) || directionQuestion.test(text))) {
+      const prior = agent.session.deriveMessages?.().filter(isUser) ?? [];
+      clarification = clarificationContext(prior.at(-1), message, prior.length === 1);
+      unsavedPrior = !prior.length && singleReference.test(text);
     }
     restrict(agent, {
       ...request(turn, browsing, multiple), history, numberEvidence, independentDesign: design,
@@ -807,9 +820,10 @@ export function apply(ctx) {
     }
     if (state.clarification) {
       if (!active() || options.tools?.length || !Array.isArray(options.messages)) return next();
-      const [previous, current] = options.messages.filter(isUser).slice(-2);
+      const users = options.messages.filter(isUser);
+      const [previous, current] = users.slice(-2);
       const { previousId, before, question, choices } = state.clarification;
-      if (previous?.id !== previousId || current?.id !== state.messageId
+      if ((!choices.length && users.length !== 2) || previous?.id !== previousId || current?.id !== state.messageId
         || userText(previous) !== before || userText(current) !== question) return next();
       return filterAnswer(next(), active, text => clarificationAnswer(text, choices));
     }

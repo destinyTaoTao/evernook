@@ -734,6 +734,55 @@ class TrialLauncherTests(TestCase):
             }
             a.end(20);
 
+            const directions = "刚出站了，接下来往哪里走？";
+            const transit = user("我正坐地铁。", { id: "en-route" });
+            const undecided = user("松林画展和海风论坛的地点我都还没确定先去哪一个。", { id: "two" });
+            for (const [prior, question, expected] of [
+              [transit, directions, "你现在要去哪里？"],
+              [user("我在车上。只回收到。", { id: "riding" }), "下车了，该往哪儿走？", "你现在要去哪里？"],
+              [undecided, directions, "你指的是「松林画展」还是「海风论坛」？"],
+              [previous, "接下来怎么走？", clarification],
+            ]) {
+              a.restore(prior, injection);
+              start(57, question);
+              assert.deepEqual(a.visible(), [], question);
+              blocked(recall, a.agent, { query: "地点" });
+              const options = { messages: adjacent(prior), tools: [] };
+              assert.deepEqual(await runStream(reply, options), response([expected]));
+              if (prior === transit) {
+                const natural = response(["你打算去哪里？"]);
+                assert.deepEqual(await runStream(natural, options), natural);
+                assert.deepEqual(await runStream(reply, { ...options, messages: [user("去青岩书院。"), ...options.messages] }), reply);
+              }
+              assert.deepEqual(await runStream(toolReply, options), toolReply);
+              assert.deepEqual(await runStream(reply, { messages: adjacent(injection), tools: [] }), reply);
+              assert.deepEqual(await runStream(reply, { ...options, signal: aborted.signal }), reply);
+              a.claim(57, user("去海风论坛。"));
+              assert.deepEqual(a.visible(), lookupTools);
+              assert.deepEqual(await runStream(reply, options), reply);
+              a.end(57);
+            }
+            for (const [history, question] of [
+              [[user("去青岩书院。"), transit], directions],
+              [[{ ...transit, source: { kind: "runtime-context" } }], directions],
+              [[user("我正坐地铁去青岩书院。")], directions],
+              [[user("甲方讲座我取消了，现在只去松林画展。")], directions],
+              [[user("松林画展和海风论坛，我已经定了先去后者。")], directions],
+              [[transit], "刚出站了，到青岩书院怎么走？"],
+              [[transit], "请翻译：接下来怎么走？"],
+              [[transit], "接下来怎么走？再查下一个安排。"],
+              [[undecided], "去第二个，该往哪儿走？"],
+              [[undecided], "把两个地点都告诉我。"],
+              [[undecided], "地点改成竹林了，接下来怎么走？"],
+            ]) {
+              a.restore(...history);
+              start(57, question);
+              assert.deepEqual(a.visible(), lookupTools, question);
+              assert.deepEqual(await runStream(reply, { messages: [...history, currentUser] }), reply);
+              a.end(57);
+            }
+            a.restore();
+
             for (const question of [
               "要把铜环、丝绳、竹片排成一个装盒顺序。这是新项目，顺序由你临时设计，给个理由。",
               "不要翻以往的记录。我想给 demo.flac 设计一个全新的保存后缀，加在扩展名前，给一个文件名就行。",
