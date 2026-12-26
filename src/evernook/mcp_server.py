@@ -9,6 +9,7 @@ from .models import MemoryFailure
 from .prompt import (compact_context, fact_key, is_fact_key, map_markdown, render_fact_markdown,
                      render_recall_markdown, topic_markdown)
 from .service import Client
+from .topics import TOPICS
 
 
 def _current_item(bundle: dict[str, Any], keys: list[str], query: str, rendered: str) -> dict[str, str] | None:
@@ -35,14 +36,20 @@ def _current_item(bundle: dict[str, Any], keys: list[str], query: str, rendered:
 def serve_stdio(port: int, token: str, *, compact: bool = False, matched_profiles: bool = False) -> None:
     from mcp.server.mcpserver import MCPServer
     from mcp.types import CallToolResult, TextContent, ToolAnnotations
+    from pydantic import Field
 
     client = Client(port, token)
     server: MCPServer[None] = MCPServer("EverNook", log_level="ERROR")
 
     read_only = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
 
+    # Advertise the public vocabulary without an enum that would reject a recoverable
+    # invalid_topic call before the server can explain how to preserve the user's scope.
     @server.tool(annotations=read_only)
-    def recall(query: str, budget: int = DEFAULT_BUDGET, deep: bool = False, topic: str | None = None,
+    def recall(query: str, budget: int = DEFAULT_BUDGET, deep: bool = False,
+               topic: Annotated[str | None, Field(
+                   description="仅在用户明确限定账本主题时填写。可用主题见 examples，事项名称放在 query 中。",
+                   examples=list(TOPICS))] = None,
                format: Literal["json", "markdown"] = "json") -> Annotated[CallToolResult, dict[str, object]]:
         """按问题召回历史资料。主题明确且知道准确的账本主题名时传 topic。用户指定了范围而主题名不明确时先澄清。
         deep 查原话，format=markdown 读中文摘要。invalid_topic 表示指定名称无效，请按回执调整。
@@ -100,7 +107,8 @@ def serve_stdio(port: int, token: str, *, compact: bool = False, matched_profile
         return map_markdown(client.call("memory_map", budget=budget, egress=True), budget)
 
     @server.tool(annotations=read_only, structured_output=False)
-    def read_topic(topic: str, budget: int = 8192, memory_id: str | None = None) -> str | CallToolResult:
+    def read_topic(topic: Annotated[str, Field(examples=list(TOPICS))], budget: int = 8192,
+                   memory_id: str | None = None) -> str | CallToolResult:
         """列出当前主题条目。传入条目 ID 可单独核对该记忆的引文；事实键可用于 read_fact。"""
         selected = {} if memory_id is None else {"memory_id": memory_id}
         bundle = client.call("read_topic", topic=topic, budget=budget, egress=True, **selected)

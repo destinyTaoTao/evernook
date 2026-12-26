@@ -22,6 +22,7 @@ from evernook.prompt import fact_key, is_fact_key
 from evernook.providers import ModelRouter, Provider
 from evernook.runs import query_runs
 from evernook.service import Application, Client, server_for
+from evernook.topics import TOPICS
 
 
 class WorkflowTests(TestCase):
@@ -1828,6 +1829,12 @@ class WorkflowTests(TestCase):
                                 self.assertCountEqual([tool.name for tool in catalog.tools],
                                                       ["memory_map", "read_topic", "read_fact", "recall"])
                                 self.assertTrue(all(tool.annotations.read_only_hint for tool in catalog.tools))
+                                schemas = {tool.name: tool.input_schema for tool in catalog.tools}
+                                for name in ("recall", "read_topic"):
+                                    topic = schemas[name]["properties"]["topic"]
+                                    self.assertEqual(topic.get("examples"), list(TOPICS))
+                                    self.assertEqual("topic" in schemas[name].get("required", []), name == "read_topic")
+                                self.assertIn("用户明确限定", schemas["recall"]["properties"]["topic"]["description"])
                                 result = await session.call_tool("recall", {"query": "黄色咖啡杯"})
                                 self.assertEqual(json.loads(result.content[0].text), result.structured_content)
                                 self.assertEqual([row["topic"] for row in result.structured_content["topic_index"]],
