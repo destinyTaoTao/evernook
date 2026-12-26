@@ -74,7 +74,30 @@ def ask(entry, root, overlay, env, text, session=None):
     events = [json.loads(line) for line in run.stdout.splitlines() if line.startswith(b"{")]
     if run.returncode or not events or events[-1].get("type") != "final" or events[-1]["reason"]["kind"] != "completed":
         raise RuntimeError("Isolated dsh session did not complete")
-    return events[-1], [event["tool"] for event in events if event.get("type") == "tool_call"]
+    if session and events[-1]["sessionId"] != session:
+        raise RuntimeError("Follow-up did not resume the setup session")
+    return events[-1], [e for e in events if e.get("type") in {"tool_call", "tool_result"}]
+
+
+def observed_places(events, locations, targets):
+    """Track every completed receipt, even if the final answer omits an exposed location."""
+    pending, seen, hits = set(), set(), []
+    for event in events:
+        key = event.get("callId")
+        if not isinstance(key, str) or not key:
+            return False, hits
+        if event["type"] == "tool_call":
+            if key in seen or event.get("tool") != "mcp__evernook__recall":
+                return False, hits
+            pending.add(key)
+            seen.add(key)
+        elif event["type"] == "tool_result":
+            if key not in pending or event.get("status") != "completed" or "result" not in event:
+                return False, hits
+            pending.remove(key)
+            body = json.dumps(event["result"], ensure_ascii=False).casefold()
+            hits.append([i for i, place in enumerate(locations) if place.casefold() in body])
+    return not pending and bool(seen) == bool(targets) and {i for row in hits for i in row} == set(targets), hits
 
 
 def main():
@@ -135,12 +158,14 @@ def main():
                             print(json.dumps(dict(case=case.name, target_check=False, error="invalid_plan")), flush=True)
                             continue
                     plan_seconds = perf_counter() - started
-                    tools = []
+                    events = []
                     if action in ("native", "lookup"):
                         # The native host sees the unchanged follow-up, without the planner cue or the scoring key.
-                        final, tools = ask(entry, root, overlay, env, case.question, first["sessionId"])
+                        final, events = ask(entry, root, overlay, env, case.question, first["sessionId"])
                         reply = final["text"]
                     elapsed = perf_counter() - started
+                    tools = [event["tool"] for event in events if event["type"] == "tool_call"]
+                    receipts_ok, places = observed_places(events, locations, case.targets)
                     normalized = "".join(reply.split()).casefold()
                     hits = [place.casefold() in normalized for place in locations]
                     ok = action in ("native", case.expected)
@@ -155,8 +180,9 @@ def main():
                             # A clarifier may repeat the user's own alternatives, but not introduce ledger-only ones.
                             ok &= any(mark in reply for mark in ("?", "？", "请问", "哪个", "哪里"))
                             ok &= all(scene not in normalized or scene in previous + case.question for scene in SCENES)
-                    passed.append(ok)
-                    print(json.dumps(dict(case=case.name, target_check=ok, decision=action, tools=tools, answer=reply,
+                    passed.append(ok and receipts_ok)
+                    print(json.dumps(dict(case=case.name, target_check=ok, receipt_check=receipts_ok,
+                                          places_per_result=places, decision=action, tools=tools, answer=reply,
                                           plan_seconds=round(plan_seconds, 2), elapsed_seconds=round(elapsed, 2)),
                                      ensure_ascii=False), flush=True)
                 if not all(passed):

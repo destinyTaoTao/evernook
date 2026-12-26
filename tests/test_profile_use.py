@@ -17,9 +17,25 @@ from scripts import eval_profile_use as runner
 from scripts import smoke_applicability as applicability
 from scripts import smoke_memory_lifecycle as lifecycle
 from scripts import smoke_profile_recall as native
+from scripts import smoke_scene_recall as scene
 
 
 class ProfileUseTest(TestCase):
+    def test_scene_receipts_check_all_lookups_independently_of_answer(self):
+        places = ["云台8Ab2楼", "山亭cd89门"]
+        first = [{"type": "tool_call", "tool": native.RECALL, "callId": "a"},
+                 {"type": "tool_result", "callId": "a", "status": "completed", "result": [places[0].lower()]}]
+        second = [{**first[0], "callId": "b"}, {**first[1], "callId": "b", "result": places[1]}]
+        self.assertEqual(scene.observed_places([], places, ()), (True, []))
+        self.assertEqual(scene.observed_places(first, places, (0,)), (True, [[0]]))
+        self.assertEqual(scene.observed_places(first + second, places, (1,)), (False, [[0], [1]]))
+        self.assertEqual(scene.observed_places(first + second, places, (0, 1)), (True, [[0], [1]]))
+        for invalid in ([], first[:1], first[1:], first + first, first + second[:1],
+                        [first[0], {**first[1], "status": "failed"}],
+                        [{**first[0], "tool": "unknown"}, first[1]]):
+            self.assertFalse(scene.observed_places(invalid, places, (0,))[0])
+        self.assertFalse(scene.observed_places([first[0], {**first[1], "result": ""}], places, ())[0])
+
     def test_lifecycle_observation_separates_target_hits_from_earlier_stale_receipts(self):
         cases = {case.name: case for case in lifecycle.CASES}
         self.assertEqual(set(lifecycle.CURRENT_TERMS), cases.keys() - lifecycle.CONTROLS.keys())
