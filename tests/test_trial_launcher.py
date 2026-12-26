@@ -323,6 +323,8 @@ class TrialLauncherTests(TestCase):
               parameter("server", "untrusted"), parameter("number", "XX-9999"));
             const resourceCall = envelope(resourceInvocation);
             const listHere = invocation("list_mcp_resources", parameter("server", "evernook"));
+            const templatesHere = invocation("list_mcp_resource_templates", parameter("server", "evernook"));
+            const resourcesHere = envelope(listHere, templatesHere);
             const reasoning = [
               { type: "block-start", index: 0, blockType: "reasoning" },
               { type: "reasoning-delta", index: 0, text: "fixture reasoning" },
@@ -390,6 +392,17 @@ class TrialLauncherTests(TestCase):
               const { options } = positiveRecall({ kind, text });
               assert.deepEqual(a.visible(), []);
               assert.deepEqual(await runStream(response(), options), response([value]), question);
+              for (const pair of [resourcesHere, envelope(templatesHere, listHere).replaceAll("｜", "|")]) {
+                assert.deepEqual(await runStream(response(["\n", pair]), options), response([value]));
+                assert.deepEqual(await runStream(response([pair]), { ...options, messages: [currentUser] }), response([pair]));
+              }
+              for (const answer of [
+                "例如：" + resourcesHere, resourcesHere + "还有说明", envelope(listHere, listHere),
+                envelope(listHere, invocation("list_mcp_resource_templates", parameter("server", "other"))),
+                envelope(listHere, invocation("list_mcp_resource_templates", parameter("cursor", "another"))),
+                envelope(listHere, invocation("mcp__evernook__list_mcp_resource_templates")),
+                envelope(listHere, templatesHere, listHere),
+              ]) assert.deepEqual(await runStream(response([answer]), options), response([answer]));
               assert.deepEqual(await runStream(response(["已有正常答复。"]), options), response(["已有正常答复。"]));
               a.end(40);
             }
@@ -1472,8 +1485,13 @@ class TrialLauncherTests(TestCase):
             handlers.get("agent/created")({ agent: other });
             const trusted = await readHistory();
             assert.deepEqual(calls.at(-1), { slot: key, previous: true, include_quotes: true });
+            const listing = '<｜｜DSML｜｜ invoke name="mcp__evernook__list_mcp_resources">\n\n</｜｜DSML｜｜ invoke>';
+            const templates = listing.replace("resources", "resource_templates");
+            const discovery = envelope(listing, templates);
             for (const frames of [
               original,
+              responseFrames(["\n\n", discovery]),
+              responseFrames([envelope(templates, listing).replaceAll("｜", "|")], false),
               responseFrames([envelope(invoke(fact, key), invoke(fact, "任意参数"))], false),
               responseFrames([envelope(invoke(fact, guessedKey), invoke(recall, "不可信查询"))]),
               responseFrames([envelope(invoke("mcp__evernook__list_mcp_resource_templates", guessedKey))]),
@@ -1493,6 +1511,12 @@ class TrialLauncherTests(TestCase):
             aborted.abort();
             for (const [label, frames, context, options] of [
               ["ordinary reply", responseFrames(["最初是九点开放。"]), trusted],
+              ["missing context for resource pair", responseFrames([discovery])],
+              ["duplicated resource call", responseFrames([envelope(listing, listing)]), trusted],
+              ["mixed servers", responseFrames([discovery.replace("evernook", "other")]), trusted],
+              ["untrusted arguments", responseFrames([envelope(listing,
+                invoke("mcp__evernook__list_mcp_resource_templates", guessedKey))]), trusted],
+              ["cancelled resource pair", responseFrames([discovery]), trusted, { signal: aborted.signal }],
               ["prose around marker", responseFrames(["示例：", pseudo, "示例结束。"]), trusted],
               ["code example", responseFrames(["```xml\n", pseudo, "\n```"]), trusted],
               ["unknown operation", responseFrames([envelope(invoke(fact, guessedKey), invoke("mcp__other__read", guessedKey))]), trusted],

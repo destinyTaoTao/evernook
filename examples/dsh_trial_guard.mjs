@@ -337,6 +337,16 @@ function isCallText(text, { verified = false, memoryNamespace = false, empty = f
   if (!normalized.startsWith(start) || !normalized.endsWith(end)) return false;
   const calls = normalized.slice(start.length, -end.length).split("</||DSML|| invoke>");
   if (calls.pop().trim() || !calls.length) return false;
+  // With a verified current or historical answer, the model can emit a
+  // resource list and its template list together. Never dispatch either.
+  if (!empty && names === memoryTools && calls.length === 2) {
+    const [a, b] = calls.map(call =>
+      /^<\|\|DSML\|\| invoke name="(mcp__evernook__)?list_mcp_resource(s|_templates)">\s*(.*)$/su.exec(call.trim()));
+    if (a && b) {
+      const server = '<||DSML|| parameter name="server" string="true">evernook</||DSML|| parameter>';
+      return a[1] === b[1] && a[2] !== b[2] && a[3] === b[3] && (!a[3] || a[3] === server);
+    }
+  }
   // Only the armed namespace can contain unknown operations in a batch.
   const single = calls.length === 1;
   return calls.every(call => {
