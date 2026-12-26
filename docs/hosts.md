@@ -155,7 +155,7 @@ $env:EVERNOOK_TOKEN = (evernook pair $memoryRoot dsh-pilot capture recall | Conv
 
 ### 在 dsh Web 对话中按需召回
 
-按[试用说明](trial.md)启动 0.3.0rc2 服务。离线包已包含 MCP，源码安装需要 `.[mcp]`。dsh 0.2.2-rc.5 的 Web profile 可以通过 stdio MCP 加载 `mcp__evernook__recall`。在可信 PowerShell 中为它创建仅召回身份，把令牌写入已初始化且仅本人可访问的账本目录。使用 `local` 时请将下文的端口改为 18765。
+按[试用说明](trial.md)启动同版本服务。离线包已包含 MCP，源码安装需要 `.[mcp]`。dsh 0.2.2-rc.5 的 Web profile 可以通过 stdio MCP 加载 `mcp__evernook__recall`。在可信 PowerShell 中为它创建仅召回身份，把令牌写入已初始化且仅本人可访问的账本目录。使用 `local` 时请将下文的端口改为 18765。
 
 ~~~powershell
 $pair = evernook pair $memoryRoot dsh-web-read recall | ConvertFrom-Json

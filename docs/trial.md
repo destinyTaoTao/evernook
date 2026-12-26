@@ -1,20 +1,22 @@
-# EverNook 0.3.0rc2 试用
+# EverNook 0.5.1 终端版试用
+
+以下命令和路径适用于 0.5.1。已有 0.3.0rc2 终端版时，可继续从原安装目录启动。不同版本各用独立目录。需要迁移到桌面版时，参阅[从 0.3.0rc2 导入](https://github.com/destinyTaoTao/evernook/blob/main/docs/desktop.md#从-030rc2-导入)。
 
 第一次使用建议先开本机入口，写一条手记，查到原话后再接入其他助手。默认不调用模型，不改日常宿主配置。试用范围为 Windows x64、固定 NTFS 磁盘、标准 CPython 3.14 和 SQLite FTS5。
 
 ## 离线安装和启动
 
-已有独立安装时直接双击安装目录的 **Open-EverNook.cmd**。需要安装时使用[本机构建的离线包](../CONTRIBUTING.md#构建-windows-x64-离线包)。用 PowerShell 7 在 ZIP 所在目录核对文件，另与可信来源给出的 SHA-256 比对。随包清单只能用于检查完整性。
+已有独立安装时直接双击安装目录的 **Open-EverNook.cmd**。需要安装时使用[本机构建的离线包](https://github.com/destinyTaoTao/evernook/blob/main/CONTRIBUTING.md#构建-windows-x64-离线包)。用 PowerShell 7 在 ZIP 所在目录核对文件，另与可信来源给出的 SHA-256 比对。随包清单只能用于检查完整性。
 
 ~~~powershell
-$zip = 'EverNook-0.3.0rc2-win-amd64.zip'
+$zip = 'EverNook-0.5.1-win-amd64.zip'
 $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
 if ((Get-Content -LiteralPath SHA256SUMS -ErrorAction Stop) -cnotcontains "$hash  $zip") { throw 'ZIP 校验失败' }
 $hash
 ~~~
 
 1. 确认 `python --version` 为 3.14.x，完整解压 ZIP。双击 **Install.cmd**。安装器按清单逐项核验，在新目录内用自带的 wheel 安装 MCP 与依赖，最后检查环境。无需联网或提供模型密钥。
-2. 打开 `%LOCALAPPDATA%\EverNook-Local\0.3.0rc2`，双击 **Open-EverNook.cmd**。安装器遇到同名目录会停止。如需独立副本，在解压目录运行 `python -I -B -X utf8 install.py --target "D:\EverNook-New"`，使用尚不存在且位于仓库外的目录。
+2. 打开 `%LOCALAPPDATA%\EverNook-Local\0.5.1`，双击 **Open-EverNook.cmd**。安装器遇到同名目录会停止。如需独立副本，在解压目录运行 `python -I -B -X utf8 install.py --target "D:\EverNook-New"`，使用尚不存在且位于仓库外的目录。桌面便携版请另放一个目录。桌面版和终端版默认使用不同账本，都监听 18765，切换前先退出正在运行的服务。
 3. 安装目录下的 `memory` 存放账本，`Guide.txt` 和 `docs` 可离线查阅。按 `1` 写下“纸样的批号是 JM-735。”，在观察台按 `/` 搜索 `JM-735`。切换“原话”和“记忆”可查看原文与逐字引用。使用 `0` 正常退出，再次双击会打开同一账本。
 
 ### 备份与恢复
@@ -76,7 +78,7 @@ if (!(Test-Path $memoryRoot)) { & $evernook init $memoryRoot }
 
 ## 双击进入专用 dsh Web 会话
 
-0.3.0rc2 的启动脚本、守卫与 MCP 配套提供[按请求限制的读取和查空处理](hosts.md#专用-dsh-入口如何限制本轮读取)。此入口需要 Node.js、通过 npm 安装的 dsh 0.2.2-rc.5 以及已配置的模型。聊天可能产生模型费用。
+使用同一版本的启动脚本、守卫与 MCP，配套提供[按请求限制的读取和查空处理](hosts.md#专用-dsh-入口如何限制本轮读取)。此入口需要 Node.js、通过 npm 安装的 dsh 0.2.2-rc.5 以及已配置的模型。聊天可能产生模型费用。
 
 上节单独安装完成后，用 Ctrl+C 停止手动启动的服务。在解压目录或同版本仓库根目录执行以下命令。已有脚本如做过自定义修改，先保留副本再合入新版。
 
@@ -95,6 +97,14 @@ Normal 原话可以按出机规则供其他云模型召回。Private 仅允许�
 在聊天或采集期间可双击 **Open-Watch.cmd** 查看运行，双击 **Review-Inbox.cmd** 在可信终端核对和决定提案。微沉淀在会话结束或空闲后运行，每日梦境默认本机 21:00 触发；关闭聊天窗口也会停止该入口启动的后台服务。次日打开会按已有调度游标补跑。人设草案须确认后才会反映在 SOUL.md。
 
 需要让 Maneki 展示新答复时，为试用目录配置独立的 express 配对并选 Normal 跟读。配对路径、停用方式和补采边界见[Maneki 展示接线](maneki-display.md)。
+
+### 本人使用时怎样核对记忆质量
+
+可按[首晚与 14 天试用记录](https://github.com/destinyTaoTao/evernook/issues/286)在本机核对。只选愿意采集的会话，先确认模型和出机范围。记录实际发生的情况，没发生的项目留空。
+
+1. 首晚选取 10 至 20 轮。核对用户消息和助理答复是否成对，补读是否重复。检查一次微沉淀和一次每日任务的实际状态。没有执行时，先核对服务开放时间、授权分区和重试记录。
+2. 对照引文记录正确、漏提、误提、重复及需要本人纠正的数量。对已确认事实，在新会话询问一次。若实际发生更正或变化，再分别核对当前值和上一版。若需要双宿主验证，使用不同身份，不把审批权限给召回端。
+3. 连续 14 天记录每日实际提问数和答对数，另记应查未查、查出无关内容、误用旧值和手动纠正次数。没有使用的日期注明空缺。对外只分享汇总数和另编的合成复现，不上传对话、截图、令牌、账本或人设。
 
 ## 打开实时观察页
 
