@@ -367,6 +367,17 @@ class Ledger:
                 UNION SELECT m.id FROM memories m JOIN affected a ON m.target=a.id
                 {linked_actions}
             ) """
+                # A desktop revision's newly written source belongs to that exact
+                # proposal. Without its controlling reference it would become an
+                # ordinary search hit, even after rejection. Keep the raw record.
+                drafts = db.execute(affected + """SELECT DISTINCT e.id FROM affected a
+                    JOIN memories m ON m.id=a.id JOIN refs r ON r.memory=m.id JOIN evidence e ON e.id=r.evidence
+                    WHERE m.kind='fact' AND m.action IN ('change','correct') AND m.target IS NOT NULL
+                    AND e.entry='@review' AND e.session='facts' AND e.branch='main' AND e.source=m.id
+                    AND e.role='user' AND e.privacy=0 AND e.hidden=0 AND e.id<>?""",
+                    (evidence, evidence, evidence, evidence)).fetchall()
+                for draft in drafts:
+                    self._suppress(db, draft["id"])
                 db.execute(affected + """INSERT INTO fact_blocks
                     SELECT m.slot,m.valid,m.decided,m.seq FROM memories m JOIN affected a ON a.id=m.id
                     WHERE m.kind='fact' AND m.state='active'""", (evidence, evidence, evidence))

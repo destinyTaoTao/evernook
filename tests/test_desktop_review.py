@@ -101,6 +101,41 @@ class DesktopReviewTests(TestCase):
             self.run_op("decide", id=pending, accept=True)
         self.assertEqual(self.page("current")["total"], 0)
 
+    def test_purging_target_does_not_revive_rejected_desktop_revision_or_its_summaries(self):
+        original, rejected = "试样编号 ABC-001。", "试样编号 ABC-002。"
+        note = self.memory.note(original)
+        first = self.propose(note["id"], original)["id"]
+        self.run_op("decide", id=first, accept=True)
+        pending = self.propose(first, rejected, "correct")["id"]
+        source = self.run_op("inspect", id=pending)["sources"][0]["id"]
+        self.run_op("decide", id=pending, accept=False)
+        ref = EvidenceRef(source, 0, len(rejected), rejected)
+        summary = self.memory.propose(Draft("episode", "sample", rejected, (ref,)))
+        self.memory.owner_decide(summary, accept=True)
+        independent = self.ledger.capture_turn(self.writer, session="demo", turn="other",
+                                               user="独立事项 ABC-003。", assistant="已收到 ABC-003。")["ids"]
+
+        def recall():
+            return encode(self.memory.context(self.reader, "ABC-002", egress=True, deep=True))
+
+        self.assertNotIn("ABC-002", recall())
+        self.ledger.hide(note["id"])
+        self.assertEqual(self.ledger.read(self.reader, source)["text"], rejected)
+        self.ledger.hide(note["id"], purge=True)
+        self.assertNotIn("ABC-002", recall())
+        with self.ledger.transaction() as db:
+            self.assertEqual(tuple(db.execute("SELECT body,hidden FROM evidence WHERE id=?", (source,)).fetchone()),
+                             (rejected, 1))
+            self.assertIsNone(db.execute("SELECT id FROM original_search WHERE id=?", (source,)).fetchone())
+        for key in independent.values():
+            self.assertIn("ABC-003", self.ledger.read(self.reader, key)["text"])
+        provider = Provider("http://127.0.0.1:19111", "synthetic")
+        router = ModelRouter({"dream": {"local": provider}})
+        with patch.object(router, "summarize", return_value=[]) as model:
+            self.assertEqual(Application(self.ledger, router).meditation.run_dream()["status"], "completed")
+        self.assertIn("ABC-003", str(model.call_args))
+        self.assertNotIn("ABC-002", str(model.call_args))
+
     def test_corrected_turn_retires_assistant_only_summaries_and_dream_background(self):
         provider = Provider("http://127.0.0.1:19111", "synthetic")
         router = ModelRouter({task: {"local": provider} for task in ("micro", "dream")})
