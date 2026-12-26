@@ -366,6 +366,8 @@ def _named_field(text: str) -> tuple[str, str] | None:
     fields = []
     for run in _HAN_RUN.findall(text):
         subject, _, field = run.partition("的")
+        if len(field) >= 3:
+            field = field.removeprefix("新")
         if (4 <= len(subject) <= 24 and len(field) >= 2 and "的" not in field
                 and not subject.startswith(("这", "那", "该", "本次", "同一", "上述", "刚才"))
                 and not re.search(r"和|与|及|或者|还是|分别|还有", subject)):

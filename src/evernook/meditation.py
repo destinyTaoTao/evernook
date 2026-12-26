@@ -591,6 +591,13 @@ class Meditation:
 
                 _supplement_fact_heads(db, selected_heads, context_sources, matched, related, fits)
                 dependencies = set().union(*context_sources.values())
+        if job["kind"] == "micro":
+            rivals = consolidation.competing_heads(selected_heads, batch_inputs, remote=provider.remote)
+            if rivals:
+                selected_heads = [row for row in selected_heads if row["id"] not in rivals]
+                for key in rivals:
+                    del context_sources[key]
+                dependencies = set().union(*context_sources.values())
         facts = _fact_inputs(selected_heads)
         fact_ids = {row["id"] for row in selected_heads if row["action"] != "dispute"}
         # A scheduled successor can be private. Keep write eligibility local.

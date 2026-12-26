@@ -1039,6 +1039,41 @@ class WorkflowTests(TestCase):
                 self.assertEqual(worker.status()["recent"][0]["rejection_reasons"], {"fact_revision_conflict": 1})
                 self.assertEqual(memory.proposals(self.confirm), [])
 
+    def test_single_code_statement_omits_only_clearly_competing_fact_heads(self):
+        router = ModelRouter({"micro": {"remote": Provider("https://unused.example/v1", "fixture", True)}},
+                             remote_tasks=frozenset({"micro"}))
+        worker = Meditation(self.ledger, router)
+        other, source = self._approved_fact(worker.memory, "other", "白鹭营地保管帐篷的新领取号是 BL-723。")
+        unrelated, _ = self._approved_fact(worker.memory, "day", "春季活动在下周。")
+        former, _ = self._approved_fact(worker.memory, "gate", "集合门牌是 XH-581。")
+        masked, _ = self._approved_fact(worker.memory, "gate", "还要再查。", action="dispute", target=former)
+        direct = "松林营地帐篷的领取号是 SL-557。"
+        for index, statement in enumerate((direct, "白鹭营地帐篷的领取号现已换成 BL-992。",
+                                            "改为 SL-557。", "这里有两个号 SL-557 和 BL-723。", direct + "还有别的吗？",
+                                            "松林营地帐篷的领取号可能是 SL-557。", "松林营地帐篷的领取号不是 SL-557。")):
+            session = f"scope-{index}"
+            ids = self.ledger.capture_turn(self.capture, session=session, turn="turn", user=statement, assistant="好。")
+            job = worker.end_session(self.capture, session)
+            drafts = [{"kind": "fact", "slot": "new_tent", "text": direct,
+                       "sources": [{"id": ids["ids"]["user"], "quote": direct}]}] if not index else []
+            response = {"choices": [{"message": {"content": json.dumps({"drafts": drafts})}}]}
+            with patch.object(router, "_request", return_value=response) as request:
+                self.assertEqual(worker.run_due(job_id=job), "completed")
+                payload = json.loads(request.call_args.args[2]["messages"][-1]["content"])
+                observed = {row["id"] for row in payload["fact_heads"]}
+                self.assertEqual(observed, {unrelated, masked} | ({other} if index else set()))
+                self.assertNotIn("XH-581", str(payload))
+        proposal, = worker.memory.proposals(self.confirm)
+        self.assertEqual((proposal["slot"], proposal["action"]), ("new_tent", "assert"))
+        with self.ledger.transaction() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM memory_basis WHERE memory=? AND evidence=?",
+                                         (proposal["id"], source)).fetchone())
+            self.assertIsNone(db.execute("SELECT 1 FROM run_memories WHERE run=(SELECT seq FROM run_attempts "
+                                         "ORDER BY seq LIMIT 1) AND memory=?", (other,)).fetchone())
+        self.ledger.hide(source)
+        worker.memory.owner_decide(proposal["id"], accept=True)
+        self.assertEqual(worker.memory.fact(self.reader, "new_tent")["text"], direct)
+
     def test_model_revision_cannot_move_a_code_to_a_similarly_named_subject(self):
         router = ModelRouter({"micro": {"remote": Provider("https://unused.example/v1", "fixture", True)}},
                              remote_tasks=frozenset({"micro"}))
@@ -1047,6 +1082,8 @@ class WorkflowTests(TestCase):
         target, _ = self._approved_fact(worker.memory, "camp", "松林营地帐篷的领取号是 SL-611。")
         user = "我说错了，松林营地帐篷的领取号从一开始就是 SL-557。"
         source = self.ledger.capture(self.capture, Event("camp", "fix", "user", user))
+        # Multiple subjects must remain visible. The proposed target is still checked per claim.
+        self.ledger.capture(self.capture, Event("camp", "other", "user", "顺便也看下白鹭营地。"))
         job = worker.end_session(self.capture, "camp")
 
         def respond(provider, route, request):

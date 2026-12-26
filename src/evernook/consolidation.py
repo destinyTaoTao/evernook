@@ -9,7 +9,7 @@ import sqlite3
 
 from .catalog import NO_RECEIPTS, _LATEST_ACTIVE, _SOURCE_VISIBLE, _STATUS, _catalog_ctes
 from .citations import spans_supported
-from .lexical import FactClues, complete_words, normalize
+from .lexical import FactClues, complete_words, conflicting_code_subject, normalize, prior_codes
 from .memory import Draft, Memory
 from .models import EvidenceRef, MemoryFailure, Privacy, timestamp
 from .providers import PII, SOURCE_WINDOW, model_preview, source_preview
@@ -106,6 +106,28 @@ def fact_heads(db: sqlite3.Connection, privacy: Privacy, now: str) -> list[sqlit
         WHERE {_FACT_HEAD_VISIBLE})
         SELECT * FROM heads WHERE action<>'dispute' OR revisable
         ORDER BY decided DESC,seq DESC LIMIT ?3""", (int(privacy), now, FACT_HEAD_LIMIT)).fetchall()
+
+
+def competing_heads(heads: Sequence[sqlite3.Row], inputs: Sequence[dict[str, str]], *, remote: bool) -> set[str]:
+    """Only narrow a complete, single-subject declaration before sending a micro page."""
+    users = [item for item in inputs if item["role"] == "user"]
+    if (not heads or len(users) != 1 or users[0].get("offset", "0") != "0"
+            or len(users[0]["text"]) > SOURCE_WINDOW):
+        return set()
+    try:
+        statement = normalize(source_preview(users[0], remote)).strip().rstrip("。.")
+        codes = prior_codes(statement)
+        if len(codes) != 1:
+            return set()
+        prefix, _, suffix = statement.partition(next(iter(codes)))
+        if (suffix or not prefix.rstrip().endswith(("是", "为", "改成", "换成"))
+                or not prefix.rstrip().isalpha() or re.search(r"提醒|待办|不|可能|还是|或者|是否", prefix)):
+            return set()
+        return {row["id"] for row in heads if row["action"] != "dispute" and len(row["body"]) <= 360
+                and conflicting_code_subject(model_preview(row["body"], remote, 360), [statement])}
+    except MemoryFailure:
+        # Leave validation and retries to the ordinary provider call.
+        return set()
 
 
 def related_fact_heads(db: sqlite3.Connection, privacy: Privacy, now: str, recent: Sequence[sqlite3.Row],
