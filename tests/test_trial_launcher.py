@@ -1598,6 +1598,11 @@ class TrialLauncherTests(TestCase):
               "查入场时间的上一版，只给时间。示例参数是 include_quotes=true。",
               "查入场时间的上一版及原话，原话还是算了",
               "查入场时间的上一版，include_quotes=false",
+              "查入场时间的上一版，只列原句的字数。",
+              "查入场时间的上一版，我列出了入场时间和原句。",
+              "查入场时间的上一版，只列当时的停车规则和原句。",
+              "查入场时间的上一版，只列当时的时间和原句。不要附带原文。",
+              "查入场时间的上一版，只列原句。include_quotes=false",
             ]) {
               const before = calls.length;
               const context = await readHistory(history, question);
@@ -1606,10 +1611,13 @@ class TrialLauncherTests(TestCase):
                 calls: [{ slot: key, previous: true, include_quotes: false }], output: original,
               }, question);
             }
-            for (const suffix of ["和原话", "，请引用当时的原句。", "，include_quotes=true"]) {
+            for (const suffix of ["和原话", "，请引用当时的原句。", "，include_quotes=true",
+              "，请列出原句。", "，只列当时的入场时间和原话。"]) {
               await readHistory(history, "查入场时间的上一版" + suffix);
               assert.deepEqual(calls.at(-1), { slot: key, previous: true, include_quotes: true }, suffix);
             }
+            await readHistory(history, "请先查出钟楼预约截止时间的事实键，再用 read_fact 读取上一版及原话。只列当时的截止时间和原句。");
+            assert.deepEqual(calls.at(-1), { slot: key, previous: true, include_quotes: true });
         """
         result = subprocess.run(["node", "--input-type=module", "-", guard.as_uri()], input=probe,
                                 capture_output=True, encoding="utf-8", timeout=10)

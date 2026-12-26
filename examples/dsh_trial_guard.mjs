@@ -44,7 +44,14 @@ function requestsQuotes(text) {
   return mentions.length > 0 && mentions.every(part => {
     if (/^include_quotes\s*=\s*true$/iu.test(part)) return true;
     const command = part.replace(/^(?:请)?(?:帮我)?(?:再|先|只)?(?:用\s*read_fact\s*)?/iu, "");
-    return /^(?:给我|给出|提供|附上|返回|引用|展示)(?:当时的?)?(?:原话|原句|原文|引文)$/u.test(command)
+    // A formatting clause can repeat the requested field and quote. Do
+    // not infer permission from an unrelated list or a mention of a quote.
+    const field = /^列出?(?:(?:当时|之前|原先)的)?(\p{sc=Han}{2,24})[和与及](?:当时的?)?(?:原话|原句|原文|引文)$/u.exec(command)?.[1];
+    if (field) {
+      const first = text.split(/[，,。！？!?]/u, 1)[0].trim();
+      return first.replace(/的?(?:事实键|上一版|旧版)$/u, "").endsWith(field);
+    }
+    return /^(?:给我|给出|提供|附上|返回|引用|展示|列出?)(?:当时的?)?(?:原话|原句|原文|引文)$/u.test(command)
       || /^(?:查|读|找|追溯|给|返回|提供).+[和与及](?:当时的?)?(?:原话|原句|原文|引文)$/u.test(command);
   });
 }
