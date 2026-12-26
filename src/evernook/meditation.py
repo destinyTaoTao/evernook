@@ -77,6 +77,18 @@ def _context_basis(db: sqlite3.Connection, row: sqlite3.Row) -> set[str]:
     return linked
 
 
+def _duplicate_revision(db: sqlite3.Connection, target: sqlite3.Row, draft: Draft) -> bool:
+    if (draft.action not in ("change", "correct") or target["action"] == "dispute"
+            or draft.text != target["body"] or draft.valid_at is not None
+            or draft.expires_at is not None or target["expires"] is not None):
+        return False
+    if draft.topic is not None and not db.execute(
+            "SELECT 1 FROM memory_topics WHERE memory=? AND topic=?", (target["id"], draft.topic)).fetchone():
+        return False
+    citations = db.execute("SELECT evidence,start,end FROM refs WHERE memory=?", (target["id"],))
+    return {tuple(row) for row in citations} == {(ref.id, ref.start, ref.end) for ref in draft.refs}
+
+
 def _fact_inputs(heads: list[sqlite3.Row]) -> list[dict[str, str]]:
     return [{"id": row["id"], "slot": row["slot"], "status": "disputed", "text": ""}
             if row["action"] == "dispute" else
@@ -413,6 +425,8 @@ class Meditation:
                             target = self.memory._fact(db, draft.slot, commit_now, commit_now, int(privacy))
                             if target is None or target["id"] != draft.target or target["privacy"] != int(privacy):
                                 raise MemoryFailure("fact_revision_conflict")
+                            if _duplicate_revision(db, target, draft):
+                                raise MemoryFailure("duplicate_fact_revision")
                         self.memory._propose(db, draft, materialize=True, draft_id=memory_id, basis=basis)
                     outputs.append(memory_id)
                 except MemoryFailure as failure:

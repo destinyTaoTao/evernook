@@ -42,7 +42,7 @@ ERRORS = {"invalid_model_response", "invalid_model_task", "model_input_too_large
 _DRAFT_ERRORS = {"unsupported_dream_date", "unsupported_merge_subject", "unsupported_merge_parent",
                  "invalid_merge_parent", "incompatible_merge", "invalid_merge", "invalid_evidence",
                  "invalid_topic", "invalid_fact_dependency", "invalid_timestamp", "duplicate_slot", "unsupported_identifier",
-                 "fact_revision_conflict", "fact_already_exists", "proposal_revision_conflict",
+                 "fact_revision_conflict", "fact_already_exists", "proposal_revision_conflict", "duplicate_fact_revision",
                  "invalid_change_date", "invalid_correction_date", "fact_user_source_required",
                  "sensitive_draft", "too_many_model_sources", "active_item_missing"}
 

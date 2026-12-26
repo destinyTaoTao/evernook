@@ -1039,6 +1039,30 @@ class WorkflowTests(TestCase):
                 self.assertEqual(worker.status()["recent"][0]["rejection_reasons"], {"fact_revision_conflict": 1})
                 self.assertEqual(memory.proposals(self.confirm), [])
 
+    def test_daily_fact_revision_needs_new_content_evidence_or_time(self):
+        router = ModelRouter({"dream": {"local": Provider("http://127.0.0.1:10001", "fixture")}})
+        worker = Meditation(self.ledger, router)
+        drafts = []
+        for slot in ("unchanged", "renewed", "new-source", "withdrawn"):
+            text = f"{slot} 的凭条编号是 PC-531。"
+            head, source = self._approved_fact(worker.memory, slot, text)
+            if slot == "new-source":
+                source = self.ledger.capture(self.capture, Event("repeated", "new", "user", text))
+            draft = {"kind": "fact", "slot": slot, "target": head, "text": text,
+                     "action": "retract" if slot == "withdrawn" else "correct",
+                     "sources": [{"id": source, "quote": text}]}
+            if slot == "renewed":
+                draft["expires_at"] = "2099-02-01T00:00:00Z"
+            drafts.append(draft)
+        with patch.object(router, "summarize", return_value=drafts):
+            self.assertEqual(worker.run_dream()["status"], "completed")
+        self.assertEqual(worker.status()["recent"][0]["rejection_reasons"], {"duplicate_fact_revision": 1})
+        self.assertEqual({p["slot"] for p in worker.memory.proposals(self.confirm)},
+                         {"renewed", "new-source", "withdrawn"})
+        current = worker.memory.fact(self.reader, "unchanged")
+        self.assertEqual(current["id"], drafts[0]["target"])
+        self.assertEqual(self.ledger.read(self.reader, current["sources"][0]["id"])["text"], current["text"])
+
     def test_single_code_statement_omits_only_clearly_competing_fact_heads(self):
         router = ModelRouter({"micro": {"remote": Provider("https://unused.example/v1", "fixture", True)}},
                              remote_tasks=frozenset({"micro"}))
