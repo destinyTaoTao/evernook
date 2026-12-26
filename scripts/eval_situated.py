@@ -133,8 +133,15 @@ def prepare(root, index, probe, selector_entry=None):
         arms = [("linked", linked)]
     else:
         # Resolve gold after baseline retrieval so the oracle lookup cannot warm its recall heat.
-        lookup = app.context(reader, query=ref.quote, budget=BUDGET, deep=True, egress=True)
-        gold = next(item for item in lookup["evidence"] if item["id"] == ref.id)
+        if probe.scene == "venue":
+            # Automatic search deliberately omits superseded and non-verbatim revisions.
+            pool = app.read_fact(reader, "venue", previous=probe.kind == "history",
+                                 include_quotes=True, budget=BUDGET, egress=True)["quotes"]
+        else:
+            pool = app.context(reader, query=ref.quote, budget=BUDGET, deep=True, egress=True)["evidence"]
+        gold = next((item for item in pool if item["id"] == ref.id and item["text"] == ref.quote), None)
+        if gold is None:
+            raise ValueError(f"Missing authorized oracle quote for {probe.scene}/{probe.kind}")
         oracle = dict(current)
         if all(row["id"] != ref.id for row in current["evidence"]):
             oracle["evidence"] = [*current["evidence"], gold]
