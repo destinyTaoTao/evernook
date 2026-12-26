@@ -1176,6 +1176,47 @@ class MemoryTests(TestCase):
         roomy = self.memory.context(self.reader, query, matched_profiles=True, budget=8192)
         self.assertEqual([row["id"] for row in roomy["evidence"]], [main])
 
+    def test_directed_code_lookups_separate_similar_named_objects_in_both_directions(self):
+        a = self.evidence("我去取竹海营地存放的帐篷，新领取号是 ZH-307。")
+        b = self.evidence("星湖营地帐篷的领取号是 XH-506。")
+        ep = self.accept(Draft("episode", "outing", "用户前往竹海营地取帐篷，领取号为 ZH-307。", (a,)))
+        fact = self.accept(Draft("fact", "tent", b.quote, (b,)))
+        for name, keep, key, drop in (("竹海", a, ep, "XH-506"), ("星湖", b, fact, "ZH-307")):
+            for suffix in ("营地 帐篷 领取号", "营地帐篷的领取号"):
+                query = name + suffix
+                with self.subTest(query=query):
+                    pack = self.memory.context(self.reader, query, matched_profiles=True, deep=True, egress=True)
+                    self.assertEqual([m["id"] for m in pack["memories"]], [key])
+                    self.assertEqual([e["id"] for e in pack["evidence"]], [keep.id])
+                    self.assertNotIn(drop, encode(pack))
+                    ordinary = self.memory.context(self.reader, query, deep=True, egress=True)
+                    self.assertIn(drop, encode(ordinary))
+        self.assertEqual(self.memory.fact(self.reader, "tent")["text"], b.quote)
+        self.ledger.pin(self.writer, b.id)
+        pinned = self.memory.context(self.reader, "竹海营地 帐篷 领取号", matched_profiles=True, egress=True)
+        self.assertEqual([e["id"] for e in pinned["evidence"] if e["pinned"]], [b.id])
+
+    def test_directed_code_lookups_keep_followups_shared_sources_and_explicit_requests(self):
+        wanted = self.evidence("星湖营地帐篷的领取号是 XH-506。")
+        rival = self.evidence("竹海营地帐篷的领取号是 ZH-307。")
+        more = self.evidence("更正，这个营地帐篷的领取号换成 XH-682。")
+        both = self.evidence("竹海营地帐篷的领取号 ZH-307 与星湖营地不同。")
+        for name, ref in (("lake", wanted), ("forest", rival)):
+            self.accept(Draft("fact", name, ref.quote, (ref,)))
+
+        def selected(query, **kwargs):
+            return self.memory.context(self.reader, query, matched_profiles=True, deep=True, egress=True, **kwargs)
+
+        query = "星湖营地 帐篷 领取号"
+        self.assertEqual({r["id"] for r in selected(query)["evidence"]}, {wanted.id, more.id, both.id})
+        for broad in ("领取号", "星湖营地和竹海营地 帐篷 领取号", "星湖营地 竹海营地 领取号", query + " ZH-307"):
+            with self.subTest(broad=broad):
+                self.assertIn(rival.id, encode(selected(broad)))
+        self.assertIn(rival.id, encode(selected(query, topic="事实资料")))
+        self.ledger.hide(wanted.id)
+        self.ledger.hide(both.id)
+        self.assertIn(rival.id, encode(selected(query)))
+
     def test_original_selection_preserves_order_and_same_object_details(self):
         primary = self.evidence("紫藤摄影展的东区入口在竹庭。")
         other = self.evidence("山海讲座的东区入口在石阶。")

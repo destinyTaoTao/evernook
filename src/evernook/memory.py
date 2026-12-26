@@ -18,7 +18,8 @@ from . import topics
 from .citations import CurrentLookup, Span, original_match, summary_supported
 from .ledger import Ledger
 from .lexical import (CodeQuery, excerpt_bounds, han_bigrams, index_terms, normalize, object_query, prior_codes,
-                      query_expression, query_grams, weak_original_matches, weak_profile_matches, weak_profile_source_matches)
+                      query_expression, query_grams, rival_code_matches, weak_original_matches, weak_profile_matches,
+                      weak_profile_source_matches)
 from .models import Event, EvidenceRef, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
 from .providers import redact_for_egress, source_span
 from .safety import credential_signal
@@ -798,6 +799,14 @@ class Memory:
                 if weak:
                     bundle["memories"] = [item for i, item in enumerate(bundle["memories"])
                                           if i not in weak or item["kind"] not in SUMMARY_KINDS]
+                if originals is not None:
+                    items = bundle["memories"] + bundle["evidence"]
+                    rivals = rival_code_matches(query, [(originals.get(i["id"], i["text"]), i["text"]) for i in items])
+                    if rivals:
+                        bundle["memories"] = [m for i, m in enumerate(bundle["memories"]) if i not in rivals]
+                        self._omit_originals(bundle, {items[i]["id"] for i in rivals
+                                                      if items[i]["kind"] == "original" and not items[i]["pinned"]}
+                                             - profile_sources.keys())
             # Give original evidence priority. Add navigation only in the remaining budget.
             bundle["topic_index"] = []
             if len(encode(bundle).encode()) >= budget:

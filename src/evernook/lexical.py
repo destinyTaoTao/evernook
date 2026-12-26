@@ -171,6 +171,43 @@ def weak_original_matches(query: str, texts: Sequence[tuple[str, str]]) -> set[i
     return weak
 
 
+def rival_code_matches(query: str, texts: Sequence[tuple[str, str]]) -> set[int]:
+    """Compare visible codes when named objects share a noun as well as a field."""
+    parts = object_query(query).split()
+    if (not 2 <= len(parts) <= 4 or not 4 <= len(parts[0]) <= 24
+            or not all(len(word) >= 2 and _HAN_RUN.fullmatch(word) for word in parts)
+            or re.search(r"和|与|及|或者|还是|分别|还有", query)):
+        return set()
+    head, *fields = parts
+    # A short name may be immediately followed by an item in the
+    # question, while the answer places a verb between them.
+    name = head[:4] if len(head) >= 6 else head
+    if name != head:
+        fields.insert(0, head[len(name):])
+    shown = {i: prior_codes(normalize(body)) for i, (_, body) in enumerate(texts)
+             if all(field in body for field in fields)}
+    supported: set[str] = set()
+    for i, codes in shown.items():
+        _, match, rest = texts[i][1].partition(name)
+        if match and all(field in rest for field in fields):
+            supported.update(codes)
+    if not supported:
+        return set()
+    rivals = set()
+    for i, codes in shown.items():
+        original, body = texts[i]
+        if not codes or codes & supported or name[:2] in original:
+            continue
+        prefix, sep, _ = body.partition(name[2:])
+        other = prefix[-2:]
+        if (sep and len(other) == 2 and _HAN_RUN.fullmatch(other) and other + sep not in query
+                and not other.startswith(("这", "那", "该", "本", "同", "上", "刚", "前", "后"))
+                and not re.search(r"和|与|及|或者|还是|分别|还有", body)
+                and not set(other).intersection(name[:2])):
+            rivals.add(i)
+    return rivals
+
+
 def _token(text: str) -> str:
     return "x" + text.encode("utf-8").hex()
 
