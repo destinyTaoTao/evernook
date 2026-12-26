@@ -191,8 +191,14 @@ def rival_code_matches(query: str, texts: Sequence[tuple[str, str]]) -> set[int]
         _, match, rest = texts[i][1].partition(name)
         if match and all(field in rest for field in fields):
             supported.update(codes)
-    if not supported:
+    if name.startswith(("这", "那", "该", "本", "同", "上", "刚", "前", "后", "我们", "全部", "所有", "哪个")):
         return set()
+    if not supported:
+        # With no positive match require three specific parts and one
+        # unambiguous competing value. Preserve broad and mixed evidence.
+        if (len(fields) < 2 or len(set().union(*shown.values())) != 1
+                or any(name[:2] in original for original, _ in texts)):
+            return set()
     rivals = set()
     for i, codes in shown.items():
         original, body = texts[i]
@@ -200,6 +206,9 @@ def rival_code_matches(query: str, texts: Sequence[tuple[str, str]]) -> set[int]
             continue
         prefix, sep, _ = body.partition(name[2:])
         other = prefix[-2:]
+        if not supported and (len(prefix) > 2 and _HAN_RUN.fullmatch(prefix[-3])
+                              and prefix[-3] not in "在去到往取于"):
+            continue
         if (sep and len(other) == 2 and _HAN_RUN.fullmatch(other) and other + sep not in query
                 and not other.startswith(("这", "那", "该", "本", "同", "上", "刚", "前", "后"))
                 and not re.search(r"和|与|及|或者|还是|分别|还有", body)

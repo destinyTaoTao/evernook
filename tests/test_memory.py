@@ -1219,6 +1219,24 @@ class MemoryTests(TestCase):
         pinned = self.memory.context(self.reader, "竹海营地 帐篷 领取号", matched_profiles=True, egress=True)
         self.assertEqual([e["id"] for e in pinned["evidence"] if e["pinned"]], [b.id])
 
+    def test_directed_code_lookup_avoids_the_sole_code_for_another_named_object(self):
+        source = self.evidence("我准备去取竹海营地保管的帐篷，刚换的领取号是 ZH-307。")
+        fact = self.accept(Draft("fact", "tent", "竹海营地保管帐篷的新领取号是 ZH-307。", (source,)))
+
+        def selected(query):
+            return self.memory.context(self.reader, query, matched_profiles=True, deep=True, egress=True)
+
+        for query in ("星湖营地 帐篷 领取号", "星湖营地帐篷的领取号"):
+            with self.subTest(query=query):
+                result = selected(query)
+                self.assertFalse(result["memories"] or result["evidence"])
+                self.assertNotIn("ZH-307", encode(result))
+        for query in ("这个营地 帐篷 领取号", "营地 帐篷 领取号", "星湖营地 领取号",
+                      "竹海营地 帐篷 领取号", "星湖营地 帐篷 领取号 ZH-307"):
+            with self.subTest(query=query):
+                self.assertIn(fact, encode(selected(query)))
+        self.assertEqual(self.ledger.read(self.reader, source.id)["text"], source.quote)
+
     def test_directed_code_lookups_keep_followups_shared_sources_and_explicit_requests(self):
         wanted = self.evidence("星湖营地帐篷的领取号是 XH-506。")
         rival = self.evidence("竹海营地帐篷的领取号是 ZH-307。")
