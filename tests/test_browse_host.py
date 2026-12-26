@@ -7,7 +7,8 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 from unittest import TestCase
 
-from evernook import Event, Ledger, Privacy
+from evernook import Event, EvidenceRef, Ledger, Privacy
+from evernook.memory import Draft, Memory
 from evernook.models import MemoryFailure
 from evernook.service import Application, Client, server_for
 from evernook.watch import viewer_server
@@ -39,6 +40,32 @@ class BrowseHostTests(TestCase):
             return response.status, json.loads(raw) if raw else None
         finally:
             conn.close()
+
+    def test_large_graph_fits_rpc_and_web_without_partial_provenance(self):
+        memory = Memory(self.ledger)
+        with self.ledger.transaction(write=True) as db:
+            for i in range(60):
+                refs = []
+                for j in range(7):
+                    text = f"合成记录{i}-{j}。" + "青山绿水" * 70
+                    event = Event("demo", f"sample-{i}-{j}", "user", text)
+                    eid, _, _ = self.ledger._capture(db, self.writer, "source", event, idle=None)
+                    refs.append(EvidenceRef(eid, 0, len(text), text))
+                memory._propose(db, Draft("episode", f"set-{i}", "合成摘要", (refs[0],)),
+                                materialize=True, basis=frozenset(r.id for r in refs))
+        graph = self.reader.call("browse", resource="graph")
+        self.assertEqual(self.post({"resource": "graph"}), (200, graph))
+        self.assertTrue(graph["truncated"])
+        self.assertEqual(graph["total_memories"], 60)
+        self.assertTrue(0 < graph["shown_memories"] < 60)
+        nodes = {n["id"] for n in graph["nodes"]}
+        self.assertEqual({e[k] for e in graph["edges"] for k in ("source", "target")}, nodes)
+        for node in graph["nodes"]:
+            if node["type"] == "topic":
+                self.assertEqual(node["count"], graph["shown_memories"])
+            if node["type"] == "memory":
+                links = [e["relation"] for e in graph["edges"] if e["target"] == node["id"]]
+                self.assertEqual((links.count("cite"), links.count("basis")), (1, 6))
 
     def test_literal_search_projects_the_same_long_hit_over_web_and_rpc(self):
         before = "一页📚" * 250

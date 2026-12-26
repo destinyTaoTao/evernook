@@ -430,115 +430,24 @@ def _ev_node(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def _bulk_topics(db: sqlite3.Connection, ids: list[str], has_topics: bool) -> dict[str, str]:
-    if not ids or not has_topics:
-        return {}
-    marks = ",".join("?" for _ in ids)
-    return {str(row[0]): str(row[1]) for row in db.execute(
-        f"SELECT memory,topic FROM memory_topics WHERE memory IN ({marks})", ids
-    )}
-
-
-def _focus_graph_selection(
-    db: sqlite3.Connection, ceiling: int, focus_id: str, limit: int,
-    has_topics: bool, has_merges: bool, has_action_facts: bool,
-) -> tuple[dict[str, tuple[sqlite3.Row, str, str]], str, dict[str, dict[str, Any]], bool]:
-    """Expand a bounded 3-hop bidirectional ego-graph around a readable memory or evidence anchor."""
-    classify = _classifier(db, ceiling)
-    ev_nodes: dict[str, dict[str, Any]] = {}
-    selected_rows: dict[str, sqlite3.Row] = {}
-    frontier: list[str] = []
-    truncated = False
-
-    anchor_mem = readable_memory(db, ceiling, focus_id)
-    if anchor_mem is not None:
-        focus_node = "m:" + focus_id
-        selected_rows[focus_id] = anchor_mem
-        frontier = [focus_id]
-    else:
-        ev_row = db.execute(
-            f"SELECT {EV_FIELDS},e.body AS text FROM evidence e WHERE {DIALOGUE} AND e.id=?",
-            (ceiling, focus_id),
-        ).fetchone()
-        if ev_row is None:
-            raise MemoryFailure("item_unavailable")
-        focus_node = "e:" + focus_id
-        ev_nodes[focus_id] = _ev_node(ev_row)
-        linked = db.execute(
-            """SELECT DISTINCT memory FROM (
-                   SELECT memory FROM refs WHERE evidence=?
-                   UNION ALL SELECT memory FROM memory_basis WHERE evidence=?)""",
-            (focus_id, focus_id),
-        ).fetchall()
-        for (mid,) in linked:
-            if len(selected_rows) >= limit:
-                truncated = True
-                break
-            mem = readable_memory(db, ceiling, mid)
-            if mem is not None and mid not in selected_rows:
-                selected_rows[mid] = mem
-                frontier.append(mid)
-
-    for hop in range(3):
-        if not frontier or len(selected_rows) >= limit:
-            break
-        marks = ",".join("?" for _ in frontier)
-        candidates: list[str] = []
-        for mid in frontier:
-            row = selected_rows[mid]
-            for ref_key in (row["target"], row["base"]):
-                if ref_key and ref_key not in selected_rows:
-                    candidates.append(ref_key)
-        for (child_id,) in db.execute(
-            f"SELECT id FROM memories WHERE (target IN ({marks}) OR base IN ({marks})) AND privacy<=?",
-            [*frontier, *frontier, ceiling],
-        ):
-            if child_id not in selected_rows:
-                candidates.append(child_id)
-        if has_merges:
-            for parent, derived in db.execute(
-                f"SELECT parent,derived FROM dream_merges WHERE derived IN ({marks}) OR parent IN ({marks})",
-                [*frontier, *frontier],
-            ):
-                for key in (parent, derived):
-                    if key not in selected_rows:
-                        candidates.append(key)
-        dep_sql = (
-            f"SELECT item,fact FROM action_facts WHERE item IN ({marks}) OR fact IN ({marks})"
-            if has_action_facts else
-            f"SELECT item,fact FROM ({_LEGACY_DEPENDENCIES}) WHERE item IN ({marks}) OR fact IN ({marks})"
-        )
-        for item_id, fact_id in db.execute(dep_sql, [*frontier, *frontier]):
-            for key in (item_id, fact_id):
-                if key not in selected_rows:
-                    candidates.append(key)
-        if hop == 0:
-            for (sibling_id,) in db.execute(
-                f"""SELECT DISTINCT r2.memory FROM refs r1
-                    JOIN evidence e ON e.id=r1.evidence
-                    JOIN refs r2 ON r2.evidence=r1.evidence
-                    WHERE r1.memory IN ({marks}) AND {DIALOGUE} LIMIT 24""",
-                [*frontier, ceiling],
-            ):
-                if sibling_id not in selected_rows:
-                    candidates.append(sibling_id)
-        next_frontier: list[str] = []
-        for key in dict.fromkeys(candidates):
-            if len(selected_rows) >= limit:
-                truncated = True
-                break
-            mem = readable_memory(db, ceiling, key)
-            if mem is not None and key not in selected_rows:
-                selected_rows[key] = mem
-                next_frontier.append(key)
-        frontier = next_frontier
-
-    topic_map = _bulk_topics(db, list(selected_rows), has_topics)
-    selected = {
-        mid: (row, classify(row), topic_map.get(mid) or topics.DEFAULTS.get(row["kind"], row["kind"]))
-        for mid, row in selected_rows.items()
-    }
-    return selected, focus_node, ev_nodes, truncated
+def _graph_neighbors(has_merges: bool, has_action_facts: bool, *, siblings: bool) -> str:
+    """One expansion from the current visible frontier. Selection applies scope before LIMIT."""
+    dependencies = "action_facts" if has_action_facts else f"({_LEGACY_DEPENDENCIES})"
+    links = [
+        "SELECT target FROM memories WHERE id IN frontier",
+        "SELECT base FROM memories WHERE id IN frontier",
+        "SELECT id FROM memories WHERE target IN frontier OR base IN frontier",
+        f"SELECT item FROM {dependencies} WHERE fact IN frontier",
+        f"SELECT fact FROM {dependencies} WHERE item IN frontier",
+    ]
+    if has_merges:
+        links.extend(("SELECT parent FROM dream_merges WHERE derived IN frontier",
+                      "SELECT derived FROM dream_merges WHERE parent IN frontier"))
+    if siblings:
+        links.append("""SELECT r2.memory FROM refs r1 JOIN refs r2 ON r2.evidence=r1.evidence
+                        WHERE r1.memory IN frontier""")
+    return ("m.id IN (WITH frontier AS (SELECT value FROM json_each(?)) " + " UNION ALL ".join(links)
+            + ") AND m.id NOT IN (SELECT value FROM json_each(?))")
 
 
 def _graph(db: sqlite3.Connection, ceiling: int, args: dict[str, Any]) -> dict[str, Any]:
@@ -547,132 +456,166 @@ def _graph(db: sqlite3.Connection, ceiling: int, args: dict[str, Any]) -> dict[s
     if type(limit) is not int or not 1 <= limit <= 120:
         raise MemoryFailure("invalid_limit")
     state = args.get("state", "all")
-    has_topics = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_topics'").fetchone())
-    has_merges = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dream_merges'").fetchone())
-    has_action_facts = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='action_facts'").fetchone())
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    has_merges = "dream_merges" in tables
+    has_action_facts = "action_facts" in tables
+    has_topics = "memory_topics" in tables
+    conditions = [_SOURCE_VISIBLE, _ACTION_VISIBLE]
+    params: list[Any] = [ceiling, timestamp()]
+    if state in {"adopted", "historical"}:
+        conditions.append("m.state IN ('active','archived')")
+    elif state == "current":
+        conditions.append("m.state='active'")
+    elif state in {"pending", "rejected"}:
+        conditions.append("m.state=?")
+        params.append(state)
+    if "kind" in args:
+        conditions.append("m.kind=?")
+        params.append(args["kind"])
+    if "topic" in args:
+        if has_topics:
+            conditions.append("EXISTS (SELECT 1 FROM memory_topics t WHERE t.memory=m.id AND t.topic=?)")
+            params.append(args["topic"])
+        else:
+            kinds = [kind for kind, topic in topics.DEFAULTS.items() if topic == args["topic"]]
+            conditions.append("m.kind IN (SELECT value FROM json_each(?))")
+            params.append(encode(kinds))
+    if state in {"current", "historical"}:
+        conditions.append(f"({_STATUS})=?")
+        params.append(state)
+    ctes = _catalog_ctes(db)
+    where = " AND ".join(conditions)
+    known_status = state in {"current", "historical", "pending", "rejected"}
+    status_expr = "?" if known_status else f"({_STATUS})"
+    topic_col = "(SELECT topic FROM memory_topics WHERE memory=m.id)" if has_topics else "NULL"
+    selected: dict[str, sqlite3.Row] = {}
+
+    def select(scope: str, keys: list[str], *, global_view: bool = False) -> int:
+        # Count all matches only for the global view. A focus needs one extra visible
+        # match to detect truncation, even when the anchor filled the last slot.
+        remaining = limit - len(selected)
+        count = "(SELECT count(*) FROM matched)" if global_view else "NULL"
+        rows = db.execute(
+            ctes
+            + f""", matched AS MATERIALIZED (SELECT m.id,m.known FROM memories m WHERE {where} AND {scope})
+            SELECT m.*,{status_expr} AS status,{topic_col} AS topic,{count} AS _total
+            FROM (SELECT id,known FROM matched ORDER BY known DESC,id DESC LIMIT ?) f
+            JOIN memories m ON m.id=f.id ORDER BY f.known DESC,f.id DESC""",
+            [*params, *keys, *([state] if known_status else []), remaining + int(not global_view)],
+        ).fetchall()
+        for row in rows[:remaining]:
+            selected[row["id"]] = row
+        return int(rows[0]["_total"]) if global_view and rows else len(rows)
 
     focus_node: str | None = None
     ev_nodes: dict[str, dict[str, Any]] = {}
-    selected: dict[str, tuple[sqlite3.Row, str, str]] = {}
-    truncated = False
-
-    if "focus_id" in args:
-        selected, focus_node, ev_nodes, truncated = _focus_graph_selection(
-            db, ceiling, args["focus_id"], limit, has_topics, has_merges, has_action_facts,
-        )
-        total = len(selected)
+    if "focus_id" not in args:
+        total = select("1", [], global_view=True)
     else:
-        conditions = [_SOURCE_VISIBLE, _ACTION_VISIBLE]
-        params: list[Any] = []
-        if state in {"adopted", "historical"}:
-            conditions.append("m.state IN ('active','archived')")
-        elif state == "current":
-            conditions.append("m.state='active'")
-        elif state in {"pending", "rejected"}:
-            conditions.append("m.state=?")
-            params.append(state)
-        if "kind" in args:
-            conditions.append("m.kind=?")
-            params.append(args["kind"])
-        if "topic" in args:
-            if has_topics:
-                conditions.append("EXISTS (SELECT 1 FROM memory_topics t WHERE t.memory=m.id AND t.topic=?)")
-                params.append(args["topic"])
-            else:
-                matching_kinds = [k for k, t in topics.DEFAULTS.items() if t == args["topic"]]
-                if not matching_kinds:
-                    return {"nodes": [], "edges": [], "total_memories": 0, "shown_memories": 0, "truncated": False}
-                marks = ",".join("?" for _ in matching_kinds)
-                conditions.append(f"m.kind IN ({marks})")
-                params.extend(matching_kinds)
+        focus_id = args["focus_id"]
+        total = select("m.id=?", [focus_id])
+        if selected:
+            focus_node = "m:" + focus_id
+        else:
+            ev_row = db.execute(
+                f"SELECT {EV_FIELDS},substr(e.body,1,281) AS text FROM evidence e WHERE {DIALOGUE} AND e.id=?",
+                (ceiling, focus_id),
+            ).fetchone()
+            if ev_row is None:
+                raise MemoryFailure("item_unavailable")
+            focus_node = "e:" + focus_id
+            ev_nodes[focus_id] = _ev_node(ev_row)
+            total = select("""m.id IN (SELECT memory FROM refs WHERE evidence=?
+                                       UNION ALL SELECT memory FROM memory_basis WHERE evidence=?)""",
+                           [focus_id, focus_id])
+        frontier = list(selected)
+        for hop in range(3):
+            if not frontier or total > limit:
+                break
+            seen = list(selected)
+            total += select(_graph_neighbors(has_merges, has_action_facts, siblings=hop == 0),
+                            [encode(frontier), encode(seen)])
+            frontier = list(selected)[len(seen):]
+    return _graph_projection(db, ceiling, selected, total, focus_node, ev_nodes, has_merges, has_action_facts)
 
-        ctes = _catalog_ctes(db)
-        where = " AND ".join(conditions)
-        matched_where = where
-        if state in {"current", "historical"}:
-            matched_where += f" AND ({_STATUS})=?"
-            params.append(state)
-        known_status = state in {"current", "historical", "pending", "rejected"}
-        status_expr = "?" if known_status else f"({_STATUS})"
-        topic_col = "coalesce((SELECT topic FROM memory_topics WHERE memory=m.id), '') AS topic" if has_topics else "'' AS topic"
-        values = [ceiling, timestamp(), *params, *([state] if known_status else []), limit]
-        rows = db.execute(
-            ctes
-            + f""", matched AS MATERIALIZED (SELECT m.id,m.known FROM memories m WHERE {matched_where})
-            SELECT m.*,{status_expr} AS status,{topic_col},(SELECT count(*) FROM matched) AS _total
-            FROM (SELECT id,known FROM matched ORDER BY known DESC,id DESC LIMIT ?) f
-            JOIN memories m ON m.id=f.id ORDER BY f.known DESC,f.id DESC""",
-            values,
-        ).fetchall()
-        total = int(rows[0]["_total"]) if rows else 0
-        truncated = total > len(rows)
 
-        for row in rows:
-            topic_name = row["topic"] or topics.DEFAULTS.get(row["kind"], row["kind"])
-            selected[row["id"]] = (row, row["status"], topic_name)
+def _graph_links(db: sqlite3.Connection, selected: dict[str, sqlite3.Row], has_merges: bool,
+                 has_action_facts: bool) -> dict[str, list[dict[str, Any]]]:
+    # Charge each relation to the later endpoint. Any prefix of this graph is then closed.
+    order = {mid: i for i, mid in enumerate(selected)}
+    links: dict[str, list[dict[str, Any]]] = {mid: [] for mid in selected}
 
-        # Pull immediate readable revision, merge, and dependency neighbors so provenance chains stay connected.
-        if selected and state == "all" and "kind" not in args and "topic" not in args:
-            classify = _classifier(db, ceiling)
-            neighbor_ids: list[str] = []
-            ids_list = list(selected)
-            marks = ",".join("?" for _ in ids_list)
-            for row, _, _ in selected.values():
-                for ref_key in (row["target"], row["base"]):
-                    if ref_key and ref_key not in selected:
-                        neighbor_ids.append(ref_key)
-            if has_merges:
-                for parent, derived in db.execute(
-                    f"SELECT parent,derived FROM dream_merges WHERE derived IN ({marks}) OR parent IN ({marks})",
-                    [*ids_list, *ids_list],
-                ):
-                    for key in (parent, derived):
-                        if key not in selected:
-                            neighbor_ids.append(key)
-            if has_action_facts:
-                action_ids = [mid for mid, (row, _, _) in selected.items() if row["kind"] in ACTION_KINDS]
-                fact_ids = [mid for mid, (row, _, _) in selected.items() if row["kind"] == "fact"]
-                if action_ids:
-                    a_marks = ",".join("?" for _ in action_ids)
-                    for (fact_id,) in db.execute(f"SELECT fact FROM action_facts WHERE item IN ({a_marks})", action_ids):
-                        if fact_id not in selected:
-                            neighbor_ids.append(fact_id)
-                if fact_ids:
-                    f_marks = ",".join("?" for _ in fact_ids)
-                    for (item_id,) in db.execute(f"SELECT item FROM action_facts WHERE fact IN ({f_marks})", fact_ids):
-                        if item_id not in selected:
-                            neighbor_ids.append(item_id)
-            extra_rows: dict[str, sqlite3.Row] = {}
-            for key in dict.fromkeys(neighbor_ids):
-                if len(extra_rows) >= 40:
-                    break
-                extra = readable_memory(db, ceiling, key)
-                if extra is not None:
-                    extra_rows[key] = extra
-            extra_topics = _bulk_topics(db, list(extra_rows), has_topics)
-            for key, extra in extra_rows.items():
-                topic_name = extra_topics.get(key) or topics.DEFAULTS.get(extra["kind"], extra["kind"])
-                selected[key] = (extra, classify(extra), topic_name)
+    def add(src: str, dst: str, relation: str, **extra: Any) -> None:
+        if src != dst:
+            later = src if order[src] > order[dst] else dst
+            links[later].append({"source": "m:" + src, "target": "m:" + dst, "relation": relation, **extra})
 
-    if not selected and not ev_nodes:
-        return {"nodes": [], "edges": [], "total_memories": total, "shown_memories": 0, "truncated": False}
+    for mid, row in selected.items():
+        prior = row["target"] if row["target"] in selected else row["base"]
+        if prior in selected:
+            add(prior, mid, "revise", action=row["action"])
+    if selected and has_merges:
+        for parent, derived in db.execute(
+            """SELECT parent,derived FROM dream_merges WHERE derived IN (SELECT value FROM json_each(?1))
+               AND parent IN (SELECT value FROM json_each(?1)) ORDER BY parent,derived""", (encode(list(selected)),)
+        ):
+            add(parent, derived, "merge")
 
+    action_ids = [mid for mid, row in selected.items() if row["kind"] in ACTION_KINDS]
+    fact_ids = [mid for mid, row in selected.items() if row["kind"] == "fact"]
+    if action_ids and fact_ids:
+        deps = "action_facts" if has_action_facts else f"({_LEGACY_DEPENDENCIES})"
+        for item_id, fact_id in db.execute(
+            f"""SELECT item,fact FROM {deps} WHERE item IN (SELECT value FROM json_each(?))
+                AND fact IN (SELECT value FROM json_each(?)) ORDER BY item,fact""",
+            (encode(action_ids), encode(fact_ids)),
+        ):
+            add(fact_id, item_id, "depend")
+    return links
+
+
+def _graph_sources(db: sqlite3.Connection, ceiling: int, ids: list[str]) -> Iterator[tuple[str, list[sqlite3.Row]]]:
+    # Read in selection order, including memories without sources. Never sort full evidence bodies.
+    rows = db.execute(
+        f"""SELECT l.memory,l.start,l.end,{EV_FIELDS},substr(e.body,1,281) AS text
+            FROM (SELECT i.key AS pos,r.memory,r.evidence,r.start,r.end
+                  FROM json_each(?1) i JOIN refs r ON r.memory=i.value
+                  UNION ALL
+                  SELECT i.key,b.memory,b.evidence,NULL,NULL
+                  FROM json_each(?1) i JOIN memory_basis b ON b.memory=i.value) l
+            JOIN evidence e ON e.id=l.evidence WHERE {DIALOGUE}
+            ORDER BY l.pos,e.occurred,e.id,l.start,l.end""", (encode(ids), ceiling),
+    )
+    row = next(rows, None)
+    for mid in ids:
+        group = []
+        while row is not None and row["memory"] == mid:
+            group.append(row)
+            row = next(rows, None)
+        yield mid, group
+
+
+def _graph_projection(db: sqlite3.Connection, ceiling: int, selected: dict[str, sqlite3.Row], total: int,
+                      focus_node: str | None, ev_nodes: dict[str, dict[str, Any]],
+                      has_merges: bool, has_action_facts: bool) -> dict[str, Any]:
+    links = _graph_links(db, selected, has_merges, has_action_facts)
     nodes: list[dict[str, Any]] = []
     edges: list[dict[str, Any]] = []
     topic_counts: dict[str, int] = {}
-    mem_ids = list(selected)
-    marks = ",".join("?" for _ in mem_ids)
-
-    for mid, (row, status, topic_name) in selected.items():
+    # Leave 12 KiB of the 512 KiB RPC limit for the 11 topic nodes, counters,
+    # checkpoint, JSON wrapper and wire overhead. Include each memory with all its sources.
+    remaining = 500 * 1024 - len(encode(list(ev_nodes.values())).encode())
+    for mid, sources in _graph_sources(db, ceiling, list(selected)):
+        row = selected[mid]
         body = row["body"]
-        topic_counts[topic_name] = topic_counts.get(topic_name, 0) + 1
-        nodes.append({
+        topic_name = row["topic"] or topics.DEFAULTS[row["kind"]]
+        node = {
             "id": "m:" + mid,
             "raw_id": mid,
             "type": "memory",
             "kind": row["kind"],
-            "state": status,
-            "current": status == "current",
+            "state": row["status"],
+            "current": row["status"] == "current",
             "action": row["action"],
             "slot": row["slot"],
             "topic": topic_name,
@@ -685,9 +628,32 @@ def _graph(db: sqlite3.Connection, ceiling: int, args: dict[str, Any]) -> dict[s
             "expires_at": row["expires"],
             "confirmed": bool(row["approval"]),
             "archived": row["state"] == "archived",
-        })
-        edges.append({"source": "t:" + topic_name, "target": "m:" + mid, "relation": "topic"})
+        }
+        new_edges = links[mid]
+        new_edges.append({"source": "t:" + topic_name, "target": "m:" + mid, "relation": "topic"})
+        evidence: dict[str, dict[str, Any]] = {}
+        spans: dict[str, list[list[int]]] = {}
+        for source in sources:
+            eid = source["id"]
+            if eid not in ev_nodes and eid not in evidence:
+                evidence[eid] = _ev_node(source)
+            ranges = spans.setdefault(eid, [])
+            if source["start"] is not None:
+                ranges.append([source["start"], source["end"]])
+        for eid, ranges in spans.items():
+            edge: dict[str, Any] = {"source": "e:" + eid, "target": "m:" + mid, "relation": "basis"}
+            if ranges:
+                edge.update(relation="cite", start=ranges[0][0], end=ranges[0][1], ranges=ranges)
+            new_edges.append(edge)
+        remaining -= len(encode([node, *evidence.values(), *new_edges]).encode())
+        if remaining < 0:
+            break
+        nodes.append(node)
+        edges.extend(new_edges)
+        ev_nodes.update(evidence)
+        topic_counts[topic_name] = topic_counts.get(topic_name, 0) + 1
 
+    shown = len(nodes)
     for topic_name, count in sorted(topic_counts.items(), key=lambda kv: (-kv[1], kv[0])):
         nodes.append({
             "id": "t:" + topic_name,
@@ -696,84 +662,13 @@ def _graph(db: sqlite3.Connection, ceiling: int, args: dict[str, Any]) -> dict[s
             "label": topic_name,
             "count": count,
         })
-
-    if mem_ids:
-        # Memory -> Memory provenance edges (revisions, merges, fact dependencies)
-        seen_mem_edges: set[tuple[str, str, str]] = set()
-
-        def add_mem_edge(src: str, dst: str, relation: str, **extra: Any) -> None:
-            if src == dst or src not in selected or dst not in selected:
-                return
-            key = (src, dst, relation)
-            if key not in seen_mem_edges:
-                seen_mem_edges.add(key)
-                edges.append({"source": "m:" + src, "target": "m:" + dst, "relation": relation, **extra})
-
-        for mid, (row, _, _) in selected.items():
-            prior = row["target"] if row["target"] in selected else (row["base"] if row["base"] in selected else None)
-            if prior:
-                add_mem_edge(prior, mid, "revise", action=row["action"])
-
-        if has_merges:
-            for parent, derived in db.execute(
-                f"SELECT parent,derived FROM dream_merges WHERE derived IN ({marks}) AND parent IN ({marks})",
-                [*mem_ids, *mem_ids],
-            ):
-                add_mem_edge(parent, derived, "merge")
-
-        action_ids = [mid for mid, (row, _, _) in selected.items() if row["kind"] in ACTION_KINDS]
-        fact_ids = [mid for mid, (row, _, _) in selected.items() if row["kind"] == "fact"]
-        if action_ids and fact_ids:
-            a_marks = ",".join("?" for _ in action_ids)
-            f_marks = ",".join("?" for _ in fact_ids)
-            dep_sql = (f"SELECT item,fact FROM action_facts WHERE item IN ({a_marks}) AND fact IN ({f_marks})"
-                       if has_action_facts else
-                       f"SELECT item,fact FROM ({_LEGACY_DEPENDENCIES}) WHERE item IN ({a_marks}) AND fact IN ({f_marks})")
-            for item_id, fact_id in db.execute(dep_sql, [*action_ids, *fact_ids]):
-                add_mem_edge(fact_id, item_id, "depend")
-
-        # Visible raw evidence backing these memories (direct citations first, then un-cited model basis)
-        cited_pairs: set[tuple[str, str]] = set()
-        for row in db.execute(
-            f"""SELECT r.memory,r.start,r.end,{EV_FIELDS},e.body AS text
-                FROM refs r JOIN evidence e ON e.id=r.evidence
-                WHERE r.memory IN ({marks}) AND {DIALOGUE}
-                ORDER BY e.occurred,e.id,r.start,r.end""",
-            [*mem_ids, ceiling],
-        ):
-            eid, mid = row["id"], row["memory"]
-            if eid not in ev_nodes:
-                ev_nodes[eid] = _ev_node(row)
-            pair = (eid, mid)
-            if pair not in cited_pairs:
-                cited_pairs.add(pair)
-                edges.append({"source": "e:" + eid, "target": "m:" + mid, "relation": "cite",
-                              "start": row["start"], "end": row["end"]})
-
-        seen_basis: set[tuple[str, str]] = set()
-        for row in db.execute(
-            f"""SELECT b.memory,{EV_FIELDS},e.body AS text
-                FROM memory_basis b JOIN evidence e ON e.id=b.evidence
-                WHERE b.memory IN ({marks}) AND {DIALOGUE}
-                ORDER BY e.occurred,e.id""",
-            [*mem_ids, ceiling],
-        ):
-            eid, mid = row["id"], row["memory"]
-            pair = (eid, mid)
-            if pair in cited_pairs or pair in seen_basis:
-                continue
-            seen_basis.add(pair)
-            if eid not in ev_nodes:
-                ev_nodes[eid] = _ev_node(row)
-            edges.append({"source": "e:" + eid, "target": "m:" + mid, "relation": "basis"})
-
     nodes.extend(ev_nodes.values())
     result: dict[str, Any] = {
         "nodes": nodes,
         "edges": edges,
         "total_memories": total,
-        "shown_memories": len(selected),
-        "truncated": truncated,
+        "shown_memories": shown,
+        "truncated": total > shown,
     }
     if focus_node is not None:
         result["focus"] = focus_node

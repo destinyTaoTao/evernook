@@ -52,6 +52,10 @@ session 和 source 使用宿主稳定 ID。跨运行重试时保留 branch 和�
 
 普通目录列表支持 `limit`（默认 25，最大 50）和 `cursor`，返回 `items`、`total`、`next_cursor`。下一页使用相同的资源与筛选，仅替换游标。每页读取时重新核验权限和可见性，列表显示预览，完整正文通过详情取回。普通 Web 的 `POST /query` 使用本次观察链接的授权，只展示 Normal 内容；长期接入使用配对后的 RPC。
 
+`graph` 默认取 `state=all`，按生成时间从新到旧选择记忆。`focus_id` 使用记忆或原话的原始 ID，返回的 `focus` 对应图内的 `m:` 或 `e:` 节点。局部图从记忆或直接关联原话的记忆开始，最多扩展三轮。每轮先核验可见性与 `state`、`kind`、`topic` 筛选，再计入上限。记忆锚点不匹配时返回 `item_unavailable`。可见原话即使没有匹配的记忆，也会保留为独立节点。
+
+图谱的 `limit` 限制最终显示的记忆数。Web 与 RPC 共用 500 KiB 的记忆、原话与边内容预算，达到上限时按整条记忆连同来源截断。`shown_memories` 为实际展示数，`total_memories` 在全局图中是匹配总数，在局部图中是遍历已发现的匹配数。若 `truncated=true`，局部计数可能只是下界，可更换锚点继续查看。`cite` 边的 `ranges` 按顺序列出同一来源的所有引文区间 `[start,end)`，按 Unicode 码点计数。边上的 `start`、`end` 沿用首段位置。
+
 `evidence` 和 `memories` 还支持 `search`，例如 `{"resource":"evidence","entry":"codex","search":"图纸_A%"}`。在原话或记忆正文内查连续字串，ASCII 字母忽略大小写，`%` 与 `_` 按字面匹配。关键词为 1 至 120 个 Unicode 字符，不能全是空白或包含 NUL。继续使用原有的权限、状态、时间和分页规则。完整扫描筛选范围，耗时会随正文总量增加。此功能不做语义扩展或编号优先排序。
 
 搜索预览最多 600 字，围绕首个命中。条目额外返回 `text_length`（全文字符数）、`text_start`（预览起点）、`match_start`、`match_end`。偏移量均从全文开头算起，按 Unicode 码点从 0 计数，右端不含。Web 只高亮纯文本，核对直接引文时用相同单位定位原话。

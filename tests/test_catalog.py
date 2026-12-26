@@ -376,3 +376,66 @@ class CatalogTests(TestCase):
         self.ledger.hide(unlinked.id)
         with self.assertRaisesRegex(MemoryFailure, "item_unavailable"):
             self.read("graph", focus_id=unlinked.id)
+
+    def test_graph_applies_final_limit_and_focus_filters_to_visible_revisions(self):
+        first = self.source("first")
+        old = self.publish(Draft("fact", "route", "旧路线", (first,), topic="工作项目"))
+        new = self.publish(Draft("fact", "route", "新路线", (self.source("next"),),
+                                 action="change", target=old, topic="日常生活"))
+
+        def ids(graph):
+            return [n["raw_id"] for n in graph["nodes"] if n["type"] == "memory"]
+
+        for args, expected in (({}, new), ({"focus_id": old}, old), ({"focus_id": first.id}, old)):
+            with self.subTest(args=args):
+                result = self.read("graph", limit=1, **args)
+                self.assertEqual(ids(result), [expected])
+                self.assertEqual((result["shown_memories"], result["total_memories"], result["truncated"]),
+                                 (1, 2, True))
+        for filters in ({"state": "current"}, {"topic": "日常生活"}, {"kind": "episode"}):
+            with self.subTest(filters=filters):
+                with self.assertRaisesRegex(MemoryFailure, "item_unavailable"):
+                    self.read("graph", focus_id=old, **filters)
+                isolated = self.read("graph", focus_id=first.id, **filters)
+                self.assertEqual([n["id"] for n in isolated["nodes"]], ["e:" + first.id])
+                self.assertFalse(isolated["truncated"])
+        current = self.read("graph", focus_id=new, state="current", kind="fact", limit=1)
+        self.assertEqual(ids(current), [new])
+        self.assertFalse(current["truncated"])
+        self.assertEqual(set(ids(self.read("graph", focus_id=new, state="adopted"))), {old, new})
+
+    def test_graph_ignores_private_and_withdrawn_neighbors_before_truncating(self):
+        common = self.source("common")
+        private = self.source("private", level=Privacy.PRIVATE)
+        withdrawn = self.source("withdrawn")
+        with self.ledger.transaction(write=True) as db:
+            anchor = self.memory._propose(db, Draft("episode", "anchor", "公开", (common,)),
+                                          draft_id="a", materialize=True)
+        before = self.read("graph", focus_id=common.id, limit=1)
+        with self.ledger.transaction(write=True) as db:
+            for i in range(24):
+                self.memory._propose(db, Draft("episode", f"other-{i}", "不可见", (common, private)),
+                                     draft_id=f"b{i}", materialize=True)
+            self.memory._propose(db, Draft("episode", "hidden", "撤回", (common, withdrawn)),
+                                 draft_id="c", materialize=True)
+        self.ledger.hide(withdrawn.id)
+        self.assertEqual(self.read("graph", focus_id=common.id, limit=1), before)
+        self.assertFalse(self.read("graph", focus_id=anchor, limit=1)["truncated"])
+        self.assertTrue(self.read("graph", ceiling=1, focus_id=anchor, limit=1)["truncated"])
+        sibling = self.publish(Draft("episode", "sibling", "第二条公开记忆", (common,)))
+        focused = self.read("graph", focus_id=anchor, limit=2)
+        self.assertEqual({n["raw_id"] for n in focused["nodes"] if n["type"] == "memory"},
+                         {anchor, sibling})
+        self.assertFalse(focused["truncated"])
+
+    def test_graph_keeps_every_quote_range_for_the_same_evidence(self):
+        source = self.source("several", "甲📚乙，丙丁")
+        refs = (EvidenceRef(source.id, 4, 6, "丙丁"), EvidenceRef(source.id, 0, 3, "甲📚乙"))
+        with self.ledger.transaction(write=True) as db:
+            key = self.memory._propose(db, Draft("episode", "several", "两处引文", refs),
+                                       materialize=True, basis=frozenset({source.id}))
+        graph = self.read("graph", focus_id=source.id)
+        edge, = [e for e in graph["edges"] if e["source"] == "e:" + source.id]
+        self.assertEqual((edge["relation"], edge["target"], edge["start"], edge["end"]),
+                         ("cite", "m:" + key, 0, 3))
+        self.assertEqual(edge["ranges"], [[0, 3], [4, 6]])
