@@ -15,6 +15,7 @@ from time import monotonic
 from urllib.parse import urlsplit
 
 from evernook import Ledger, MemoryFailure, Privacy
+from evernook.models import timestamp
 from evernook.platform.paths import provision_private_directory, verify_private_directory
 from evernook.platform.trial import web_mode
 from evernook.providers import ModelRouter
@@ -68,24 +69,61 @@ def activity(ledger):
     """Group by receipt day, not the date of an imported or replayed message."""
     counts = defaultdict(Counter)
     with ledger.transaction() as db:
+        if not db.execute("SELECT 1 FROM ledger WHERE identity=?", (ledger.identity,)).fetchone():
+            raise MemoryFailure("trial_ledger_changed")
         for day, role, total in db.execute("""
                 SELECT date(recorded,'localtime'),role,count(*) FROM evidence
                 WHERE entry='trial-web-capture' AND privacy=0 AND hidden=0
                 AND role IN ('user','assistant') GROUP BY 1,2"""):
             counts[date.fromisoformat(day)][role] = total
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='run_attempts'").fetchone():
-            for day, kind, state, total in db.execute("""
-                    SELECT date(a.started,'localtime'),j.kind,r.state,count(*)
-                    FROM run_attempts a JOIN jobs j ON j.id=a.job LEFT JOIN run_results r ON r.run=a.seq
-                    WHERE EXISTS (SELECT 1 FROM run_inputs i JOIN evidence e ON e.id=i.evidence
-                                  WHERE i.run=a.seq AND e.entry='trial-web-capture'
-                                  AND e.hidden=0 AND e.privacy=0)
-                    GROUP BY 1,2,3"""):
+            # A result covers the entire attempt, including other input partitions.
+            # Purge cascades remove input links. Older attempts can no longer prove attribution.
+            for day, kind, state, own, accepted, rejected in db.execute("""
+                    WITH inputs AS (
+                        SELECT i.run, e.entry='trial-web-capture' AND e.hidden=0 AND e.privacy=0 AS visible
+                        FROM run_inputs i JOIN evidence e ON e.id=i.evidence)
+                    SELECT date(a.started,'localtime'), j.kind, coalesce(r.state,
+                        CASE WHEN j.lease=a.lease AND j.lease_until>? THEN 'running' ELSE 'interrupted' END),
+                        min(i.visible) AND a.started>coalesce((SELECT max(recorded) FROM controls WHERE kind='purge'),''),
+                        r.accepted, r.conversion_rejected + r.validation_rejected
+                    FROM run_attempts a JOIN inputs i ON i.run=a.seq JOIN jobs j ON j.id=a.job
+                    LEFT JOIN run_results r ON r.run=a.seq GROUP BY a.seq HAVING max(i.visible)""", (timestamp(),)):
                 counter = counts[date.fromisoformat(day)]
-                counter[kind] += total
-                if state == "completed":
-                    counter[kind + "_done"] += total
+                counter[kind] += 1
+                counter[kind + "_done" if state == "completed" else f"{kind}_{state}"] += 1
+                if accepted is None:
+                    continue
+                if not own:
+                    counter[kind + "_unattributed"] += 1
+                elif state in ("completed", "partial") or accepted or rejected:
+                    counter[kind + "_reported"] += 1
+                    counter[kind + "_accepted"] += accepted
+                    counter[kind + "_rejected"] += rejected
+                    if state == "completed" and not accepted and not rejected:
+                        counter[kind + "_empty"] += 1
     return counts
+
+
+def task_text(counts):
+    lines = []
+    for kind, title in (("micro", "微沉淀"), ("dream", "每日整理")):
+        if not counts[kind]:
+            lines.append(title + "    暂无关联尝试")
+            continue
+        parts = [title, f"完成 {counts[kind + '_done']}/{counts[kind]}"]
+        if counts[kind + "_reported"]:
+            parts += [f"入库 {counts[kind + '_accepted']} 条", f"拒收 {counts[kind + '_rejected']} 条",
+                      f"空结果 {counts[kind + '_empty']} 次"]
+        if unassigned := counts[kind + "_unattributed"]:
+            parts.append(f"产出未计 {unassigned} 次")
+        for state, name in (("running", "处理中"), ("partial", "部分"), ("retry", "重试"),
+                            ("interrupted", "中断"), ("stale", "失效"), ("model_unconfigured", "缺模型"),
+                            ("no_evidence", "缺来源")):
+            if n := counts[kind + "_" + state]:
+                parts.append(f"{name} {n}")
+        lines.append("   ".join(parts))
+    return "\n".join(lines)
 
 
 @contextmanager
@@ -298,12 +336,12 @@ class Panel:
         for instruction in (
             "1   启动 Web，在专用会话发一条消息。",
             "2   选择采集，确认会话并输入 normal。",
-            "3   点刷新，查看今天的问答消息数量。",
+            "3   在此查看自动更新的问答消息数量。",
             "4   核对来源与提案，再到新会话验证。"):
             tk.Label(self.guide, text=instruction, bg="white", fg="#224541",
                      font=("Microsoft YaHei UI", 10)).pack(anchor="w", pady=5)
         self.tasks = tk.StringVar()
-        ttk.Label(left, textvariable=self.tasks, padding=(0, 9)).pack(anchor="w")
+        ttk.Label(frame, textvariable=self.tasks, wraplength=752, padding=(0, 5)).pack(anchor="w")
         right = ttk.Frame(body, padding=(16, 0, 0, 0))
         right.pack(side="left", fill="both")
         self.title = tk.StringVar()
@@ -332,7 +370,8 @@ class Panel:
         ttk.Label(frame, textvariable=self.status, padding=(0, 4), foreground="#215e50").pack(anchor="w")
         window.protocol("WM_DELETE_WINDOW", self.close)
         self.reload()
-        self.poll_web()
+        self.show_web()
+        window.after(12000, self.poll_web)
         window.update_idletasks()
         window.minsize(window.winfo_reqwidth(), window.winfo_reqheight())
 
@@ -358,10 +397,30 @@ class Panel:
         return mode
 
     def poll_web(self):
-        # Update the running mode without reloading or discarding a draft review.
-        if self.window.state() != "iconic":
-            self.show_web()
-        self.window.after(3000 if self.starting_until else 12000, self.poll_web)
+        try:
+            if self.window.state() != "iconic":
+                self.show_web()
+                self.update_activity()
+        except (OSError, MemoryFailure, ValueError, sqlite3.Error):
+            self.tasks.set("自动更新失败，列表可能已过时。请检查账本或手动刷新。")
+        finally:
+            self.window.after(3000 if self.starting_until else 12000, self.poll_web)
+
+    def update_activity(self):
+        counts = activity(self.ledger)
+        if not self.days:
+            if any(c["user"] and day <= date.today() for day, c in counts.items()):
+                self.reload()
+            return
+        # The saved values and revision must stay paired with the form being edited.
+        for i, (day, _, revision, values) in enumerate(self.days):
+            self.days[i] = day, counts[day], revision, values
+            self.tree.item(str(i), values=self.row(*self.days[i]))
+        if self.selected is not None:
+            day, current, _, _ = self.days[self.selected]
+            self.tasks.set(task_text(current))
+            if day <= date.today() and self.save_button.instate(("disabled",)):
+                self.show(self.selected)
 
     def start(self, action):
         from tkinter import messagebox
@@ -380,11 +439,19 @@ class Panel:
             if action == "chat":
                 self.starting_until = monotonic() + 10
                 self.show_web()
-            self.status.set("已请求打开独立窗口，请在该窗口确认运行结果。完成采集后点刷新。")
+            self.status.set("已请求打开独立窗口，请在该窗口确认运行结果。此处会更新采集和整理数量。")
         except MemoryFailure:
             self.status.set("无法确认云模型地址，请检查 models.normal.json。")
         except OSError:
             self.status.set("启动失败，请核对安装目录和运行环境。")
+
+    @staticmethod
+    def row(day, counts, rev, values):
+        progress = ("未到" if day > date.today() else "已核对" if "asked" in values else "已记录" if rev
+                    else "待核对" if counts["user"] else "待采集" if day == date.today() else "空缺")
+        count = f"{counts['user']} / {counts['assistant']}" if counts["user"] or counts["assistant"] else "—"
+        result = f"{values['correct']} / {values['asked']}" if "asked" in values else "—"
+        return day.isoformat(), count, result, progress
 
     def reload(self, focus=None):
         try:
@@ -398,14 +465,10 @@ class Panel:
         self.summary.set(f"已评分 {summary['days']} 天      {score}")
         self.selected = None
         self.tree.delete(*self.tree.get_children())
-        for i, (day, c, rev, v) in enumerate(self.days):
-            progress = ("未到" if day > date.today() else "已核对" if "asked" in v else "已记录" if rev
-                        else "待核对" if c["user"] else "待采集" if day == date.today() else "空缺")
-            count = f"{c['user']} / {c['assistant']}" if c["user"] or c["assistant"] else "—"
-            result = f"{v['correct']} / {v['asked']}" if "asked" in v else "—"
-            self.tree.insert("", "end", iid=str(i), values=(day.isoformat(), count, result, progress))
+        for i, row in enumerate(self.days):
+            self.tree.insert("", "end", iid=str(i), values=self.row(*row))
         if focus is None:
-            self.status.set("首晚选取 10 至 20 轮。任务数按有可见 Normal 输入的尝试统计，完成不代表内容正确。")
+            self.status.set("首晚选取 10 至 20 轮。空结果指已完成、入库和拒收都为零的尝试。记忆是否正确需核对原话。")
         if self.days:
             self.guide.place_forget()
             index = max(0, min(DAYS - 1, ((focus or date.today()) - self.days[0][0]).days))
@@ -420,10 +483,8 @@ class Panel:
         day, counts, _, values = self.days[index] if index is not None else (None, {}, 0, {})
         editable = day is not None and day <= date.today()
         self.title.set(f"第 {index+1} 天    {day}" if day else "等待首次 Normal 采集")
-        if day:
-            self.tasks.set("完成 / 尝试    微沉淀 {micro_done}/{micro}    每日整理 {dream_done}/{dream}".format_map(counts))
-        else:
-            self.tasks.set("首次采集后点刷新。安装和打开此页不计天数。")
+        self.tasks.set(task_text(counts) if day else
+                       "采集首条 Normal 用户消息后自动显示。\n安装和打开此页不计天数。")
         for key, var in self.variables.items():
             var.set(str(values.get(key, CHOICES[0] if key in CHECKS else "")))
             self.controls[key].configure(state=("readonly" if key in CHECKS else "normal") if editable else "disabled")

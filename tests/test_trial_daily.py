@@ -10,8 +10,9 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
 
-from evernook import Event, Ledger, MemoryFailure, Privacy
+from evernook import Event, EvidenceRef, Ledger, MemoryFailure, Privacy
 from evernook import runs
+from evernook.memory import Draft, Memory
 from evernook.platform.paths import provision_private_directory
 from evernook.platform.trial import web_mode, web_running
 
@@ -73,6 +74,92 @@ class DailyTest(TestCase):
         activity = self.daily.activity(self.ledger)[self.today]
         for kind in ("micro", "dream"):
             self.assertEqual((activity[kind + "_done"], activity[kind]), (1, 2))
+            self.assertEqual((activity[kind + "_empty"], activity[kind + "_retry"]), (1, 1))
+
+    def test_outputs_distinguish_accepted_rejected_empty_partial_and_unfinished(self):
+        source = self.capture()
+        text = "synthetic question"
+        ref = EvidenceRef(source, 0, len(text), text)
+        item = Memory(self.ledger).propose(Draft("fact", "trial", text, (ref,)))
+        self.ledger.ensure_tables(runs.RUN_TABLES)
+        with self.ledger.transaction(write=True) as db:
+            now = db.execute("SELECT recorded FROM evidence WHERE id=?", (source,)).fetchone()[0]
+            db.execute("""INSERT INTO jobs(id,kind,due,cutoff,lease,lease_until)
+                       VALUES ('job','micro',?,?,'current','2999-01-01')""", (now, now))
+            for state, outputs, conversion, validation in [
+                    ("completed", [], 0, 0), ("completed", [], 2, 1), ("partial", [item], 0, 0),
+                    ("retry", [], 0, 0), ("old", [], 0, 0), ("current", [], 0, 0)]:
+                seq = runs.start(db, "job", state, now)
+                db.execute("INSERT INTO run_inputs VALUES (?,?)", (seq, source))
+                if state not in ("current", "old"):
+                    runs.finish(db, seq, state, now, outputs, conversion, validation, None, None)
+        day = self.daily.activity(self.ledger)[self.today]
+        self.assertEqual((day["micro_done"], day["micro"]), (2, 6))
+        status = self.daily.task_text(day)
+        for expected in ("入库 1 条", "拒收 3 条", "空结果 1 次", "部分 1", "重试 1", "处理中 1", "中断 1"):
+            self.assertIn(expected, status)
+        self.assertNotIn(text, status)
+        self.assertNotIn("入库", self.daily.task_text(day).splitlines()[-1])
+
+    def test_outputs_cannot_be_attributed_after_mixed_input_hide_or_purge(self):
+        source = self.capture()
+        private = self.ledger.capture(self.writer, Event("p", "m", "user", "test", privacy=Privacy.PRIVATE))
+        other = self.ledger.pair("another", {"capture"})
+        foreign = self.ledger.capture(other, Event("n", "m", "user", "test"))
+        self.ledger.ensure_tables(runs.RUN_TABLES)
+        with self.ledger.transaction(write=True) as db:
+            now = db.execute("SELECT recorded FROM evidence WHERE id=?", (foreign,)).fetchone()[0]
+            partner = db.execute("SELECT id FROM evidence WHERE role='assistant'").fetchone()[0]
+            db.execute("INSERT INTO jobs(id,kind,due,cutoff) VALUES ('job','dream',?,?)", (now, now))
+            for second in (private, foreign, partner):
+                seq = runs.start(db, "job", "lease", now)
+                db.executemany("INSERT INTO run_inputs VALUES (?,?)", [(seq, source), (seq, second)])
+                runs.finish(db, seq, "completed", now, [], 7, 2, None, None)
+        day = self.daily.activity(self.ledger)[self.today]
+        self.assertEqual((day["dream_rejected"], day["dream_unattributed"]), (9, 2))
+        self.ledger.hide(partner)
+        for purge in (False, True):
+            if purge:
+                self.ledger.hide(private, purge=True)
+            day = self.daily.activity(self.ledger)[self.today]
+            self.assertEqual((day["dream_done"], day["dream_unattributed"]), (3, 3))
+            self.assertIn("产出未计 3 次", self.daily.task_text(day))
+            self.assertNotIn("拒收", self.daily.task_text(day))
+            self.assertNotIn("空结果", self.daily.task_text(day))
+
+    def test_automatic_receipts_keep_the_unsaved_form_and_its_original_revision(self):
+        import tkinter as tk
+        window = tk.Tk()
+        self.addCleanup(window.destroy)
+        window.withdraw()
+        with patch.object(self.daily, "web_status", return_value="idle"):
+            panel = self.daily.Panel(window, self.ledger)
+            self.assertFalse(panel.days)
+            self.capture()
+            panel.poll_web()
+            self.assertEqual(panel.selected, 0)
+            self.assertEqual(panel.tree.item("0", "values")[1], "1 / 1")
+            panel.tree.selection_set("1")
+            panel.choose(None)
+            panel.poll_web()
+            self.assertEqual(panel.selected, 1)
+            self.assertTrue(panel.save_button.instate(("disabled",)))
+            panel.tree.selection_set("0")
+            panel.choose(None)
+            panel.variables["asked"].set("4")
+            with patch.object(self.ledger, "identity", "replacement"):
+                panel.poll_web()
+                self.assertIn("自动更新失败", panel.tasks.get())
+            self.daily.save(self.ledger, self.today, 0, {"asked": 1, "correct": 0}, self.today)
+            self.ledger.capture(self.writer, Event("sample", "dsh-3", "user", "next"))
+            panel.poll_web()
+            self.assertEqual(panel.tree.item("0", "values")[1], "2 / 1")
+            self.assertNotIn("自动更新失败", panel.tasks.get())
+            self.assertEqual(panel.variables["asked"].get(), "4")
+            panel.variables["correct"].set("3")
+            panel.submit()
+            self.assertIn("另一个窗口", panel.status.get())
+            self.assertEqual(self.daily.read_days(self.ledger, self.today)[0][3], {"asked": 1, "correct": 0})
 
     def test_keep_unknown_separate_from_zero_weight_by_questions_and_prevent_stale_overwrite(self):
         self.capture()
