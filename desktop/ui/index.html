@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>忆栖 · EverNook</title>
   <link rel="stylesheet" href="desktop.css">
+  <script defer src="models.js"></script>
+  <script defer src="review.js"></script>
   <script defer src="desktop.js"></script>
 </head>
 <body>
@@ -17,10 +19,12 @@
     <symbol id="lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></symbol>
     <symbol id="calendar" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4M17 3v4M3 11h18"/></symbol>
     <symbol id="tick" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+    <symbol id="checklist" viewBox="0 0 24 24"><path d="M11 7h9m-9 6h9M4 19h16M3 6l2 2 3-4m-5 8 2 2 3-4"/></symbol>
+    <symbol id="adjust" viewBox="0 0 24 24"><path d="M3 7h4m6 0h8M3 17h8m6 0h4"/><circle cx="10" cy="7" r="3"/><circle cx="14" cy="17" r="3"/></symbol>
     <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"/></symbol>
     <symbol id="moon" viewBox="0 0 24 24"><path d="M20.2 14.8A8.5 8.5 0 0 1 9.2 3.8a8.5 8.5 0 1 0 11 11Z"/></symbol>
-    <symbol id="refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.6L20 8.7M20 4v4.7h-4.7"/></symbol>
-    <symbol id="folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4.2l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></symbol>
+    <symbol id="icon-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.6L20 8.7M20 4v4.7h-4.7"/></symbol>
+    <symbol id="icon-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4.2l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></symbol>
     <symbol id="copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
   </svg>
 
@@ -35,6 +39,8 @@
 
     <nav aria-label="主要功能">
       <button type="button" data-tab="write" aria-current="page"><svg><use href="#pen"/></svg><span>写手记</span></button>
+      <button type="button" data-tab="review"><svg><use href="#checklist"/></svg><span>确认与更正</span></button>
+      <button type="button" data-tab="models"><svg><use href="#adjust"/></svg><span>整理与模型</span></button>
       <button type="button" data-tab="agents"><svg><use href="#link"/></svg><span>接入助手</span></button>
       <button type="button" id="viewer" data-service><svg><use href="#book"/></svg><span>记忆观察台</span><svg class="tail"><use href="#external"/></svg></button>
     </nav>
@@ -94,10 +100,130 @@
       </div>
     </section>
 
+    <section id="review" aria-labelledby="review-heading" hidden>
+      <header>
+        <h1 id="review-heading" tabindex="-1">确认与更正</h1>
+        <span class="version-pill">仅普通记忆</span>
+      </header>
+      <p id="review-status" class="feedback" role="status"></p>
+      <div id="review-browser">
+        <form id="review-filter" autocomplete="off">
+          <select id="review-state" aria-label="查看范围" data-service>
+            <option value="pending">待确认</option>
+            <option value="current">当前事实</option>
+            <option value="evidence">用户原话</option>
+          </select>
+          <input type="search" id="review-search" aria-label="搜索正文" placeholder="搜索正文或编号" data-service>
+          <button type="submit" id="review-submit" class="secondary" data-service>查询</button>
+        </form>
+        <p id="review-guide" class="lead"></p>
+        <div class="review-tools">
+          <p id="review-count" role="status" tabindex="-1"></p>
+          <button type="button" id="review-first" class="text-link" hidden data-service>回到首页</button>
+          <button type="button" id="review-next" class="text-link" hidden data-service>下一页</button>
+        </div>
+        <div id="review-list"></div>
+      </div>
+      <div id="review-detail" hidden>
+        <button type="button" id="review-back" class="secondary" data-service>返回列表</button>
+        <div id="review-reading" tabindex="-1"></div>
+        <div id="review-decision" hidden>
+          <p class="lead">请核对原话及生效时间。采纳后，助手可按权限召回生效的记忆。</p>
+          <div class="panel-actions">
+            <button type="button" id="review-accept" class="primary" data-service>确认采纳</button>
+            <button type="button" id="review-reject" class="secondary" data-service>拒绝提案</button>
+          </div>
+        </div>
+        <form id="revise" hidden autocomplete="off">
+          <label class="field" id="revision-type">改动类型
+            <select id="revise-action" data-service>
+              <option value="change">事实发生变化</option>
+              <option value="correct">更正原有错误</option>
+            </select>
+          </label>
+          <label class="field">事实内容
+            <textarea id="revise-text" rows="3" maxlength="4096" required spellcheck="false" aria-describedby="revision-guide" data-service></textarea>
+          </label>
+          <p class="lead" id="revision-guide"></p>
+          <div class="panel-actions">
+            <button type="submit" id="revise-submit" class="primary" data-service>提交待确认</button>
+            <button type="button" id="withdraw-preview" class="danger-outline" hidden data-service>撤回原话…</button>
+          </div>
+        </form>
+        <div id="withdraw-confirm" hidden>
+          <h2 tabindex="-1" id="withdraw-heading">核对撤回范围</h2>
+          <p class="lead">撤回后，这条原话及依赖它的记忆会隐藏，原始记录保留。其他复述与已发送的副本仍可能存在。</p>
+          <div id="withdraw-turn" hidden>
+            <div id="partner-reading"></div>
+            <label class="check-line"><input type="checkbox" id="withdraw-partner" data-service>同时撤回上面的同轮答复</label>
+          </div>
+          <div class="panel-actions">
+            <button type="button" id="withdraw-cancel" class="secondary" data-service>取消</button>
+            <button type="button" id="withdraw-submit" class="danger-solid" data-service>确认撤回这一条</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="models" aria-labelledby="models-heading" hidden>
+      <header>
+        <h1 id="models-heading" tabindex="-1">整理与模型</h1>
+        <button type="button" id="model-refresh" class="secondary" data-service><svg><use href="#icon-refresh"/></svg>刷新状态</button>
+      </header>
+      <div class="run-summary">
+        <div>
+          <h2 id="model-summary">正在读取设置…</h2>
+          <p class="lead" id="model-jobs"></p>
+        </div>
+        <button type="button" class="secondary" id="organize" disabled>立即整理</button>
+      </div>
+      <p role="status" id="model-error" class="feedback"></p>
+      <form id="model-form" class="card" autocomplete="off">
+        <fieldset id="model-settings" disabled>
+          <label class="field">整理方式
+            <select id="model-mode">
+              <option value="off">关闭模型</option>
+              <option value="local">本机模型</option>
+              <option value="remote">远端模型</option>
+            </select>
+          </label>
+          <p class="lead" id="model-scope"></p>
+          <fieldset id="model-fields" hidden>
+            <label class="field">OpenAI 兼容服务地址
+              <input type="url" id="model-url" spellcheck="false" required>
+            </label>
+            <div class="model-provider">
+              <label class="field">模型名称<input type="text" id="model-name" spellcheck="false" required></label>
+              <label class="field">密钥环境变量名（可选）
+                <input type="text" id="model-env" maxlength="64" placeholder="仅填变量名，请勿输入密钥" spellcheck="false">
+              </label>
+            </div>
+            <div class="model-tasks">
+              <label class="check-line"><input type="checkbox" id="model-micro">会话沉淀</label>
+              <label class="check-line"><input type="checkbox" id="model-dream">每日梦境</label>
+              <label id="schedule" hidden><input type="time" id="model-at" value="21:00" aria-label="每日梦境本机时间"> 本机时间</label>
+            </div>
+            <p class="lead">会话沉淀整理新对话。每日梦境回顾已有记忆，开启后点击“立即整理”也会请求当天的梦境。</p>
+            <label class="check-line" id="model-authorization" hidden>
+              <input type="checkbox" id="model-consent">
+              我授权所选任务将普通记忆和原话发送到上述远端服务。服务商可能保留数据并计费。
+            </label>
+          </fieldset>
+          <div class="panel-actions">
+            <button type="submit" class="primary" id="model-save">保存设置</button>
+            <span class="lead" id="model-hint"></span>
+          </div>
+        </fieldset>
+      </form>
+      <p id="model-status" class="feedback" role="status"></p>
+      <h2 class="history-heading">最近整理</h2>
+      <div id="model-recent"></div>
+    </section>
+
     <section id="agents" aria-labelledby="agents-heading" hidden>
       <header>
         <h1 id="agents-heading" tabindex="-1">接入助手</h1>
-        <button type="button" id="refresh" data-service class="secondary"><svg><use href="#refresh"/></svg>检查与补投</button>
+        <button type="button" id="refresh" data-service class="secondary"><svg><use href="#icon-refresh"/></svg>检查与补投</button>
       </header>
       <p class="lead">为每个助手生成独立只读或采集配置。手动合并到宿主后生效，原有设置保持不变。</p>
       <div id="host-list" aria-label="选择助手"></div>
@@ -123,7 +249,7 @@
         <p id="permission"></p>
         <div class="pair-actions">
           <button id="generate" type="submit" class="primary" data-service>生成配置</button>
-          <button type="button" id="profile-folder" class="secondary" hidden><svg><use href="#folder"/></svg>打开配置目录</button>
+          <button type="button" id="profile-folder" class="secondary" hidden><svg><use href="#icon-folder"/></svg>打开配置目录</button>
         </div>
       </form>
       <p id="agent-status" class="feedback" role="status"></p>
@@ -148,14 +274,14 @@
           </div>
           <p class="card-note">升级和卸载默认保留数据。请勿分享目录中的令牌、账本或完整配置。</p>
           <div class="card-actions">
-            <button type="button" id="folder" class="secondary" data-service><svg><use href="#folder"/></svg>打开记忆目录</button>
+            <button type="button" id="folder" class="secondary" data-service><svg><use href="#icon-folder"/></svg>打开记忆目录</button>
           </div>
         </div>
 
         <div class="card">
           <div class="card-head">
             <h2>本机服务</h2>
-            <span class="mode-chip">离线零模型</span>
+            <span class="mode-chip">本机 RPC</span>
           </div>
           <p id="address" class="endpoint"></p>
           <p class="card-note">关闭窗口后，助手仍可通过环回端口连接。通过系统托盘或菜单栏重新打开忆栖。退出会停止本机服务，未保存的手记将丢失。</p>

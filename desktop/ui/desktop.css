@@ -894,6 +894,182 @@ kbd {
   line-height: 1.6;
 }
 
+/* Owner-only model setup and evidence review */
+#models fieldset {
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  border: 0;
+}
+
+.field {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 550;
+}
+
+.field input,
+.field select,
+.field textarea,
+#review-filter input,
+#review-filter select,
+#schedule input {
+  min-width: 0;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-inset);
+  color: var(--ink);
+  font: 14px/1.5 var(--font-sans);
+  border-radius: 9px;
+  padding: 8px 11px;
+}
+
+.field textarea {
+  resize: vertical;
+  min-height: 76px;
+}
+
+.panel-actions,
+.run-summary,
+.model-tasks,
+.check-line,
+.review-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.panel-actions { margin-top: 16px; }
+.panel-actions .primary:not(:disabled) { background: #08785d; }
+.panel-actions .primary:hover:not(:disabled) { background: #07694f; }
+.run-summary { justify-content: space-between; }
+.model-tasks { gap: 10px 20px; }
+.run-summary .lead { margin-top: 4px; font-variant-numeric: tabular-nums; }
+
+.check-line {
+  cursor: pointer;
+  gap: 8px;
+  font-size: 13.5px;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+}
+
+.check-line input {
+  margin: 3px 0 0;
+  flex: none;
+  accent-color: var(--accent);
+  width: 16px;
+  height: 16px;
+}
+
+#model-form { margin-top: 20px; }
+#model-scope, #revision-guide { margin-top: 8px; }
+#model-fields > *, #revise .field + .field { margin-top: 14px; }
+.model-provider {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(215px, 100%), 1fr));
+  gap: 14px;
+}
+
+#schedule { font-size: 12.5px; color: var(--ink-secondary); }
+#schedule input { padding-block: 4px; }
+#model-authorization {
+  border-left: 3px solid var(--amber);
+  background: var(--amber-soft);
+  padding: 10px 12px;
+}
+
+.history-heading { margin: 24px 0 10px; }
+#model-recent > div {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: baseline;
+  column-gap: 12px;
+  padding-block: 10px;
+  font-size: 13.5px;
+  border-top: 1px solid var(--border);
+}
+
+#model-recent p { grid-column: 1 / -1; }
+#model-recent time, #model-recent p { font-size: 13px; color: var(--ink-secondary); }
+#review-filter {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.review-tools {
+  margin: 22px 0 6px;
+  color: var(--ink-secondary);
+  font-size: 13px;
+}
+
+#review-count { margin-right: auto; }
+#review-status:not(:empty) {
+  position: sticky;
+  top: 0;
+  margin-bottom: 12px;
+  padding-block: 8px;
+  background: var(--bg-base);
+  z-index: 1;
+}
+#review-list button {
+  display: grid;
+  text-align: left;
+  justify-content: stretch;
+  gap: 4px;
+  padding: 13px 12px;
+  width: 100%;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  overflow-wrap: anywhere;
+}
+
+#review-list button:hover { background: var(--bg-elevated); }
+#review-list span, .passage h3 {
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  margin: 0;
+}
+
+#review-list strong {
+  font-weight: 500;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.passage { margin: 16px 0; overflow-wrap: anywhere; }
+.passage p {
+  margin-top: 6px;
+  padding: 10px 14px;
+  background: var(--bg-inset);
+  border-left: 3px solid var(--border-strong);
+  white-space: pre-wrap;
+  line-height: 1.8;
+  max-height: 32vh;
+  overflow: auto;
+}
+
+#review-reading > .passage:first-child p {
+  border-color: var(--accent);
+  font-size: 16px;
+}
+
+.passage mark { background: var(--accent-soft); color: inherit; }
+#revise, #review-decision, #withdraw-confirm {
+  margin-top: 20px;
+  padding-top: 18px;
+  border-top: 1px solid var(--border-strong);
+}
+
+#withdraw-heading { color: var(--danger); margin-bottom: 8px; }
+
 /* Device & Data Cards */
 .device-grid {
   display: grid;

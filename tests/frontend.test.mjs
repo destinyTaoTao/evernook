@@ -16,6 +16,7 @@ function element() {
     cloneNode(){ return element(); }, insertBefore(){}, click(){}, remove(){},
     append(...items) { this.children.push(...items); },
     replaceChildren(...items) { this.children = items; },
+    querySelectorAll() { return []; },
     querySelector(selector) { return selector === "mark" ? null : element(); }
   };
 }
@@ -150,22 +151,38 @@ test("an evidence anchor with no memory edges remains visible", async () => {
   assert.equal(el("graph-inspector").hidden, false);
 });
 
-test("desktop replay keeps the source key but no snippet or visibility promise", async () => {
+test("desktop icons do not shadow action buttons", () => {
+  const html = readFileSync(new URL("../desktop/ui/index.html", import.meta.url), "utf8");
+  const ids = Array.from(html.matchAll(/\sid="([^"]+)"/g), match => match[1]);
+  assert.deepEqual([...new Set(ids)], ids);
+  for (const [, name] of html.matchAll(/<use href="#([^"]+)"/g)) assert.ok(ids.includes(name));
+});
+
+async function desktop(invoke) {
   const {ctx, el, run, load} = page();
   el("compose").elements = {privacy:Object.assign([], {value:"normal"})};
   el("pair").elements = {capture:[]};
-  el("agents").hidden = true;
+  el("models").hidden = el("review").hidden = el("agents").hidden = true;
   let nonce = 0;
+  ctx.URL = URL;
   ctx.crypto = {getRandomValues:array=>array.fill(++nonce)};
-  const ids = [];
-  ctx.window.__TAURI__ = {core:{async invoke(_, {action}) {
+  ctx.window.__TAURI__ = {core:{async invoke(command, {action}) {
+    assert.equal(command, "manage");
     if (action.op === "start") return {root:"test", port:1, version:"test"};
+    return invoke(JSON.parse(JSON.stringify(action)));
+  }}};
+  for (const script of ["models", "review", "desktop"]) load("desktop/ui/" + script + ".js");
+  await settled();
+  return {el, run};
+}
+
+test("desktop replay keeps the source key but no snippet or visibility promise", async () => {
+  const ids = [];
+  const {el, run} = await desktop(action => {
     ids.push(action.id);
     if (ids.length === 1) throw "response_lost";
     return {id:"0123456789", created:false};
-  }}};
-  load("desktop/ui/desktop.js");
-  await settled();
+  });
   el("text").value = "withdrawn";
   el("compose").fire("input");
   el("compose").fire("submit");
@@ -180,4 +197,108 @@ test("desktop replay keeps the source key but no snippet or visibility promise",
   assert.doesNotMatch(run("JSON.stringify(sessionNotes)"), /withdrawn/);
   assert.match(JSON.stringify(el("recent-list")), /01234567/);
   assert.doesNotMatch(el("note-status").textContent, /可在记忆观察台查看/);
+});
+
+const submit = {preventDefault(){}};
+
+test("remote consent follows the exact draft, not an old endpoint or an automatic refresh", async () => {
+  const commands = [];
+  let config = {mode:"off", base_url:"", model:"", key_env:"", micro:false, dream:false, at:"21:00"};
+  const {el, run} = await desktop(({op, consent, ...params}) => {
+    commands.push({op, consent, ...params});
+    if (op === "configure") config = params;
+    return {config, jobs:{queued:1}, recent:[], running:false, error:"provider_key_unavailable"};
+  });
+  await run("models.refresh()");
+  assert.match(el("model-error").textContent, /环境变量/);
+  const form = el("model-form");
+  function edit(id, value) {
+    const target = el("model-" + id);
+    if (typeof value === "boolean") target.checked = value;
+    else target.value = value;
+    form.oninput({target});
+  }
+  edit("mode", "remote");
+  edit("url", "https://example.invalid/v1");
+  edit("micro", true);
+  edit("name", "draft");
+  edit("env", "INVALID-NAME");
+  edit("consent", true);
+  await form.onsubmit(submit);
+  assert.equal(commands.length, 1);
+  edit("env", "EXAMPLE_ENV");
+  edit("consent", true);
+  edit("url", "https://second.invalid/v1");
+  await run("models.refresh()");
+  assert.equal(el("model-consent").checked, false);
+  assert.equal(el("model-save").disabled, true);
+  await form.onsubmit(submit);
+  assert.equal(commands.length, 2);
+  edit("consent", true);
+  await form.onsubmit(submit);
+  assert.deepEqual(commands.at(-1), {op:"configure", mode:"remote", model:"draft", base_url:"https://second.invalid/v1",
+    key_env:"EXAMPLE_ENV", micro:true, dream:false, at:"21:00", consent:true});
+  assert.equal(el("model-consent").checked, false);
+  await el("organize").onclick();
+  assert.equal(commands.at(-1).op, "organize");
+  edit("mode", "off");
+  await form.onsubmit(submit);
+  assert.deepEqual(commands.at(-1), {op:"configure", mode:"off", model:"", base_url:"", key_env:"",
+    micro:false, dream:false, at:"21:00", consent:false});
+  assert.equal(el("organize").disabled, true);
+});
+
+async function reviewFixture(state) {
+  const calls = [];
+  const row = {id:"a", state, kind:state === "evidence" ? "evidence" : "fact",
+    text:"<b>sample</b>", partner:{id:"b", role:"assistant", text:"reply"}};
+  const {el, run} = await desktop(action => {
+    calls.push(action);
+    if (action.op === "review") return {items:[row], total:1, next_cursor:null};
+    if (action.op === "inspect") return action.id === "a" ? row : {
+      id:"c", state:"pending", kind:"fact", text:"new", target:row,
+      sources:[{id:"source", text:"🧭new", start:1, end:4}]
+    };
+    if (action.op === "revise") return {id:"c", state:"pending", created:true};
+    return {hidden:action.partner ? 2 : 1};
+  });
+  el("review-state").value = state;
+  await run("review.list()");
+  await el("review-list").children[0].onclick();
+  assert.equal(el("review-reading").children[0].children[1].textContent, row.text);
+  return {el, calls, run};
+}
+
+for (const action of ["assert", "change", "correct"]) {
+  test("draft action " + action + " requires a separate explicit decision", async () => {
+    const {el, calls} = await reviewFixture(action === "assert" ? "evidence" : "current");
+    el("revise-text").value = "new";
+    if (action !== "assert") el("revise-action").value = action;
+    await el("revise").onsubmit(submit);
+    assert.deepEqual(calls.slice(2), [{op:"revise", id:"a", text:"new", action}, {op:"inspect", id:"c"}]);
+    assert.equal(el("review-decision").hidden, false);
+    const highlighted = el("review-reading").children.at(-1).children[1].children[1];
+    assert.equal(highlighted.textContent, "new");
+    const accept = action !== "change";
+    await el(accept ? "review-accept" : "review-reject").onclick();
+    assert.deepEqual(calls.at(-2), {op:"decide", id:"c", accept});
+  });
+}
+
+test("single withdrawal is the default and a turn requires preview and explicit selection", async () => {
+  for (const both of [false, true]) {
+    const {el, calls} = await reviewFixture("evidence");
+    el("withdraw-preview").onclick();
+    assert.match(JSON.stringify(el("partner-reading")), /reply/);
+    assert.equal(el("withdraw-partner").checked, false);
+    el("withdraw-cancel").onclick();
+    await el("withdraw-submit").onclick();
+    assert.equal(calls.length, 2);
+    el("withdraw-preview").onclick();
+    if (both) el("withdraw-partner").checked = true;
+    await el("withdraw-submit").onclick();
+    assert.deepEqual(calls.at(-2), {op:"withdraw", id:"a", partner:both ? "b" : null});
+    assert.equal(el("review-detail").hidden, true);
+    assert.equal(el("partner-reading").children.length, 0);
+  }
 });

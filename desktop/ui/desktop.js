@@ -29,6 +29,20 @@ const errors = {
   capture_already_enabled: "此入口已开启采集。重新生成只读配置不会撤销既有权限。",
   agent_profile_conflict: "此入口已有不同配置。为保护现有接入，未覆盖文件。",
   pairing_conflict: "已有的配对凭据不匹配，请核对助手使用的配置。",
+  invalid_provider_config: "请核对服务地址、模型名称和环境变量名。不要输入密钥。",
+  local_loopback_required: "本机模型请使用数字回环地址，例如 127.0.0.1。",
+  remote_https_required: "远端服务须使用 HTTPS 地址。",
+  remote_consent_required: "请核对服务地址、所选任务和远端授权。",
+  invalid_dream_time: "请填写每日梦境的本机时间。",
+  model_task_required: "请选择会话沉淀或每日梦境。",
+  models_disabled: "请先启用模型并保存设置。",
+  sensitive_draft: "内容可能含凭据，请移除敏感信息。",
+  item_unavailable: "记录已不可用，请重新查询。",
+  proposal_unavailable: "提案已不可用，请重新查询。",
+  proposal_revision_conflict: "原版本已变化，请重新核对最新事实。",
+  fact_already_exists: "此原话已有事实，请在“当前事实”中变更或更正。",
+  fact_revision_conflict: "事实版本已变化，请重新核对最新事实。",
+  response_too_large: "记录过长，请在可信终端核对。",
   local_operation_failed: "请检查记忆目录、权限和磁盘空间后重试。"
 };
 const captureLabels = { off: "仅读取", normal: "普通问答", private: "私密问答" };
@@ -41,6 +55,17 @@ const mode = () => $("compose").elements.privacy.value;
 const capture = () => $("pair").elements.capture.value;
 const byteLength = () => encoder.encode($("text").value).length;
 const message = err => errors[err] || "操作未完成，请检查本机服务后重试。";
+
+function content(tag, text, className = "") {
+  const el = document.createElement(tag);
+  el.textContent = text;
+  el.className = className;
+  return el;
+}
+
+const localTime = at => at ? new Date(at).toLocaleString("zh-CN", {hour12:false}) : "";
+const models = setupModels();
+const review = setupReview();
 
 function applyTheme(theme) {
   const next = theme === "light" ? "light" : "dark";
@@ -88,6 +113,7 @@ function sync() {
   $("generate").disabled = !online || busy || !checked || !!current?.error;
   $("profile-folder").disabled = busy || !online;
   for (const button of $("host-list").children) button.disabled = busy;
+  models.sync();
 }
 
 function offline(code) {
@@ -98,13 +124,16 @@ function offline(code) {
   $("health").textContent = "服务未启动";
   $("port-badge").hidden = true;
   $("address").textContent = "当前无法连接本机服务。";
+  models.reset();
+  review.clear();
   syncHostDots();
   sync();
 }
 
 async function invoke(action) {
   const result = await window.__TAURI__.core.invoke("manage", { action });
-  if (result.error) throw result.error;
+  // Model status may carry a previous worker error alongside a valid configuration.
+  if (result.error && !result.config) throw result.error;
   return result;
 }
 
@@ -141,12 +170,14 @@ function start() {
       $("failure").hidden = true;
       $("location").textContent = state.root;
       $("version").textContent = "EverNook " + state.version;
-      $("address").textContent = "127.0.0.1:" + state.port + "  ·  本机模式，不调用模型";
+      $("address").textContent = "127.0.0.1:" + state.port;
     } catch (error) {
       offline(error);
       return;
     }
     if (!$("agents").hidden) await inspect(false);
+    if (!$("models").hidden) await models.refresh();
+    if (!$("review").hidden) await review.list();
   });
 }
 
@@ -331,6 +362,8 @@ $("pair").onsubmit = event => {
 
 function page(id) {
   if (busy) return;
+  if (id !== "review") review.clear();
+  if (id !== "models") models.reset();
   for (const tab of tabs) {
     if (tab.dataset.tab === id) tab.setAttribute("aria-current", "page");
     else tab.removeAttribute("aria-current");
@@ -344,6 +377,8 @@ function page(id) {
     if (online) run(() => inspect(false), "agent-status");
     else selectHost(selected);
   }
+  if (id === "models" && online) run(models.refresh, "model-status");
+  if (id === "review" && online) run(() => review.list(), "review-status");
 }
 
 const openViewer = () => run(() => invoke({ op: "viewer", theme: currentTheme() }));
@@ -413,12 +448,19 @@ async function heartbeat() {
   date();
   if (document.hidden || !online || checking || busy) return;
   checking = true;
-  try { await invoke({ op: "ping" }); }
-  catch (error) { offline(error); }
+  try {
+    if (!$("models").hidden) await models.refresh();
+    else await invoke({ op: "ping" });
+  } catch (error) {
+    if (["response_lost", "core_stopped"].includes(error)) offline(error);
+    else feedback("message", message(error), "bad");
+  }
   finally { checking = false; }
 }
 
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) heartbeat();
+  if (document.hidden) review.clear();
+  else if (!$("review").hidden && online && !busy) run(() => review.list(), "review-status");
+  else heartbeat();
 });
 setInterval(heartbeat, 5000);

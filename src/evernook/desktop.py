@@ -6,6 +6,8 @@ import sqlite3
 import sys
 
 from .connections import connect
+from .desktop_models import DesktopModels
+from .desktop_review import review_command
 from .ledger import Ledger
 from .local import profiles, session
 from .memory import Memory
@@ -17,11 +19,15 @@ def _reply(data: object) -> None:
     sys.stdout.buffer.flush()
 
 
-def _command(ledger: Ledger, port: int, data: object) -> object:
+def _command(ledger: Ledger, port: int, models: DesktopModels, data: object) -> object:
     if not isinstance(data, dict):
         raise MemoryFailure("invalid_request")
     if data == {"op": "ping"}:
         return {"ok": True}
+    if data.get("op") in ("model_status", "configure", "organize"):
+        return models.command(data)
+    if data.get("op") in ("review", "inspect", "decide", "revise", "withdraw"):
+        return review_command(ledger, data)
     if data in ({"op": "profiles"}, {"op": "flush"}):
         return {"profiles": profiles(ledger, port, flush=data["op"] == "flush")}
     if (data.get("op") == "connect" and set(data) == {"op", "host", "capture"}
@@ -35,7 +41,7 @@ def _command(ledger: Ledger, port: int, data: object) -> object:
 
 
 def run(root: Path, port: int) -> None:
-    with session(root, port, desktop=True) as (ledger, bound, url):
+    with session(root, port, desktop=True) as (ledger, bound, url), DesktopModels(ledger) as models:
         _reply({"root": str(ledger.root), "port": bound, "viewer": url})
         profiles(ledger, bound, flush=True, automatic=True)
         stream = sys.stdin.buffer
@@ -47,7 +53,7 @@ def run(root: Path, port: int) -> None:
                 _reply({"error": "invalid_request"})
                 continue
             try:
-                result = _command(ledger, bound, json.loads(line.decode("utf-8")))
+                result = _command(ledger, bound, models, json.loads(line.decode("utf-8")))
             except MemoryFailure as failure:
                 result = {"error": str(failure)}
             except (ValueError, RecursionError):

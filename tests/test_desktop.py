@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from urllib.request import build_opener, ProxyHandler, Request
 
 from evernook.local import session
+from evernook.models import MemoryFailure
 from evernook.service import Client
 
 
@@ -97,6 +98,37 @@ class DesktopTests(TestCase):
                 self.assertIn("NK-712", data)
                 self.assertNotIn("NK-713", data)
             self.assertEqual(self.send({"op": "ping"}), {"ok": True})
+
+    def test_owner_review_survives_restart_and_stays_off_the_rpc_surface(self):
+        with self.running():
+            port = self.ready["port"]
+            self.send({"op": "connect", "host": "generic", "capture": "off"})
+            client = Client(port, (self.root / "agent-generic" / "recall.token").read_text())
+            for op in ("review", "inspect", "revise", "decide", "withdraw", "configure", "organize", "model_status"):
+                with self.assertRaisesRegex(MemoryFailure, "unknown_operation"):
+                    client.call(op)
+            self.assertEqual(self.send({"op": "model_status"})["config"]["mode"], "off")
+            self.assertEqual(self.send({"op": "organize"}), {"error": "models_disabled"})
+            note = self.send({"op": "note", "id": "first", "text": "纸船计划在西码头集合", "privacy": "normal"})
+            secret = self.send({"op": "note", "id": "next", "text": "纸船计划私密信息", "privacy": "private"})
+            listing = {"op": "review", "state": "evidence", "search": "纸船计划", "cursor": None}
+            evidence, = self.send(listing)["items"]
+            self.assertEqual(evidence["id"], note["id"])
+            self.assertIn("error", self.send({"op": "inspect", "id": secret["id"]}))
+            proposal = {"op": "revise", "action": "assert", "id": evidence["id"], "text": "纸船计划集合地点为西码头"}
+            item = self.send(proposal)
+            self.assertEqual(item["state"], "pending")
+        with self.running(port):
+            self.assertEqual(self.send(proposal)["id"], item["id"])
+            pending, = self.send({**listing, "state": "pending"})["items"]
+            self.assertEqual(pending["id"], item["id"])
+            self.assertIsNone(client.call("read_fact", slot="fact:" + item["id"])["fact"])
+            self.assertTrue(self.send({"op": "decide", "id": item["id"], "accept": True})["accepted"])
+            self.assertEqual(client.call("read_fact", slot="fact:" + item["id"])["fact"]["text"], proposal["text"])
+            hidden = self.send({"op": "withdraw", "id": evidence["id"], "partner": None})
+            self.assertEqual(hidden["hidden"], 1)
+            self.assertIsNone(client.call("read_fact", slot="fact:" + item["id"])["fact"])
+            self.assertNotIn("西码头", str(client.call("context", query="纸船计划", deep=True)))
 
     def test_profiles_are_scoped_and_completed_offline_turns_resume_on_start(self):
         with self.running():

@@ -60,6 +60,42 @@ enum Action {
         text: String,
         privacy: String,
     },
+    #[serde(rename = "model_status")]
+    ModelStatus {},
+    Configure {
+        mode: String,
+        base_url: String,
+        model: String,
+        key_env: String,
+        micro: bool,
+        dream: bool,
+        at: String,
+        consent: bool,
+    },
+    Organize {},
+    Review {
+        state: String,
+        search: String,
+        cursor: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        limit: Option<u8>,
+    },
+    Inspect {
+        id: String,
+    },
+    Decide {
+        id: String,
+        accept: bool,
+    },
+    Revise {
+        id: String,
+        text: String,
+        action: String,
+    },
+    Withdraw {
+        id: String,
+        partner: Option<String>,
+    },
 }
 
 #[derive(Default)]
@@ -356,6 +392,11 @@ mod tests {
             r#"{"op":"open","path":"C:/"}"#,
             r#"{"op":"connect","host":"../","capture":"normal"}"#,
             r#"{"op":"viewer","theme":"script"}"#,
+            r#"{"op":"review","state":"pending","search":"","ceiling":1}"#,
+            r#"{"op":"decide","id":"x","accept":1}"#,
+            r#"{"op":"model_status","token":"example"}"#,
+            r#"{"op":"organize","force":true}"#,
+            r#"{"op":"configure","mode":"remote","base_url":"","model":"","key_env":"","micro":true,"dream":false,"at":"21:00","consent":true,"key":"example"}"#,
         ] {
             assert!(serde_json::from_str::<Action>(body).is_err());
         }
@@ -363,6 +404,14 @@ mod tests {
             r#"{"op":"viewer"}"#,
             r#"{"op":"viewer","theme":"dark"}"#,
             r#"{"op":"viewer","theme":"light"}"#,
+            r#"{"op":"review","state":"current","search":""}"#,
+            r#"{"op":"inspect","id":"x"}"#,
+            r#"{"op":"decide","id":"x","accept":false}"#,
+            r#"{"op":"revise","id":"x","action":"correct","text":"示例"}"#,
+            r#"{"op":"withdraw","id":"x","partner":null}"#,
+            r#"{"op":"model_status"}"#,
+            r#"{"op":"organize"}"#,
+            r#"{"op":"configure","mode":"off","base_url":"","model":"","key_env":"","micro":false,"dream":false,"at":"21:00","consent":false}"#,
         ] {
             assert!(serde_json::from_str::<Action>(good).is_ok());
         }
