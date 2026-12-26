@@ -194,6 +194,17 @@ def summary_supported(db: sqlite3.Connection, key: str, current: CurrentLookup, 
 def original_match(db: sqlite3.Connection, row: sqlite3.Row, query: str, current: CurrentLookup,
                    codes: CodeQuery | None = None) -> Span | None:
     """Choose one contiguous match so raw offsets and whole-source redaction still apply."""
+    if row["role"] == "assistant" and row["source"].startswith("turn."):
+        from .ledger import Ledger
+
+        # A captured answer can repeat an obsolete user value. Never guess
+        # correspondence from adjacency, or read a hidden source's body.
+        user = Ledger.turn_partner(db, row["id"], include_hidden=True)
+        if user and (control := db.execute(f"""SELECT e.hidden FROM evidence e JOIN refs r ON e.id=r.evidence
+            JOIN memories m ON m.id=r.memory WHERE e.id=? AND m.privacy=0 AND {CONTROLS} LIMIT 1""",
+            (user,)).fetchone()):
+            if control["hidden"] or _available(db, user, current) is not None:
+                return None
     spans = _available(db, row["id"], current)
     if spans is None:
         return 0, len(row["body"])

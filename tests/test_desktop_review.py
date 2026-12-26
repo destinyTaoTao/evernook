@@ -1,0 +1,191 @@
+"""Trusted desktop review against isolated Normal and Private records."""
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+
+from evernook import Event, EvidenceRef, Ledger, MemoryFailure, Privacy
+from evernook.desktop_review import review_command
+from evernook.memory import Draft, Memory
+from evernook.models import encode
+
+
+class DesktopReviewTests(TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory())) / "review"
+        self.ledger = Ledger.create(root)
+        self.memory = Memory(self.ledger)
+        self.writer = self.ledger.pair("writer", {"capture"})
+        self.reader = self.ledger.pair("reader", {"recall"})
+
+    def run_op(self, op, **args):
+        return review_command(self.ledger, dict(op=op, **args))
+
+    def page(self, state, search="", **args):
+        return self.run_op("review", state=state, search=search, **args)
+
+    def propose(self, origin, text, action="assert"):
+        return self.run_op("revise", id=origin, text=text, action=action)
+
+    def test_note_proposal_and_change_have_distinct_citations_and_require_confirmation(self):
+        raw = "📚【纸样】登记号为 PQ-156。"
+        note = self.memory.note(raw)
+        proposal = self.propose(note["id"], raw)
+        self.assertTrue(proposal["created"])
+        self.assertEqual(proposal["state"], "pending")
+        self.assertEqual(self.propose(note["id"], raw), {**proposal, "created": False})
+        self.assertEqual(self.page("current")["total"], 0)
+        item = self.run_op("inspect", id=proposal["id"])
+        self.assertEqual(item["sources"][0]["text"], raw)
+        self.assertEqual(item["sources"][0]["end"], len(raw))
+        self.assertIsNone(item["target"])
+        self.run_op("decide", id=item["id"], accept=True)
+        changed = self.propose(item["id"], "登记号换成 PQ-165。", "change")
+        self.assertFalse(self.propose(item["id"], "登记号换成 PQ-165。", "change")["created"])
+        review = self.run_op("inspect", id=changed["id"])
+        self.assertEqual(review["target"], {"id": item["id"], "text": raw})
+        self.assertEqual(review["sources"][0]["text"], "登记号换成 PQ-165。")
+        self.assertNotEqual(review["sources"][0]["id"], note["id"])
+        self.assertEqual(self.page("current")["items"][0]["text"], raw)
+        self.assertNotIn("PQ-165", encode(self.memory.context(self.reader, "PQ-165", egress=True)))
+        self.run_op("decide", id=changed["id"], accept=True)
+        self.assertEqual(self.propose(item["id"], "登记号换成 PQ-165。", "change")["state"], "current")
+        current, = self.page("current")["items"]
+        self.assertEqual(current["id"], changed["id"])
+        self.assertEqual(self.memory.fact(self.reader, item["slot"], valid_at=item["valid_at"])["text"], raw)
+        packed = self.memory.context(self.reader, "PQ-156", egress=True, deep=True)
+        self.assertIn("PQ-165", encode(packed))
+        self.assertNotIn("PQ-156", encode(packed))
+        with self.ledger.transaction() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM approval_intents").fetchone()[0], 2)
+
+    def test_correcting_a_turn_filters_only_its_assistant_echo_even_after_hiding_user_source(self):
+        text = "青藤展的入场码为 GT-821。"
+        ids = self.ledger.capture_turn(self.writer, session="s", turn="one", user=text,
+                                       assistant="明白，记下 GT-821。")["ids"]
+        other = self.ledger.capture_turn(self.writer, session="other", turn="one", user="班车在哪儿停？",
+                                         assistant="班车停在东区。")["ids"]
+        first = self.propose(ids["user"], text)["id"]
+        self.run_op("decide", id=first, accept=True)
+        old = self.run_op("inspect", id=first)
+        rejected = self.propose(first, "青藤展的入场码为 GT-804。", "correct")["id"]
+        self.run_op("decide", id=rejected, accept=False)
+        self.assertIn(ids["assistant"], encode(self.memory.context(self.reader, "GT-821", egress=True)))
+        self.assertNotIn("GT-804", encode(self.memory.context(self.reader, "GT-804", egress=True)))
+        self.assertEqual(self.propose(first, "青藤展的入场码为 GT-804。", "correct")["state"], "rejected")
+        changed = self.propose(first, "青藤展的入场码为 GT-812。", "correct")["id"]
+        self.assertEqual(self.run_op("inspect", id=changed)["valid_at"], old["valid_at"])
+        self.run_op("decide", id=changed, accept=True)
+        pack = self.memory.context(self.reader, "GT-821", egress=True, deep=True)
+        self.assertIn("GT-812", encode(pack))
+        self.assertNotIn("GT-821", encode(pack))
+        self.assertIn("GT-821", self.ledger.read(self.reader, ids["assistant"])["text"])
+        self.assertIn(other["assistant"], encode(self.memory.context(self.reader, "班车", egress=True)))
+        self.run_op("withdraw", id=ids["user"], partner=None)
+        self.assertNotIn("GT-821", encode(self.memory.context(self.reader, "GT-821", egress=True, deep=True)))
+        self.assertIsNone(self.run_op("inspect", id=ids["assistant"])["partner"])
+
+    def test_retracted_target_cannot_be_approved_from_a_stale_preview(self):
+        note = self.memory.note("观测站九点开放。")
+        original = self.propose(note["id"], "观测站九点开放。")["id"]
+        self.run_op("decide", id=original, accept=True)
+        pending = self.propose(original, "观测站八点开放。", "change")["id"]
+        self.assertEqual(self.run_op("inspect", id=pending)["target"]["id"], original)
+        self.run_op("withdraw", id=note["id"], partner=None)
+        self.assertIsNone(self.run_op("inspect", id=pending)["target"])
+        with self.assertRaisesRegex(MemoryFailure, "proposal_revision_conflict"):
+            self.run_op("decide", id=pending, accept=True)
+        self.assertEqual(self.page("current")["total"], 0)
+
+    def test_large_sources_do_not_overflow_the_pipe_or_silently_clip_owner_review(self):
+        text = "A" * 65536
+        origin = self.ledger.capture(self.writer, Event("s", "long", "user", text))
+        refs = tuple(EvidenceRef(origin, i, i + 1, "A") for i in range(16))
+        pending = self.memory.propose(Draft("fact", "large", "合成引用", refs))
+        with self.assertRaisesRegex(MemoryFailure, "response_too_large"):
+            self.run_op("inspect", id=pending)
+        self.assertEqual(self.page("pending")["total"], 1)
+
+    def test_review_paging_literal_search_and_same_turn_recheck(self):
+        ids = [self.ledger.capture_turn(self.writer, session="s", turn=str(i),
+                                       user=f"AR_%🧭纸张{i}", assistant=f"收到纸张{i}")["ids"] for i in range(3)]
+        first = self.page("evidence", "ar_%", limit=2)
+        self.assertEqual(first["total"], 3)
+        second = self.page("evidence", "ar_%", limit=2, cursor=first["next_cursor"])
+        self.assertIsNone(second["next_cursor"])
+        self.assertEqual({i["id"] for i in first["items"] + second["items"]}, {i["user"] for i in ids})
+        preview = self.run_op("inspect", id=ids[0]["user"])
+        self.assertEqual(preview["partner"]["id"], ids[0]["assistant"])
+        self.assertEqual(preview["partner"]["text"], "收到纸张0")
+        with self.assertRaisesRegex(MemoryFailure, "item_unavailable"):
+            self.run_op("withdraw", id=ids[0]["user"], partner=ids[1]["assistant"])
+        self.assertEqual(self.page("evidence")["total"], 3)
+        self.assertEqual(self.run_op("withdraw", id=ids[0]["user"], partner=ids[0]["assistant"])["hidden"], 2)
+        for key in ids[0].values():
+            with self.assertRaises(MemoryFailure):
+                self.ledger.read(self.reader, key)
+        self.ledger.hide(ids[1]["assistant"])
+        with self.assertRaisesRegex(MemoryFailure, "item_unavailable"):
+            self.run_op("withdraw", id=ids[1]["user"], partner=ids[1]["assistant"])
+        self.assertEqual(self.page("evidence")["total"], 2)
+
+    def test_private_and_receipt_ids_cannot_be_used_as_desktop_authority(self):
+        text = "仅本地授权内容"
+        note = self.memory.note(text, privacy=Privacy.PRIVATE)
+        pending = self.memory.propose(Draft("fact", "secret", text, (EvidenceRef(note["id"], 0, len(text), text),)))
+        for state in ("pending", "current", "evidence"):
+            self.assertEqual(self.page(state)["total"], 0)
+        with self.assertRaises(MemoryFailure):
+            self.run_op("decide", id=pending, accept=True)
+        self.memory.owner_decide(pending, accept=True)
+        self.assertEqual(self.page("current")["items"], [])
+        with self.ledger.transaction() as db:
+            approval = db.execute("SELECT evidence FROM approval_intents").fetchone()[0]
+        for key in (pending, note["id"], approval):
+            for op, args in (("inspect", {}), ("withdraw", {"partner": None}),
+                             ("revise", {"text": "test", "action": "assert"}),
+                             ("revise", {"text": "test", "action": "correct"})):
+                with self.subTest(op=op), self.assertRaises(MemoryFailure):
+                    self.run_op(op, id=key, **args)
+        self.assertIsNotNone(self.memory.fact(self.ledger.pair("local", {"recall", "private"}), "secret"))
+
+    def test_pending_model_proposal_displays_whole_text_and_rechecks_source_and_head(self):
+        text = "🧭如果不下雨，周六带上水壶。"
+        note = self.memory.note(text)
+        ref = EvidenceRef(note["id"], 7, len(text), text[7:])
+        model = self.memory.propose(Draft("active", "water", "周六带上水壶", (ref,)))
+        self.assertEqual(self.page("pending", "水壶")["items"][0]["id"], model)
+        source, = self.run_op("inspect", id=model)["sources"]
+        self.assertEqual(source["text"], text)
+        self.assertEqual(source["text"][source["start"]:source["end"]], ref.quote)
+        self.run_op("withdraw", id=note["id"], partner=None)
+        with self.assertRaisesRegex(MemoryFailure, "proposal_unavailable"):
+            self.run_op("decide", id=model, accept=True)
+        self.assertEqual(self.page("pending")["total"], 0)
+        source_id = self.memory.note("雨具是蓝色。")["id"]
+        fact = self.propose(source_id, "雨具是蓝色。")["id"]
+        self.run_op("decide", id=fact, accept=True)
+        updates = [self.propose(fact, text, "change")["id"] for text in ("改为红色。", "改为绿色。")]
+        self.run_op("decide", id=updates[0], accept=True)
+        with self.assertRaisesRegex(MemoryFailure, "proposal_revision_conflict"):
+            self.run_op("decide", id=updates[1], accept=True)
+        self.run_op("decide", id=updates[1], accept=False)
+        self.assertEqual(self.page("current")["items"][0]["text"], "改为红色。")
+        self.assertNotIn("绿色", encode(self.memory.context(self.reader, "改为绿色", egress=True)))
+
+    def test_invalid_command_or_unreviewable_input_cannot_publish(self):
+        source = self.memory.note("纸张是蓝色。")["id"]
+        for command in ({"op": "review", "state": "pending", "search": "", "privacy": 1},
+                        {"op": "review", "state": "all", "search": ""},
+                        {"op": "review", "state": "evidence", "search": "", "limit": True},
+                        {"op": "review", "state": "evidence", "search": "", "cursor": []},
+                        {"op": "inspect", "id": source, "private": True},
+                        {"op": "decide", "id": source, "accept": 1},
+                        {"op": "revise", "id": source, "text": "x" * 4097, "action": "assert"},
+                        {"op": "revise", "id": source, "text": "密码：临时", "action": "assert"},
+                        {"op": "revise", "id": source, "text": "change", "action": "change"},
+                        {"op": "withdraw", "id": source}, {"op": "withdraw", "id": source, "partner": ""}):
+            with self.subTest(command=command["op"]), self.assertRaises(MemoryFailure):
+                review_command(self.ledger, command)
+        self.assertEqual(self.page("pending")["total"], 0)
+        self.assertEqual(self.page("evidence")["total"], 1)

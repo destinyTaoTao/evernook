@@ -423,21 +423,26 @@ class Memory:
                    WHERE r.memory=? ORDER BY e.id""", (memory_id,))]
             return item
 
-    def owner_decide(self, memory_id: str, *, accept: bool) -> None:
-        """Use only after the trusted local terminal confirms the displayed proposal."""
-        if type(accept) is not bool:
+    def owner_decide(self, memory_id: str, *, accept: bool, ceiling: int = 1) -> None:
+        """Use only after the trusted local owner confirms the displayed proposal."""
+        if type(accept) is not bool or type(ceiling) is not int or ceiling not in (0, 1):
             raise MemoryFailure("invalid_decision")
         with self.ledger.transaction(write=True) as db:
-            proposal = db.execute("SELECT privacy FROM memories WHERE id=?", (identifier(memory_id),)).fetchone()
+            proposal = db.execute(f"""SELECT privacy,target FROM memories m WHERE id=? AND privacy<=?
+                AND (?=1 OR {NO_RECEIPTS})""", (identifier(memory_id), ceiling, ceiling)).fetchone()
             if proposal is None:
                 raise MemoryFailure("proposal_unavailable")
+            if accept and proposal["target"] and ceiling == 0:
+                target = db.execute("SELECT * FROM memories WHERE id=?", (proposal["target"],)).fetchone()
+                if target is None or not self._visible(db, target, ceiling):
+                    raise MemoryFailure("proposal_revision_conflict")
             approval, now = uuid4().hex, timestamp()
             text = f"Local user {'approved' if accept else 'rejected'} {memory_id}"
             db.execute("INSERT INTO evidence VALUES (?,?,?,?,?,?,?,?,?,?,?,0)",
                        (approval, "@owner", "review", "main", approval, "user", now, now,
                         proposal["privacy"], text, Ledger._fingerprint(db, [text, now])))
             db.execute("INSERT INTO approval_intents VALUES (?,?,?)", (approval, memory_id, int(accept)))
-            self._decide(db, memory_id, approval, accept, 1)
+            self._decide(db, memory_id, approval, accept, ceiling)
 
     def _decide(self, db: sqlite3.Connection, memory_id: str, approval_id: str, accept: bool, ceiling: int) -> None:
         memory = db.execute("SELECT * FROM memories WHERE id=?", (identifier(memory_id),)).fetchone()

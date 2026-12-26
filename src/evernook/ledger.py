@@ -311,7 +311,7 @@ class Ledger:
             db.execute("INSERT OR IGNORE INTO pins VALUES (?)", (evidence,))
 
     @staticmethod
-    def turn_partner(db: sqlite3.Connection, evidence: str) -> str | None:
+    def turn_partner(db: sqlite3.Connection, evidence: str, *, include_hidden: bool = False) -> str | None:
         """Match capture.turn's exact source names, never adjacent messages."""
         row = db.execute("""SELECT entry,session,branch,source,role,privacy FROM evidence e
             WHERE id=? AND hidden=0 AND privacy<2 AND NOT EXISTS
@@ -323,9 +323,9 @@ class Ledger:
             return None
         role = "user" if row["role"] == "assistant" else "assistant"
         other = db.execute("""SELECT id FROM evidence e
-            WHERE entry=? AND session=? AND branch=? AND source=? AND role=? AND privacy=? AND hidden=0
+            WHERE entry=? AND session=? AND branch=? AND source=? AND role=? AND privacy=? AND (hidden=0 OR ?)
             AND NOT EXISTS (SELECT 1 FROM approval_intents WHERE evidence=e.id)""",
-            (row["entry"], row["session"], row["branch"], match[1] + role, role, row["privacy"])).fetchone()
+            (row["entry"], row["session"], row["branch"], match[1] + role, role, row["privacy"], include_hidden)).fetchone()
         return str(other["id"]) if other else None
 
     def hide_turn(self, evidence: str, partner: str) -> None:
