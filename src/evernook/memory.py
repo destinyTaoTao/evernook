@@ -17,8 +17,8 @@ from uuid import uuid4
 from . import topics
 from .citations import CurrentLookup, Span, original_match, summary_supported
 from .ledger import Ledger
-from .lexical import (CodeQuery, excerpt_bounds, han_bigrams, index_terms, normalize, query_expression, query_grams,
-                      weak_original_matches, weak_profile_matches, weak_profile_source_matches)
+from .lexical import (CodeQuery, excerpt_bounds, han_bigrams, index_terms, normalize, object_query, query_expression,
+                      query_grams, weak_original_matches, weak_profile_matches, weak_profile_source_matches)
 from .models import Event, EvidenceRef, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
 from .providers import redact_for_egress, source_span
 from .safety import credential_signal
@@ -758,15 +758,39 @@ class Memory:
                 # When the exact item exceeds the budget, a shorter lookalike
                 # would otherwise be the only structured value in the answer.
                 candidates = [r for r in candidates if r["id"] not in selected] if bundle["memories"] else []
-            for row in self._rank(db, candidates):
+            # A later user turn can still be waiting for consolidation. Give one
+            # strong hit room ahead of summaries, never ahead of a confirmed fact.
+            ranked = self._rank(db, candidates)
+            supplemented = False
+            if expression and not exact and (newer := self._newer_user_original(
+                    db, query, matching_memories, ceiling, exclude_evidence, egress, current)):
+                split = max((i + 1 for i, r in enumerate(ranked) if r["kind"] == "fact"), default=0)
+                for row in ranked[:split]:
+                    self._add(bundle, "memories", self._item(db, row), budget, budget, egress=egress)
+                ranked = ranked[split:]
+                before = len(bundle["evidence"])
+                total = budget if deep else min(budget, len(encode(bundle).encode()) + 1024)
+                self._add_originals(bundle, [newer], query, total, total, egress, skipped_sources,
+                                    originals=originals, profile_sources=profile_sources)
+                supplemented = len(bundle["evidence"]) > before
+            for row in ranked:
                 self._add(bundle, "memories", self._item(db, row), budget, budget, egress=egress)
-            if expression and (deep or len(bundle["memories"]) < 2 or exact and not bundle["evidence"]):
+            sparse = len(bundle["memories"]) < 2 and (not supplemented or len(candidates) < 2)
+            if expression and (deep or sparse or exact and not bundle["evidence"]):
                 if raw is None:
                     raw = self._original_candidates(db, query, expression, ceiling, exclude_evidence, egress, current, codes)
                 self._add_originals(bundle, raw, query, budget, budget, egress, skipped_sources,
                                     originals=originals, profile_sources=profile_sources)
             if profile_sources and originals:
                 self._filter_profile_sources(db, bundle, query, originals, profile_sources, now, ceiling, exclude_evidence)
+            if matched_profiles and not codes:
+                # Only displayed matches may disambiguate an unrelated summary
+                # that happens to mention the same attribute.
+                shown = [(item["text"], item["text"]) for item in bundle["memories"] + bundle["evidence"]]
+                weak = weak_original_matches(query, shown)
+                if weak:
+                    bundle["memories"] = [item for i, item in enumerate(bundle["memories"])
+                                          if i not in weak or item["kind"] not in SUMMARY_KINDS]
             # Give original evidence priority. Add navigation only in the remaining budget.
             bundle["topic_index"] = []
             if len(encode(bundle).encode()) >= budget:
@@ -820,6 +844,45 @@ class Memory:
                 frequency = 0.012 * log1p(min(64, recent + self._accesses.get(row["id"], 0)))
                 ranked.append((relevance + recency + frequency, position, row))
         return [row for _, _, row in sorted(ranked, key=lambda value: (-value[0], value[1]))]
+
+    @staticmethod
+    def _newer_user_original(db: sqlite3.Connection, query: str, memories: Sequence[sqlite3.Row], ceiling: int,
+                             exclude: str | None, egress: bool, current: CurrentLookup) -> tuple[sqlite3.Row, Span] | None:
+        """Supplement older summaries with evidence, without inferring a change of fact."""
+        if not any(row["kind"] in SUMMARY_KINDS for row in memories):
+            return None
+        phrases = object_query(query)
+        words = re.findall(r"\w+", phrases)
+        if not words or sum(map(len, words)) < 3:
+            return None
+
+        def matches(text: str, span: Span) -> bool:
+            try:
+                visible = normalize(source_span(text, *span, egress))
+            except MemoryFailure:
+                return False
+            return all(word in visible for word in words)
+
+        # Use occurrence time, not the time a delayed summary or import was written.
+        anchors = [row["id"] for row in memories if matches(row["body"], (0, len(row["body"])))]
+        latest = ""
+        if anchors:
+            marks = ",".join("?" for _ in anchors)
+            latest = db.execute(f"""SELECT coalesce(max(e.occurred),'') FROM refs r JOIN evidence e ON e.id=r.evidence
+                WHERE r.memory IN ({marks})""", anchors).fetchone()[0]
+        # Require all indexed terms up front so unrelated attribute hits or
+        # repeated notes cannot exhaust the ordinary twelve-source window.
+        hits = db.execute("""SELECT e.id FROM original_search s JOIN evidence e ON e.id=s.id
+            WHERE original_search MATCH ? AND e.hidden=0 AND e.privacy<=? AND e.id IS NOT ?
+            AND e.role='user' AND e.entry<>'@notes' AND e.occurred>?
+            ORDER BY e.occurred DESC,e.recorded DESC,e.rowid DESC LIMIT 12""",
+            (query_expression(phrases, require_all=True), ceiling, exclude, latest))
+        for key, in hits:
+            row = db.execute("SELECT * FROM evidence WHERE id=?", (key,)).fetchone()
+            span = original_match(db, row, query, current) if egress else (0, len(row["body"]))
+            if span and matches(row["body"], span):
+                return row, span
+        return None
 
     @staticmethod
     def _original_candidates(db: sqlite3.Connection, query: str, expression: str, ceiling: int,

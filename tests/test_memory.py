@@ -11,6 +11,106 @@ from evernook.service import Application
 
 
 class MemoryTests(TestCase):
+    def test_new_user_original_beats_other_projects_even_without_an_older_target_summary(self):
+        for name in ("古琴排练", "手作课程"):
+            self.memory.note(name + "的集合地点在南门。")
+        target = self.evidence("枫桥纸展的集合地点在东门。")
+        self.evidence("泥塑讲座的集合地点改在北门。")
+        for query in ("枫桥纸展 集合地点", "枫桥纸展的集合地点在哪里？"):
+            with self.subTest(query=query):
+                pack = self.memory.context(self.reader, query, egress=True, matched_profiles=True)
+                self.assertEqual([row["id"] for row in pack["evidence"]], [target.id])
+                self.assertEqual(pack["memories"], [])
+
+    def test_new_user_evidence_also_supplements_cited_episodes(self):
+        query = "铜版画展的集合地点"
+        sources = [self.evidence(query + "在" + gate + "。") for gate in ("前厅", "后院")]
+        latest = self.evidence(query + "改到东侧。")
+        # Delayed consolidation must not turn old source material into a newer event.
+        for i, ref in enumerate(sources):
+            self.accept(Draft("episode", f"episode-{i}", ref.quote, (ref,)))
+        pack = self.memory.context(self.reader, query + "在哪里？", egress=True)
+        self.assertEqual([row["id"] for row in pack["evidence"]], [latest.id])
+        self.assertEqual(len(pack["memories"]), 2)
+        self.assertTrue(all(row["kind"] == "episode" for row in pack["memories"]))
+
+    def test_new_user_evidence_remains_visible_with_zero_one_or_two_older_notes(self):
+        for count, name in enumerate(("青瓷展会", "木雕讲座", "写生环节")):
+            query = name + "的集合地点"
+            for gate in ("南门", "北门")[:count]:
+                self.memory.note(query + "是" + gate + "。")
+            turn = self.ledger.capture_turn(self.writer, session="demo", turn=str(count),
+                                            user=query + "又改了，现在定在东门。", assistant="已记录。")
+            for budget in (512, 1024, 16384):
+                with self.subTest(notes=count, budget=budget):
+                    pack = self.memory.context(self.reader, query, egress=True, matched_profiles=True, budget=budget)
+                    self.assertEqual([row["id"] for row in pack["evidence"] if row["role"] == "user"][:1],
+                                     [turn["ids"]["user"]])
+                    self.assertLessEqual(len(encode(pack).encode()), budget)
+                    self.assertFalse(any(item["kind"] == "fact" for item in pack["memories"]))
+                    if budget == 16384:
+                        self.assertEqual(len(pack["memories"]), count)
+                        self.assertTrue(all(name in item["text"] for item in pack["memories"] + pack["evidence"]))
+
+    def test_new_user_original_with_notes_is_directed_and_does_not_widen_topic_access(self):
+        query = "青瓷展会的集合地点"
+        for i in range(14):
+            self.memory.note(query + f"在第{i}号门。")
+        latest = self.evidence(query + "改成东门。")
+        self.evidence(query + "应该在别处。", role="assistant")
+        self.memory.note("木雕讲座的集合地点在南门。")
+        for i in range(14):
+            self.evidence(f"木雕讲座的集合地点在第{i}号厅。")
+        for phrase in (query, "青瓷展会 集合地点"):
+            for budget in (640, 2048, 16384):
+                with self.subTest(query=phrase, budget=budget):
+                    pack = self.memory.context(self.reader, phrase, egress=True, matched_profiles=True, budget=budget)
+                    self.assertEqual([row["id"] for row in pack["evidence"]], [latest.id])
+                    self.assertNotIn("木雕讲座", encode(pack))
+                    self.assertLessEqual(len(encode(pack).encode()), budget)
+        scoped = self.memory.context(self.reader, query, egress=True, deep=True, topic="共同经历")
+        self.assertNotIn(latest.id, encode(scoped))
+
+    def test_user_original_before_notes_obeys_visibility_time_and_revisions(self):
+        query = "青瓷展会的集合地点"
+        for gate in ("南门", "北门"):
+            self.memory.note(query + "是" + gate + "。")
+        old = self.evidence(query + "在石桥。")
+        fact = self.accept(Draft("fact", "location", old.quote, (old,)))
+        corrected = self.evidence("从一开始就在花园。")
+        self.accept(Draft("fact", "location", corrected.quote, (corrected,), action="correct", target=fact))
+        visible = self.evidence(query + "改到东门。")
+        hidden = self.evidence(query + "已改到西门。")
+        self.ledger.hide(hidden.id)
+        self.ledger.capture(self.writer, Event("s", "secret-place", "user", query + "在水榭。", privacy=Privacy.PRIVATE))
+        self.ledger.capture(self.writer, Event("s", "late-delivery", "user", query + "在东亭。",
+                                              occurred_at="2020-01-01T00:00:00Z"))
+
+        def recall(**options):
+            return self.memory.context(self.reader, query, egress=True, matched_profiles=True, **options)
+
+        self.assertEqual([row["id"] for row in recall()["evidence"]], [visible.id])
+        self.assertNotIn(visible.id, encode(recall(exclude_evidence=visible.id)))
+        self.ledger.hide(visible.id)
+        self.assertEqual(recall()["evidence"], [])
+
+    def test_new_user_original_checks_visible_text_and_preserves_full_deep_read(self):
+        for gate in ("南门", "北门"):
+            self.memory.note("青瓷展会的集合地点是" + gate + "。")
+        query = "青瓷展会 集合地点"
+        text = "还有几点细节。" * 100 + "青瓷展会的集合地点改到东门。"
+        latest = self.evidence(text)
+        self.evidence("https://example.invalid/青瓷展会 集合地点在西门。")
+        short = self.memory.context(self.reader, query, egress=True, matched_profiles=True, budget=1024)
+        self.assertLessEqual(len(encode(short).encode()), 1024)
+        self.assertEqual([row["id"] for row in short["evidence"]], [latest.id])
+        excerpt = short["evidence"][0]
+        self.assertTrue(excerpt["excerpt"])
+        self.assertIn("东门", excerpt["text"])
+        self.assertEqual(excerpt["text"], text[excerpt["start"]:excerpt["end"]])
+        full = self.memory.context(self.reader, query, egress=True, matched_profiles=True, deep=True)
+        self.assertEqual([row["text"] for row in full["evidence"] if row["id"] == latest.id], [text])
+
     def test_action_with_separate_citation_checks_declared_fact_version(self):
         raw = self.evidence("集合地点在东门")
         gate = self.accept(Draft("fact", "gate", raw.quote, (raw,)))

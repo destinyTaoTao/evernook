@@ -120,9 +120,19 @@ def _han_contexts(text: str, pairs: set[str]) -> set[str]:
     return contexts
 
 
+def object_query(query: str) -> str:
+    """Recognize a simple 'subject 的 attribute' lookup as two search phrases."""
+    query = normalize(query).strip().rstrip("?")
+    if query.count("的") == 1 and _HAN_RUN.fullmatch(query):
+        query = query.replace("的", " ")
+    if " " in query:
+        query = re.sub(r"(?<=\w\w)(?:现在|目前)?(?:是?在哪里|是?在哪儿|是什么|是几点)呢?$", "", query)
+    return query
+
+
 def weak_original_matches(query: str, texts: Sequence[tuple[str, str]]) -> set[int]:
     """Find weak overlaps using (original, displayed) text for a segmented query."""
-    query = normalize(query).strip()
+    query = object_query(query)
     if (len(texts) < 2 or not re.fullmatch(r"\w+(?:[ \t]+\w+)+", query)
             or re.search(r"和|与|及|或者|还是|分别|还有", query)):
         return set()
@@ -186,8 +196,8 @@ def _query_tokens(text: str) -> list[str]:
     return [f'"{_token(term)}"' for term in query_grams(text)]
 
 
-def query_expression(text: str) -> str:
-    return " OR ".join(_query_tokens(text))
+def query_expression(text: str, *, require_all: bool = False) -> str:
+    return (" AND " if require_all else " OR ").join(_query_tokens(text))
 
 
 _CODE_BOUNDARY = re.compile(_HAN_RUN.pattern + r"[\ufe00-\ufe0f\U000e0100-\U000e01ef]*(?:——)?")
