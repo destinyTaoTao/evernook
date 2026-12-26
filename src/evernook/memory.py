@@ -565,9 +565,9 @@ class Memory:
     @staticmethod
     def _lexical_candidates(db: sqlite3.Connection, expression: str, now: str, ceiling: int,
                             exclude_evidence: str | None, current: CurrentLookup, codes: CodeQuery
-                            ) -> tuple[list[sqlite3.Row], list[sqlite3.Row], int]:
+                            ) -> tuple[list[sqlite3.Row], list[sqlite3.Row], int, bool]:
         if not expression:
-            return [], [], 0
+            return [], [], 0, False
         params = {"expression": expression, "now": now, "ceiling": ceiling, "exclude": exclude_evidence}
         profiles = []
         if db.execute("""SELECT 1 FROM memories WHERE kind='user' AND state='active' AND privacy<=?
@@ -588,15 +588,23 @@ class Memory:
         seen: set[str] = set()
         memories: list[sqlite3.Row] = []
         order = " ORDER BY rank,m.seq DESC"
+        stale_code = False
         if codes:
             aliases: dict[str, sqlite3.Row] = {}
             matches = db.execute(selection + " AND code_match(m.body)" + order,
                                  {**params, "expression": codes.expression()})
             for row in matches:
                 head = current(row["kind"], row["slot"])
-                if head is None or head["id"] in seen:
+                # A visible match can be obsolete even when no live version
+                # can be returned or a retraction prevents alias promotion.
+                if head is None:
+                    stale_code |= row["kind"] == "fact"
+                    continue
+                if head["id"] in seen:
                     continue
                 if head["id"] != row["id"]:
+                    if row["kind"] == "fact" and not stale_code:
+                        stale_code = not codes.matches(head["body"])
                     if (row["kind"] == "fact" and len(aliases) < 32 and row["seq"] < head["seq"]
                             and (row["expires"] is None or row["expires"] > now)
                             and not db.execute("""SELECT 1 FROM memories WHERE kind='fact' AND slot=?
@@ -608,13 +616,13 @@ class Memory:
                 seen.add(head["id"])
                 memories.append(head)
                 if len(memories) == 32:
-                    return profiles, memories, len(memories)
+                    return profiles, memories, len(memories), stale_code
             for key, head in aliases.items():
                 if key not in seen:
                     seen.add(key)
                     memories.append(head)
                     if len(memories) == 32:
-                        return profiles, memories, len(memories)
+                        return profiles, memories, len(memories), stale_code
         prioritized = len(memories)
         for row in db.execute(selection + order, params):
             head = current(row["kind"], row["slot"])
@@ -624,7 +632,7 @@ class Memory:
             memories.append(head)
             if len(memories) == 32:
                 break
-        return profiles, memories, prioritized
+        return profiles, memories, prioritized, stale_code
 
     @staticmethod
     def _recent_profiles(query: str, hits: Sequence[sqlite3.Row], recent: Sequence[sqlite3.Row],
@@ -708,7 +716,7 @@ class Memory:
             if codes:
                 exact = True
                 db.create_function("code_match", 1, codes.matches, deterministic=True)
-            matching_profiles, matching_memories, prioritized = self._lexical_candidates(
+            matching_profiles, matching_memories, prioritized, stale_code = self._lexical_candidates(
                 db, expression, now, ceiling, exclude_evidence, current, codes)
             preface_budget = budget - budget // 3 if exact else budget
             skipped_sources: set[str] = set()
@@ -740,14 +748,8 @@ class Memory:
                           egress=egress)
             raw = None
             if exact and expression:
-                # The priority prefix contains literal code matches and live
-                # versions reached through an older code. Do not let a reply
-                # repeating an alias spend the budget reserved for its head.
-                followed_alias = matched_profiles and any(
-                    row["kind"] == "fact" and not codes.matches(row["body"])
-                    for row in matching_memories[:prioritized])
                 raw = self._original_candidates(db, query, expression, ceiling, exclude_evidence, egress, current, codes,
-                                                directed=matched_profiles, followed_alias=followed_alias)
+                                                directed=matched_profiles, stale_code=stale_code)
                 priority = [(row, span) for row, span in raw if codes.matches(row["body"], *span)] if codes else raw
                 # With no exact structured match, keep room for the source
                 # itself before considering summaries of similar identifiers.
@@ -903,7 +905,7 @@ class Memory:
     @staticmethod
     def _original_candidates(db: sqlite3.Connection, query: str, expression: str, ceiling: int,
                              exclude: str | None, egress: bool, current: CurrentLookup, codes: CodeQuery, *,
-                             directed: bool, followed_alias: bool = False) -> list[tuple[sqlite3.Row, Span]]:
+                             directed: bool, stale_code: bool = False) -> list[tuple[sqlite3.Row, Span]]:
         # Sort IDs, not the full messages. Both budget passes share the same twelve eligible matches.
         selection = """SELECT e.id
             FROM original_search s JOIN evidence e ON e.id=s.id WHERE original_search MATCH ?
@@ -925,7 +927,7 @@ class Memory:
                 # the candidate cap so repeated answers cannot crowd out the user.
                 if directed and row["role"] == "assistant":
                     if codes.matches(row["body"], *span):
-                        if followed_alias:
+                        if stale_code:
                             continue
                     elif prior_codes(normalize(row["body"][span[0]:span[1]])):
                         continue

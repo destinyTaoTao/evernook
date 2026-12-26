@@ -55,6 +55,74 @@ class MemoryTests(TestCase):
         self.ledger.hide(original.id)
         self.assertNotIn(current, encode(self.memory.context(self.reader, "RC-735", egress=True, matched_profiles=True)))
 
+    def test_withdrawing_latest_fact_does_not_restore_a_cross_turn_echo_of_an_old_code(self):
+        raw = self.evidence("书架入库单号为 SH-141。")
+        first = self.accept(Draft("fact", "shelf", raw.quote, (raw,)))
+        echo = self.ledger.capture_turn(self.writer, session="s", turn="later",
+                                         user="单号是多少？", assistant="SH-141")["ids"]["assistant"]
+        fixed = self.evidence("更正，单号是 SH-242。")
+        second = self.accept(Draft("fact", "shelf", fixed.quote, (fixed,), action="correct", target=first))
+        latest = self.evidence("单号改为 SH-343。")
+        self.accept(Draft("fact", "shelf", latest.quote, (latest,), action="change", target=second))
+        self.ledger.hide(latest.id)
+        for query, deep, budget in (("SH-141", False, 640), ("书架 SH-141 现在是哪个？", True, 8192)):
+            with self.subTest(query=query):
+                result = self.memory.context(self.reader, query, deep=deep, budget=budget, egress=True,
+                                             matched_profiles=True)
+                self.assertFalse(result["memories"])
+                self.assertNotIn(echo, encode(result))
+                self.assertNotIn("SH-141", encode(result))
+        self.assertIn(echo, encode(self.memory.context(self.reader, "SH-141", egress=True)))
+        self.assertEqual(self.ledger.read(self.reader, echo)["text"], "SH-141")
+        independent = self.evidence("收件单用 SH-141。")
+        result = self.memory.context(self.reader, "SH-141", egress=True, matched_profiles=True)
+        self.assertEqual([item["id"] for item in result["evidence"]], [independent.id])
+        self.ledger.pin(self.writer, raw.id)
+        self.assertIn(raw.id, encode(self.memory.context(self.reader, "SH-141", egress=True, matched_profiles=True)))
+
+    def test_reusing_a_retired_slot_does_not_reinstate_its_original_code(self):
+        original = self.evidence("门卡用 KD-251")
+        first = self.accept(Draft("fact", "door", original.quote, (original,)))
+        echo = self.evidence("KD-251", role="assistant")
+        closed = self.accept(Draft("fact", "door", "作废", (self.evidence("作废"),), action="retract", target=first))
+        new = self.evidence("新门卡用 XC-623")
+        second = self.accept(Draft("fact", "door", new.quote, (new,), action="change", target=closed))
+        result = self.memory.context(self.reader, "KD-251", egress=True, matched_profiles=True)
+        self.assertNotIn(echo.id, encode(result))
+        again = self.evidence("门卡又换回 KD-251")
+        latest = self.accept(Draft("fact", "door", again.quote, (again,), action="change", target=second))
+        result = self.memory.context(self.reader, "KD-251", egress=True, matched_profiles=True)
+        self.assertIn(latest, encode(result))
+        self.assertIn(echo.id, encode(result))
+
+    def test_stale_code_check_requires_an_eligible_fact_matching_the_whole_code(self):
+        def selected(code, **kwargs):
+            return encode(self.memory.context(self.reader, code, matched_profiles=True, egress=True, **kwargs))
+
+        for i, mode in enumerate(("expired", "dispute", "retract", "private", "future", "hidden")):
+            with self.subTest(mode=mode):
+                code = f"SA-{450 + i}"
+                echo = self.evidence(code, role="assistant")
+                text = "寄件码为 " + code
+                eid = self.ledger.capture(self.writer, Event("s", mode, "user", text,
+                                          privacy=Privacy.PRIVATE if mode == "private" else Privacy.NORMAL))
+                ref = EvidenceRef(eid, 0, len(text), text)
+                valid = "2097-01-01T00:00:00Z" if mode == "future" else "2025-01-01T00:00:00Z"
+                expires = "2025-03-01T00:00:00Z" if mode == "expired" else None
+                first = self.memory.propose(Draft("fact", mode, text, (ref,), valid_at=valid, expires_at=expires))
+                self.memory.owner_decide(first, accept=True)
+                if mode in ("dispute", "retract"):
+                    self.accept(Draft("fact", mode, "暂不使用", (self.evidence("暂不使用"),), action=mode, target=first))
+                if mode == "hidden":
+                    self.ledger.hide(eid)
+                if mode in ("expired", "dispute", "retract"):
+                    self.assertNotIn(echo.id, selected(code))
+                    self.assertIn(echo.id, selected(code, exclude_evidence=eid))
+                else:
+                    self.assertIn(echo.id, selected(code))
+                longer = self.evidence(code + "Z", role="assistant")
+                self.assertIn(longer.id, selected(code + "Z"))
+
     def test_directed_originals_reserve_room_for_user_after_repeated_assistant_codes(self):
         raw = self.evidence("取件编号请用 JA-428。" + "说明。" * 20)
         for i in range(15):
