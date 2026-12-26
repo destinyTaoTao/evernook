@@ -1,6 +1,6 @@
 [package]
 name = "evernook-desktop"
-version = "0.4.1"
+version = "0.5.0"
 description = "EverNook local memory desktop"
 edition = "2024"
 license = "MIT"

@@ -6,6 +6,7 @@
 python -m pip install -e ".[dev,mcp,ann]"
 python -m unittest discover -s tests -v
 python -m mypy
+python -I -B -X utf8 scripts/check_desktop.py --installed
 ~~~
 
 可选 ANN 用例要求 ann 依赖。模型测试使用本机合成端点或确定性响应，无需真实模型账号。修改授权、账本和更正时，覆盖故障和重试路径并报告对应命令。
@@ -22,7 +23,7 @@ python -I -B -X utf8 scripts/check_desktop.py (Join-Path $build 'dist\EverNookCo
 
 输出必须是仓库外不存在的目录。只分发 `dist/EverNookCore` 整个目录，勿分发构建环境。Windows 使用 `scripts/windows-mcp.txt` 和 `scripts/windows-freeze.txt`，macOS 使用 `scripts/macos-desktop.txt`，依赖均按散列安装。已有全套 wheel 且 uv 已缓存构建后端时，给构建命令添加 `--offline` 和一个或多个 `--wheelhouse <目录>`。冻结后的 MCP 和钩子片段直接调用随包内核，源码版仍使用当前 Python 解释器。
 
-验收在临时目录创建合成账本，通过真实的生成配置运行 Claude 钩子和只读 MCP。Windows 子进程的 PATH 仅包含系统目录。该测试未启动真实 Claude 或使用付费模型，也不覆盖安装器和平台签名。
+验收在临时目录创建合成账本，通过生成的配置运行 Claude 钩子和只读 MCP。回环模拟模型从采集的原话生成事实提案。测试通过桌面管道确认、更正、记录变化与整轮撤回，通过 MCP 召回拿到事实键后核验当前值和前一有效版本。Windows 子进程的 PATH 仅包含系统目录。该测试未启动真实 Claude 或使用付费模型，也不覆盖安装器和平台签名。
 
 ## 验证 Rust 桌面端
 
@@ -45,7 +46,7 @@ Pop-Location
 在仓库根目录使用安装了 `.[mcp]` 的 CPython 3.14 环境，准备上述编译工具、Git、uv、Node.js 和 npx。安装器与开发工具下载需要网络。以下命令会在全新的外部目录内构建、验收冻结内核，逐项执行 Rust 测试，再用指定版本的 Tauri CLI 生成当前用户安装包。
 
 ~~~powershell
-$out = Join-Path $env:LOCALAPPDATA 'EverNook-Build\desktop-0.4.1'
+$out = Join-Path $env:LOCALAPPDATA 'EverNook-Build\desktop-0.5.0'
 python -I -B -X utf8 scripts/build_desktop.py $out --with-webview2
 ~~~
 
@@ -80,7 +81,7 @@ MACOSX_DEPLOYMENT_TARGET=14.0 python -I -B -X utf8 scripts/build_desktop.py "$wo
 在已安装项目的本机环境生成一次性接收目录，只把输出的公钥填入手动运行的 `recipient` 字段。私钥仅保存在指定目录。运行成功后，下载该次运行的 `apple-silicon-sealed` 并解压到仓库外。上传内容只有加密后的映像，保留一天。以下示例使用 PowerShell。
 
 ~~~powershell
-$receiver = Join-Path $env:LOCALAPPDATA 'EverNook-Build\receiver-0.4.1'
+$receiver = Join-Path $env:LOCALAPPDATA 'EverNook-Build\receiver-0.5.0'
 python -I -B -X utf8 scripts/dmg_transfer.py prepare $receiver
 # 从相应提交的构建日志核对原始 DMG 的 SHA-256，再执行接收
 python -I -B -X utf8 scripts/dmg_transfer.py receive $receiver <密文绝对路径> <原始DMG的SHA256> <新的DMG绝对路径>
