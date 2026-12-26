@@ -19,17 +19,21 @@ def read(db: sqlite3.Connection) -> tuple[str | None, str | None]:
 
 
 def set_time(ledger: Ledger, at: str | None, local: datetime) -> None:
+    with ledger.transaction(write=True) as db:
+        set_time_in_transaction(db, at, local)
+
+
+def set_time_in_transaction(db: sqlite3.Connection, at: str | None, local: datetime) -> None:
     if at is not None and not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", at):
         raise MemoryFailure("invalid_dream_time")
-    with ledger.transaction(write=True) as db:
-        old, last = read(db)
-        if old == at and last is not None:
-            return
-        # Changing the time arms the next occurrence, including the current minute.
-        day = local.date()
-        if at is not None and local.strftime("%H:%M") <= at:
-            day -= timedelta(days=1)
-        db.execute("INSERT OR REPLACE INTO dream_schedule VALUES (1,?,?)", (at, day.isoformat()))
+    old, last = read(db)
+    if old == at and last is not None:
+        return
+    # Changing the time arms the next occurrence, including the current minute.
+    day = local.date()
+    if at is not None and local.strftime("%H:%M") <= at:
+        day -= timedelta(days=1)
+    db.execute("INSERT OR REPLACE INTO dream_schedule VALUES (1,?,?)", (at, day.isoformat()))
 
 
 def latest_slot(at: str, local: datetime) -> date:
