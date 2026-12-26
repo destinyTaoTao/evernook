@@ -34,6 +34,12 @@ WEB_LABELS = {
     "occupied": "端口已占用    ·    无法核实当前服务的整理模式",
     "unknown": "无法验证本机服务    ·    请检查启动窗口和试用目录",
 }
+CONSOLES = {
+    "chat": ("Web 与记忆服务", "可最小化。关闭会停止 Web 和后台整理。退出前请先停采集。"),
+    "capture": ("会话采集", "可最小化。关闭会停止跟读。误关后重新选择原会话和原级别即可补读。"),
+    "watch": ("观察任务", "关闭只会退出观察。"),
+    "inbox": ("核对提案", "请对照引文核对，不确定时可以跳过。"),
+}
 METRICS = {
     "asked": "记忆问题", "correct": "答对", "missed": "应查未查", "irrelevant": "无关召回",
     "stale": "误用旧值", "corrections": "手动纠正", "useful": "正确沉淀", "omitted": "漏提",
@@ -284,6 +290,15 @@ def launch(root, action, *, normal=False):
     subprocess.Popen(args, cwd=SCRIPTS, creationflags=subprocess.CREATE_NEW_CONSOLE)
 
 
+def console_banner(action):
+    import ctypes
+    role, hint = CONSOLES[action]
+    title = f"忆栖 · {role}"
+    if sys.stdout.isatty():
+        ctypes.windll.kernel32.SetConsoleTitleW(title)
+    print(f"{title}    {hint}", flush=True)
+
+
 def console(root, action, normal):
     env = os.environ.copy()
     # A process-wide setting for another host must not opt this trial into display.
@@ -339,13 +354,14 @@ class Panel:
         self.option = ttk.Checkbutton(actions, variable=self.normal)
         self.option.pack(side="right")
         self.starting_until = 0
+        self.saw_normal = False
         runtime = ttk.Frame(frame, padding=(0, 8, 0, 0))
         runtime.pack(fill="x")
         self.web = ttk.Label(runtime, font=("Microsoft YaHei UI", 10, "bold"))
         self.web.pack(side="left")
         self.follow = ttk.Label(runtime)
         self.follow.pack(side="right")
-        ttk.Label(frame, text="Web 对话会发给 dsh 的模型。采集从所选会话开头同步。结束时先停采集，再停 Web。",
+        ttk.Label(frame, text="对话会发给 dsh 的模型。误关采集后，确认 Web 运行，再点「选择采集」，用原会话和原级别从头补读。",
                   padding=(0, 10)).pack(anchor="w")
         body = ttk.Frame(frame)
         body.pack(fill="both", expand=True)
@@ -433,11 +449,12 @@ class Panel:
             self.follow.configure(text="无法核实跟读状态", foreground="#885222")
             return
         if count:
+            self.saw_normal = True
             label = f"Normal 跟读窗口 {count} 个" + ("" if verified else "，请检查服务")
-        elif mode in ("occupied", "unknown"):
-            label = "跟读状态请在原采集窗口核对"
         else:
-            label = "未检测到新版 Normal 跟读"
+            label = "新版 Normal 跟读已停止" if self.saw_normal else "未检测到新版 Normal 跟读"
+            if mode in ("occupied", "unknown"):
+                label += "，旧版请查原采集窗口"
         self.follow.configure(text=label, foreground="#185a4f" if verified and count else "#885222")
 
     def poll_web(self):
@@ -588,7 +605,7 @@ class Panel:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trial-root", type=Path, help="继续使用已初始化的本机专用试用目录，需绝对路径")
-    parser.add_argument("--console", choices=("chat", "capture", "watch", "inbox"))
+    parser.add_argument("--console", choices=tuple(CONSOLES))
     parser.add_argument("--normal", action="store_true")
     args = parser.parse_args()
     root = args.trial_root or SCRIPTS
@@ -597,6 +614,7 @@ if __name__ == "__main__":
     except (OSError, MemoryFailure, ValueError, sqlite3.Error):
         parser.error("无法继续该试用。请检查专用目录的绝对路径、账本权限及两项配对。")
     if args.console:
+        console_banner(args.console)
         sys.exit(console(root, args.console, args.normal))
 
     import tkinter as tk

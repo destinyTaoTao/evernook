@@ -85,6 +85,7 @@ class TrialLauncherTests(TestCase):
                          [str(script.with_name("dsh_trial.py")), "chat", str(home)])
         result = subprocess.run(args, input=b"\n", capture_output=True, cwd=script.parent, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("忆栖 · 会话采集", result.stdout.decode("utf-8"))
         self.assertIn("暂无日志", result.stdout.decode("utf-8"))
         self.assertFalse((home / "trial-checks").exists())
 

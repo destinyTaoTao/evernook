@@ -14,7 +14,7 @@ from evernook import Event, EvidenceRef, Ledger, MemoryFailure, Privacy
 from evernook import runs
 from evernook.memory import Draft, Memory
 from evernook.platform.paths import provision_private_directory
-from evernook.platform.trial import web_mode, web_running
+from evernook.platform.trial import normal_following, web_mode, web_running
 
 
 @skipUnless(sys.platform == "win32", "dedicated Windows dsh trial")
@@ -239,6 +239,7 @@ with web_running(root, 19001, 'normal'):
     def test_running_mode_is_independent_of_start_setting_and_form_draft(self):
         panel = object.__new__(self.daily.Panel)
         panel.root = self.home
+        panel.saw_normal = False
         panel.starting_until = 0
         panel.web, panel.follow, panel.normal, panel.option = Mock(), Mock(), Mock(), Mock()
         panel.actions = {"chat": Mock()}
@@ -260,6 +261,7 @@ with web_running(root, 19001, 'normal'):
     def test_following_is_separate_from_a_verified_web_mode(self):
         panel = object.__new__(self.daily.Panel)
         panel.root = self.home
+        panel.saw_normal = False
         panel.follow = Mock()
         with patch.object(self.daily, "normal_followers", return_value=1):
             panel.show_followers("normal")
@@ -272,6 +274,46 @@ with web_running(root, 19001, 'normal'):
         with patch.object(self.daily, "normal_followers", side_effect=MemoryFailure("unsafe_runtime_path")):
             panel.show_followers("off")
             self.assertIn("无法核实", panel.follow.configure.call_args.kwargs["text"])
+
+    def test_closing_the_last_normal_console_is_distinct_from_never_starting_one(self):
+        provision_private_directory(self.home / "trial-host")
+        panel = object.__new__(self.daily.Panel)
+        panel.root = self.home
+        panel.follow = Mock()
+        panel.saw_normal = False
+
+        def report(mode="occupied"):
+            panel.show_followers(mode)
+            return panel.follow.configure.call_args.kwargs["text"]
+
+        with patch.object(self.daily, "launch") as launch:
+            self.assertIn("未检测到", report())
+            with normal_following(self.home, self.daily.PORT):
+                with normal_following(self.home, self.daily.PORT):
+                    self.assertIn("2 个", report())
+                self.assertIn("1 个", report())
+                with patch.object(self.daily, "normal_followers", side_effect=OSError()):
+                    self.assertIn("无法核实", report())
+            self.assertIn("新版 Normal 跟读已停止", report())
+            self.assertIn("原采集窗口", report())
+            self.assertIn("已停止", report("normal"))
+            with normal_following(self.home, self.daily.PORT):
+                self.assertNotIn("已停止", report("normal"))
+                self.assertIn("1 个", report("normal"))
+            launch.assert_not_called()
+
+    def test_console_roles_are_distinct_even_when_the_terminal_ignores_titles(self):
+        with patch("ctypes.windll.kernel32.SetConsoleTitleW") as title, \
+                patch("sys.stdout.isatty", return_value=True), patch("builtins.print") as output:
+            for action, role in (("chat", "Web 与记忆服务"), ("capture", "会话采集"),
+                                 ("watch", "观察任务"), ("inbox", "核对提案")):
+                self.daily.console_banner(action)
+                self.assertIn(role, title.call_args.args[0])
+                self.assertIn(role, output.call_args.args[0])
+                if action in ("chat", "capture"):
+                    self.assertIn("最小化", output.call_args.args[0])
+                    self.assertIn("关闭", output.call_args.args[0])
+            self.assertEqual(title.call_count, 4)
 
     def test_follower_can_exit_during_inspection_without_masking_bad_permissions(self):
         from evernook.platform import trial
