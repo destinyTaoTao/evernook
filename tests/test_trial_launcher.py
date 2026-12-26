@@ -515,6 +515,33 @@ class TrialLauncherTests(TestCase):
               assert.deepEqual(await runStream(response(), options), response([expected]), question);
               assert.deepEqual(await runStream(response([resourceCall]), options), response([expected]));
               assert.deepEqual(await runStream(response([envelope(listHere)]), options), response([expected]));
+              // A resource listing can accompany a memory operation in a
+              // single text block after an authoritative empty receipt.
+              for (const text of [envelope(recallInvocation, listHere), envelope(listHere, recallInvocation),
+                envelope(templatesHere, recallInvocation).replaceAll("｜", "|"), resourcesHere]) {
+                const frames = response(["\n\n", ...text.match(/[\s\S]{1,7}/gu)]);
+                const wanted = expected === "未确认。" ? response([expected]) : frames;
+                assert.deepEqual(await runStream(frames, options), wanted, question);
+                const noDeltas = response([text], { deltas: false });
+                assert.deepEqual(await runStream(noDeltas, options), wanted === frames ? noDeltas : wanted);
+                for (const changes of [
+                  { tools: [{ name: recall }] }, { signal: AbortSignal.abort() },
+                  { messages: [currentUser, proposal, { ...receipt, isError: true }] },
+                  { messages: [currentUser, proposal, { ...receipt, toolCallId: "different" }] },
+                  { messages: [currentUser, proposal, { ...receipt, content: [{ type: "text", text: "other" }] }] },
+                ]) assert.deepEqual(await runStream(frames, { ...options, ...changes }), frames);
+              }
+              for (const text of [envelope(listHere, listHere), envelope(recallInvocation, invocation("list_mcp_resources")),
+                envelope(listHere, otherInvocation), envelope(listHere, invocation("mcp__evernook__unknown")),
+                envelope(listHere, recallInvocation, templatesHere), envelope(listHere, recallInvocation + "备注"),
+                envelope(recallInvocation, listHere.replace(">evernook<", ">another<")),
+                envelope(recallInvocation, invocation("list_mcp_resources",
+                  parameter("server", "evernook"), parameter("cursor", "next"))),
+                "示例 " + envelope(recallInvocation, listHere), envelope(recallInvocation, listHere) + " 注解",
+              ]) {
+                const frames = response([text]);
+                assert.deepEqual(await runStream(frames, options), frames);
+              }
               assert.deepEqual(await runStream(response(["目前还没确认。"]), options), response(["目前还没确认。"]));
               assert.deepEqual(await runStream(response(["这是格式示例", pseudoCall]), options),
                 response(["这是格式示例", pseudoCall]));

@@ -362,33 +362,41 @@ async function* limitLookups(stream, current, model, request) {
 
 // After the last tool is removed, DeepSeek may return a literal call as text.
 // Recognize only a standalone envelope. Never use its arguments as evidence.
-function isCallText(text, { verified = false, memoryNamespace = false, empty = false, names = memoryTools } = {}) {
+function isCallText(text, { verified = false, memoryNamespace = false, empty = false,
+  confirmedEmpty = false, names = memoryTools } = {}) {
   const normalized = text.trim().replaceAll("｜", "|");
   const start = "<||DSML|| calls>";
   const end = "</||DSML|| calls>";
   if (!normalized.startsWith(start) || !normalized.endsWith(end)) return false;
   const calls = normalized.slice(start.length, -end.length).split("</||DSML|| invoke>");
   if (calls.pop().trim() || !calls.length) return false;
-  // With a verified current or historical answer, the model can emit a
-  // resource list and its template list together. Never dispatch either.
-  if (!empty && names === memoryTools && calls.length === 2) {
+  const server = '<||DSML|| parameter name="server" string="true">evernook</||DSML|| parameter>';
+  // With a verified answer the model can emit resource discovery as text.
+  // A mixed empty reply needs a scoped listing and a known memory tool.
+  let scopedListing;
+  if ((!empty || confirmedEmpty) && names === memoryTools && calls.length === 2) {
     const [a, b] = calls.map(call =>
       /^<\|\|DSML\|\| invoke name="(mcp__evernook__)?list_mcp_resource(s|_templates)">\s*(.*)$/su.exec(call.trim()));
-    if (a && b) {
-      const server = '<||DSML|| parameter name="server" string="true">evernook</||DSML|| parameter>';
-      return a[1] === b[1] && a[2] !== b[2] && a[3] === b[3] && (!a[3] || a[3] === server);
+    if (a && b && (!empty || (!a[1] && !b[1]))) {
+      return a[1] === b[1] && a[2] !== b[2] && a[3] === b[3] && ((!empty && !a[3]) || a[3] === server);
+    }
+    const listing = a ?? b;
+    if (confirmedEmpty && listing && !listing[1] && listing[3] === server) {
+      scopedListing = listing[0];
     }
   }
   // Only the armed namespace can contain unknown operations in a batch.
   const single = calls.length === 1;
   return calls.every(call => {
     const tag = call.trim();
+    if (tag === scopedListing) return true;
     const opening = /^<\|\|DSML\|\| invoke name="([^\s"<>\p{Cc}]+)">/u.exec(tag);
     if (!opening) return false;
     const name = opening[1];
+    if (scopedListing && !names.includes(name)) return false;
     if (empty && single && name === "list_mcp_resources") {
       const args = tag.slice(opening[0].length).trim();
-      return !args || args === '<||DSML|| parameter name="server" string="true">evernook</||DSML|| parameter>';
+      return !args || args === server;
     }
     // In an authorized history reply a single, argument-free listing can
     // accompany one known memory operation. Listing pairs were checked above.
@@ -985,10 +993,11 @@ export function apply(ctx) {
       }
       if (state.stopped && !state.otherResult && !state.keys.size) {
         return filterAnswer(next(), active, text => {
-          if (!isCallText(text, { memoryNamespace: true, empty: true })) return;
           // The user can ask for a fixed uncertainty label, never arbitrary replacement text.
-          return state.emptyReply && hasCurrentReply(options.messages, state.messageId, state.current.question,
-            state.emptyReply) ? "未确认。" : "没找到。";
+          const confirmedEmpty = state.emptyReply && hasCurrentReply(options.messages, state.messageId,
+            state.current.question, state.emptyReply);
+          if (!isCallText(text, { memoryNamespace: true, empty: true, confirmedEmpty })) return;
+          return confirmedEmpty ? "未确认。" : "没找到。";
         }, true);
       }
     }
