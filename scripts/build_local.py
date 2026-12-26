@@ -92,6 +92,7 @@ def build(out: Path, wheelhouse: Path, offline: bool) -> Path:
         "dsh-recall.yml": "examples/dsh-recall.yml",
     }
     for name in ("LICENSE", "docs/hosts.md", "docs/trial.md", "examples/dsh_trial.py",
+                 "examples/trial_daily.py", "examples/Open-Daily.cmd",
                  "examples/dsh_trial_guard.mjs", "examples/models.example.json", "examples/Open-Trial.cmd",
                  "examples/Capture-Session.cmd", "examples/Open-Watch.cmd", "examples/Review-Inbox.cmd"):
         files[name] = name

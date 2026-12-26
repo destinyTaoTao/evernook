@@ -37,13 +37,21 @@ def setup(root: Path) -> None:
                 os.fsync(output.fileno())
 
 
-def service_command(root: Path, port: int) -> list[str]:
-    command = [sys.executable, "-m", "evernook.cli", "serve", str(root / "memory"), "--port", str(port)]
-    config = root / "models.json"
-    if not os.path.lexists(config):
+def service_command(root: Path, port: int, *, processing: str = "configured") -> list[str]:
+    command = [sys.executable, "-I", "-B", "-X", "utf8", "-m", "evernook.cli", "serve",
+               str(root / "memory"), "--port", str(port)]
+    if processing == "off":
+        print("本次不启用后台模型。dsh Web 对话仍由其配置的模型回答。", flush=True)
+        return command
+    config = root / ("models.normal.json" if processing == "normal" else "models.json")
+    if processing == "configured" and not os.path.lexists(config):
         print("基础模式。需要后台模型时，请配置试用目录中的 models.json。", flush=True)
         return command
     router = ModelRouter.from_file(config)
+    if processing == "normal" and (
+            set(router.providers) != {"micro", "dream"} or router.remote_tasks != {"micro", "dream"}
+            or any(set(routes) != {"remote"} for routes in router.providers.values())):
+        raise MemoryFailure("日用窗口只允许远端 micro、dream 两项 Normal 路由。请检查 models.normal.json。")
     routes = []
     for task in sorted(router.providers):
         for privacy in (Privacy.NORMAL, Privacy.PRIVATE):
@@ -61,11 +69,11 @@ def service_command(root: Path, port: int) -> list[str]:
     return [*command, "--models", str(config)]
 
 
-def chat(root: Path, port: int, entry: Path, *, no_open: bool) -> int:
+def chat(root: Path, port: int, entry: Path, *, no_open: bool, processing: str = "configured") -> int:
     if not entry.is_file():
         raise MemoryFailure("dsh_entry_unavailable")
     memory, host = root / "memory", root / "trial-host"
-    service_args = service_command(root, port)
+    service_args = service_command(root, port, processing=processing)
     read_token = memory / "trial-web-recall.token"
     verify_private_directory(memory, extra_files=(read_token,))
     verify_private_directory(host)
@@ -102,7 +110,8 @@ def chat(root: Path, port: int, entry: Path, *, no_open: bool) -> int:
                     time.sleep(0.1)
             else:
                 raise MemoryFailure("trial_service_unavailable")
-            print("在浏览器聊天；需要保存对话时打开 Capture-Session.cmd。Ctrl+C 停止本次 Web 与记忆服务。", flush=True)
+            action = "打开 Capture-Session.cmd" if processing == "configured" else "在日用窗口点击「选择采集」"
+            print(f"发出首条消息后可{action}。按 Ctrl+C 停止本次 Web 与记忆服务。", flush=True)
             command = ["node", str(entry), "--profile", "web", "--patch", str(patch),
                        "--host", "127.0.0.1", "--port", "0"]
             if no_open:
@@ -147,7 +156,7 @@ def capture(root: Path, port: int) -> None:
                    and p.resolve() == p and p.is_file()),
                   key=lambda p: p.stat().st_mtime, reverse=True)
     if not logs:
-        print("专用 dsh 会话目录中暂无日志。先在 Open-Trial.cmd 打开的浏览器内发送一条消息，再打开此入口。")
+        print("专用 dsh 会话目录中暂无日志。先在专用 Web 会话里发送一条消息，再打开此入口。")
         return
     for index, path in enumerate(logs, 1):
         modified = time.strftime("%Y-%m-%d %H:%M", time.localtime(path.stat().st_mtime))
@@ -181,6 +190,8 @@ if __name__ == "__main__":
     parser.add_argument("action", choices=("setup", "chat", "capture"))
     parser.add_argument("root", type=Path)
     parser.add_argument("--port", type=int, default=18764)
+    parser.add_argument("--processing", choices=("configured", "off", "normal"), default="configured",
+                        help="Use models.json, disable background models, or require Normal-only models.normal.json")
     parser.add_argument("--no-open", action="store_true", help="Print the dsh URL without launching a browser")
     parser.add_argument("--dsh-entry", type=Path, default=Path(os.environ["APPDATA"]) /
                         "npm/node_modules/@deepseek-ai/dsh/lib/bin.js")
@@ -190,7 +201,8 @@ if __name__ == "__main__":
         if args.action == "setup":
             setup(root)
         elif args.action == "chat":
-            sys.exit(chat(root, args.port, args.dsh_entry.resolve(), no_open=args.no_open))
+            sys.exit(chat(root, args.port, args.dsh_entry.resolve(), no_open=args.no_open,
+                          processing=args.processing))
         else:
             capture(root, args.port)
     except (OSError, MemoryFailure) as exc:

@@ -36,6 +36,7 @@ def verify(bundle: Path) -> str:
             raise ValueError("unexpected_file")
     required = {"install.py", "install.cmd", "templates/open-evernook.cmd", "guide.txt", "requirements.txt",
                 "license", "dsh-recall.yml", "docs/hosts.md", "docs/trial.md", "examples/dsh_trial.py",
+                "examples/trial_daily.py", "examples/open-daily.cmd",
                 "examples/dsh_trial_guard.mjs", "examples/open-trial.cmd", "examples/open-watch.cmd",
                 "examples/review-inbox.cmd", "examples/capture-session.cmd", "examples/models.example.json"}
     wheels = [n for n in expected if n.startswith("evernook-") and n.endswith(".whl")]

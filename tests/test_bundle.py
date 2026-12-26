@@ -21,6 +21,7 @@ class BundleTests(TestCase):
         for name in ("Install.cmd", "templates/Open-EverNook.cmd", "Guide.txt", "requirements.txt", "LICENSE",
                      "dsh-recall.yml", "evernook-0.0.1-py3-none-any.whl", "wheels/sample-1-py3-none-any.whl",
                      "examples/dsh_trial.py", "examples/dsh_trial_guard.mjs", "examples/Open-Trial.cmd",
+                     "examples/trial_daily.py", "examples/Open-Daily.cmd",
                      "examples/Open-Watch.cmd", "examples/Review-Inbox.cmd", "examples/Capture-Session.cmd",
                      "examples/models.example.json", "docs/hosts.md", "docs/trial.md"):
             path = self.bundle / name
@@ -42,6 +43,7 @@ class BundleTests(TestCase):
         self.check("--verify")
         self.assertFalse(self.target.exists())
         for name in ("wheels/sample-1-py3-none-any.whl", "templates/Open-EverNook.cmd",
+                     "examples/Open-Daily.cmd", "examples/trial_daily.py",
                      "examples/dsh_trial_guard.mjs", "evernook-0.0.1-py3-none-any.whl"):
             item = self.bundle / name
             item.write_bytes(b"changed")
@@ -75,4 +77,10 @@ class BundleTests(TestCase):
         (self.bundle / "examples/dsh_trial_guard.mjs").unlink()
         lines = self.manifest.read_text(encoding="ascii").splitlines(keepends=True)
         self.manifest.write_text("".join(s for s in lines if "dsh_trial_guard" not in s), encoding="ascii")
+        self.check("--verify", error="incomplete_bundle")
+
+    def test_missing_daily_entry_is_rejected_even_when_absent_from_manifest(self):
+        (self.bundle / "examples/trial_daily.py").unlink()
+        lines = self.manifest.read_text(encoding="ascii").splitlines(keepends=True)
+        self.manifest.write_text("".join(s for s in lines if "trial_daily.py" not in s), encoding="ascii")
         self.check("--verify", error="incomplete_bundle")

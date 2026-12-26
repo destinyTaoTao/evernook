@@ -1,5 +1,7 @@
 # EverNook 0.5.1 终端版试用
 
+已准备好专用 dsh 目录时，可直接按 [14 天日用核对](#14-天日用核对)开始。
+
 以下命令和路径适用于 0.5.1。已有 0.3.0rc2 终端版时，可继续从原安装目录启动。不同版本各用独立目录。需要迁移到桌面版时，参阅[从 0.3.0rc2 导入](https://github.com/destinyTaoTao/evernook/blob/main/docs/desktop.md#从-030rc2-导入)。
 
 第一次使用建议先开本机入口，写一条手记，查到原话后再接入其他助手。默认不调用模型，不改日常宿主配置。试用范围为 Windows x64、固定 NTFS 磁盘、标准 CPython 3.14 和 SQLite FTS5。
@@ -52,6 +54,50 @@ $hash
 
 ~~~powershell
 '纸样的批号是 JM-735。' | evernook note $memoryRoot --id sketch-1 --topic 工作项目 --privacy normal
+~~~
+
+## 14 天日用核对
+
+Windows 终端包提供独立的 dsh Web 入口。需要 Python 3.14（包含 Tk）、Node.js、npm 安装的 dsh 0.2.2-rc.5 和可用的 dsh 模型。已准备好专用目录时，直接双击其中的 **Open-Daily.cmd**。请用这一窗口启动 Web、选择采集和核对结果。记忆服务只监听本机 18766，浏览器地址由 dsh 分配。下节旧入口使用 18764，请分开使用。
+
+### 首晚操作
+
+1. 在 **启动 Web** 前决定本次是否启用后台整理。默认关闭，即使目录里存在 `models.json` 也不加载。需要验证微沉淀和每日任务时，勾选云端整理并核对确认框的目标地址。启用后，待处理和新采集的 Normal 内容及相关背景可发送给配置的提供方，可能计费。下次启动需重新选择。
+2. 在新建的专用会话发一条消息。点击 **选择采集**，按修改时间和会话 ID 选中它，输入 `normal`。首次同步从该会话开头开始。只选愿意完整交给该入口的会话。**Web 对话始终会发给 dsh 的模型**，选择 `private` 也不改变这一点。Private 不进入本窗口的计数或云端后台整理。
+3. 首晚选 10 至 20 轮，点击 **刷新**。核对问答是否成对，停下采集后再选原会话和原级别补读，检查是否重复。切换到另一会话需重新选择。离开时先在采集窗口按 Ctrl+C，再在 Web 窗口按 Ctrl+C。关闭核对表不会自动关闭这两个窗口。
+4. 点击 **观察任务** 检查微沉淀。dsh 每轮跟读结束会通知服务，开启云端整理后可能逐轮计费。每日整理默认在本机 21:00 调度，需保持启用整理的服务运行。错过后按调度游标补跑。任务若没完成，请核对服务时段、模型路由、隐私分区和重试状态。观察台带 `--jobs`，可能显示其他分区的任务统计，只在本人设备上查看。
+5. 用 **核对提案** 在本人终端对照引文，决定通过、拒绝或跳过。新开一个会话询问已确认事实。若需要手动更正，先退出采集、服务和已运行的桌面版（包括托盘），再以 `evernook-desktop.exe --data-dir "<试用目录>\memory"` 指向同一本账本。核对目录后在桌面版“确认与更正”操作，区分“更正原有错误”和“事实发生变化”。退出桌面版，重启日用 Web，在新会话分别核对当前值和可用的上一版原句。
+6. 点选当天，只填实际核对的项目，点击 **保存当天**。记忆问题与答对数成对填写。应查未查、无关召回和误用旧值按受影响问题数计，可以重叠。点击 **本期汇总** 查看已保存的结果。按总答对数除以总问题数计分。未用的日期留空，核对后确实没有才填 0。双宿主和桌宠未实测时保持未核对。
+
+首次刷新发现已采集的可见 Normal 用户原话时，按最早本机入账日固定连续 14 个自然日。补读按入账时间计数，撤回会减少可见数量，不移动已固定的起点。任务按开始日统计关联这些原话的尝试，一个任务重试会再次计数，多条输入只计一次。任务完成数不能说明内容正确。核对表仅保存账本标识、日期、修订号、数字和选项，位于独立的 `trial-checks/daily.sqlite3`，不在账本快照内。日用窗口忽略其他宿主的桌宠环境变量。需要展示时只在专用目录显式配置 `maneki-token-path.txt`，只供后续新一轮普通答复展示。
+
+[首晚和日用工单](https://github.com/destinyTaoTao/evernook/issues/286)只记录数量、问题类型和另写的合成例子。不要上传真实对话、截图、账本或凭证。[64 个合成会话的真实模型对照](https://github.com/destinyTaoTao/evernook/issues/329#issuecomment-8091143524)只检验预置事实的读取。
+
+### 在新目录准备日用环境
+
+在校验并完整解压后的新版终端包根目录运行。安装器会拒绝已有目录。
+
+~~~powershell
+$trial = Join-Path $env:LOCALAPPDATA 'EverNook-Local/Trial-0.5.1-14d'
+python -I -B -X utf8 install.py --target $trial
+if ($LASTEXITCODE) { throw '独立安装失败' }
+foreach ($name in 'dsh_trial.py','dsh_trial_guard.mjs','trial_daily.py','Open-Daily.cmd') {
+    Copy-Item -LiteralPath (Join-Path $trial "examples/$name") -Destination $trial -ErrorAction Stop
+}
+& "$trial/venv/Scripts/python.exe" -I -B -X utf8 "$trial/dsh_trial.py" setup $trial
+if ($LASTEXITCODE) { throw '初始化失败' }
+~~~
+
+如需云端整理，在新目录单独放置 `models.normal.json`。以下示例仅配置两项 Normal 任务，密钥从环境变量取得，文件里不填密钥。配置缺失时勾选框不可用。此处不配置 dsh 自身的对话模型。
+
+~~~json
+{
+  "providers": {
+    "micro": {"remote": {"base_url": "https://api.deepseek.com", "model": "deepseek-flash", "remote": true, "key_env": "DEEPSEEK_API_KEY", "timeout": 90, "json_mode": true, "thinking": false}},
+    "dream": {"remote": {"base_url": "https://api.deepseek.com", "model": "deepseek-flash", "remote": true, "key_env": "DEEPSEEK_API_KEY", "timeout": 90, "json_mode": true, "thinking": false}}
+  },
+  "remote_tasks": ["micro", "dream"]
+}
 ~~~
 
 ## 单独运行服务或升级试用环境

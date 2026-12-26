@@ -1807,3 +1807,34 @@ class TrialLauncherTests(TestCase):
             self.assertIn("micro/NORMAL=远端", output.getvalue())
             self.assertNotIn("micro/PRIVATE", output.getvalue())
             self.assertNotIn("synthetic-test-value", output.getvalue())
+
+    def test_daily_session_selects_only_explicit_normal_tasks_and_basic_ignores_both_files(self):
+        command = self.launcher["service_command"]
+        default = self.root / "models.json"
+        default.write_text("{", encoding="utf-8")
+        config = self.root / "models.normal.json"
+        self.assertNotIn("--models", command(self.root, 18766, processing="off"))
+        with self.assertRaises(MemoryFailure):
+            command(self.root, 18766, processing="normal")
+        remote = {"base_url": "https://example.invalid", "model": "example", "remote": True,
+                  "key_env": "TRIAL_MODEL_KEY"}
+        settings = {"providers": {task: {"remote": remote} for task in ("micro", "dream")},
+                    "remote_tasks": ["micro", "dream"]}
+        config.write_text(json.dumps(settings), encoding="utf-8")
+        with patch.dict(os.environ, TRIAL_MODEL_KEY="synthetic-key"), contextlib.redirect_stdout(StringIO()) as output:
+            selected = command(self.root, 18766, processing="normal")
+            self.assertEqual(selected[-2:], ["--models", str(config)])
+            self.assertIn("micro/NORMAL", output.getvalue())
+            self.assertIn("dream/NORMAL", output.getvalue())
+            self.assertNotIn("PRIVATE", output.getvalue())
+            self.assertNotIn("synthetic-key", output.getvalue())
+            self.assertNotIn("--models", command(self.root, 18766, processing="off"))
+            settings["providers"]["micro"]["local"] = {"base_url": "http://127.0.0.1:11434/v1", "model": "local"}
+            config.write_text(json.dumps(settings), encoding="utf-8")
+            with self.assertRaises(MemoryFailure):
+                command(self.root, 18766, processing="normal")
+            del settings["providers"]["micro"]["local"]
+            settings["remote_tasks"].remove("dream")
+            config.write_text(json.dumps(settings), encoding="utf-8")
+            with self.assertRaises(MemoryFailure):
+                command(self.root, 18766, processing="normal")

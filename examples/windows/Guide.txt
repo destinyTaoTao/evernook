@@ -9,6 +9,9 @@ EverNook 忆栖    Windows 本机试用
 如已有同名目录，安装会停止。需要另外安装时，在解压目录运行
 python -I -B -X utf8 install.py --target "D:\EverNook-New"
 
+准备 14 天 dsh 试用时，请查看 docs/trial.md 中的“14 天日用核对”。
+专用目录内双击 Open-Daily.cmd。后台云端整理需在启动 Web 时单独确认。
+
 写下第一条记忆
 
 1. 在启动窗口输入 1 并回车，写一条手记。只输入可按 Normal 处理的文字。
