@@ -122,6 +122,10 @@ def _originals(ledger: Ledger, *, hide: bool) -> None:
     with ledger.transaction() as db:
         if hide:
             rows = [query(db, 1, "evidence_detail", id=text)]
+            partner = ledger.turn_partner(db, text)
+            if partner:
+                rows.append(query(db, 1, "evidence_detail", id=partner))
+                print("第一条是指定原话，第二条是同轮问答的另一条。")
         else:
             page = query(db, 1, "evidence", search=text, limit=10)
             rows = page["items"]
@@ -130,9 +134,17 @@ def _originals(ledger: Ledger, *, hide: bool) -> None:
         when = datetime.fromisoformat(row["occurred_at"]).astimezone().strftime("%Y-%m-%d %H:%M")
         print(row["id"], Privacy(row["privacy"]).name, row["entry"], row["role"], when)
         print(terminal_value(row["text"]))
-    if hide and input("隐藏此原话及引用它的记忆，保留原始记录。输入 hide 确认 > ").strip() == "hide":
-        ledger.hide(rows[0]["id"])
-        print("已隐藏。外部已经读取的副本不受影响。")
+    if not hide:
+        return
+    print("隐藏会同时停用引用该原话的记忆，保留原始记录。外部已经读取的副本不受影响。")
+    option = "，hide-turn 隐藏整轮" if len(rows) == 2 else ""
+    action = input(f"hide 仅隐藏指定原话{option}，回车取消 > ").strip()
+    if action == "hide":
+        ledger.hide(text)
+        print("已隐藏指定原话。")
+    elif action == "hide-turn" and len(rows) == 2:
+        ledger.hide_turn(text, rows[1]["id"])
+        print("已隐藏整轮问答。")
 
 
 def _menu(ledger: Ledger, port: int, url: str, open_browser: bool) -> None:

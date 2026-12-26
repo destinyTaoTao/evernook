@@ -310,16 +310,47 @@ class Ledger:
                 raise MemoryFailure("not_found")
             db.execute("INSERT OR IGNORE INTO pins VALUES (?)", (evidence,))
 
+    @staticmethod
+    def turn_partner(db: sqlite3.Connection, evidence: str) -> str | None:
+        """Match capture.turn's exact source names, never adjacent messages."""
+        row = db.execute("""SELECT entry,session,branch,source,role,privacy FROM evidence e
+            WHERE id=? AND hidden=0 AND privacy<2 AND NOT EXISTS
+            (SELECT 1 FROM approval_intents WHERE evidence=e.id)""", (identifier(evidence),)).fetchone()
+        if row is None:
+            return None
+        match = re.fullmatch(r"(turn\.[a-f0-9]{64}\.)(user|assistant)", row["source"])
+        if not match or match[2] != row["role"]:
+            return None
+        role = "user" if row["role"] == "assistant" else "assistant"
+        other = db.execute("""SELECT id FROM evidence e
+            WHERE entry=? AND session=? AND branch=? AND source=? AND role=? AND privacy=? AND hidden=0
+            AND NOT EXISTS (SELECT 1 FROM approval_intents WHERE evidence=e.id)""",
+            (row["entry"], row["session"], row["branch"], match[1] + role, role, row["privacy"])).fetchone()
+        return str(other["id"]) if other else None
+
+    def hide_turn(self, evidence: str, partner: str) -> None:
+        """Only hide the exact pair reviewed by the local owner, or neither."""
+        with self.transaction(write=True) as db:
+            if self.turn_partner(db, evidence) != identifier(partner):
+                raise MemoryFailure("item_unavailable")
+            for key in (evidence, partner):
+                self._suppress(db, key)
+
+    @staticmethod
+    def _suppress(db: sqlite3.Connection, evidence: str) -> None:
+        db.execute("INSERT INTO controls VALUES (?,?,?,?)", (uuid4().hex, "hide", evidence, timestamp()))
+        db.execute("DELETE FROM original_search WHERE id=?", (evidence,))
+        db.execute("UPDATE evidence SET hidden=1 WHERE id=?", (evidence,))
+
     def hide(self, evidence: str, *, purge: bool = False) -> None:
         """Trusted local operation. External copies are governed by their owners."""
         with self.transaction(write=True) as db:
             row = db.execute("SELECT entry,session,branch,source FROM evidence WHERE id=?", (identifier(evidence),)).fetchone()
             if row is None:
                 raise MemoryFailure("not_found")
-            db.execute("INSERT INTO controls VALUES (?,?,?,?)",
-                       (uuid4().hex, "purge" if purge else "hide", evidence, timestamp()))
-            db.execute("DELETE FROM original_search WHERE id=?", (evidence,))
             if purge:
+                db.execute("INSERT INTO controls VALUES (?,?,?,?)", (uuid4().hex, "purge", evidence, timestamp()))
+                db.execute("DELETE FROM original_search WHERE id=?", (evidence,))
                 # Older ledger-only installations may never have opened the derived memory layer.
                 linked_actions = ("UNION SELECT d.item FROM action_facts d JOIN affected a ON d.fact=a.id"
                                   if db.execute("SELECT 1 FROM sqlite_master WHERE name='action_facts'").fetchone()
@@ -351,7 +382,7 @@ class Ledger:
                     if re.fullmatch(r"ann-[0-9a-f]{64}\.usearch", candidate.name):
                         candidate.unlink()
             else:
-                db.execute("UPDATE evidence SET hidden=1 WHERE id=?", (evidence,))
+                self._suppress(db, evidence)
 
     def init_vault(self, passphrase: str) -> None:
         from .vault import initialize

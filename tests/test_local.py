@@ -207,3 +207,39 @@ class LocalTests(TestCase):
         self.assertEqual(output.stdout.count(b"trusted_terminal_required"), 2)
         owner = self.ledger.pair("local-read", {"recall", "private"})
         self.assertIn("XQ-165", str(self.app.context(owner, query="XQ-165", egress=False)))
+
+    def test_confirmed_turn_hides_both_roles_only_in_the_previewed_branch(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+        from evernook import MemoryFailure
+        from evernook.local import _originals
+
+        writer = self.ledger.pair("writer", {"capture"})
+        data = dict(session="work", turn="stable", user="原话 HG-771", assistant="复述 HG-771")
+        ids = self.ledger.capture_turn(writer, **data)["ids"]
+        extra = self.ledger.capture_turn(writer, **data, branch="side", privacy=1)["ids"]
+        other = self.ledger.capture_turn(self.ledger.pair("second", {"capture"}), **data)["ids"]
+
+        def preview(confirmation):
+            output = StringIO()
+            with redirect_stdout(output), patch("sys.stdin.isatty", return_value=True), \
+                    patch("sys.stdout.isatty", return_value=True), \
+                    patch("builtins.input", side_effect=[ids["assistant"], confirmation]):
+                _originals(self.ledger, hide=True)
+            return output.getvalue()
+
+        shown = preview("")
+        self.assertIn("原话 HG-771", shown)
+        self.assertIn("复述 HG-771", shown)
+        self.assertNotIn(extra["user"], shown)
+        with self.assertRaises(MemoryFailure):
+            self.ledger.hide_turn(ids["assistant"], other["user"])
+        self.assertEqual(len(self.app.context(self.reader, query="HG-771")["evidence"]), 4)
+        preview("hide-turn")
+        self.assertFalse(self.ledger.capture_turn(writer, **data)["created"])
+        local = self.ledger.pair("trusted", {"private", "recall"})
+        visible = self.app.context(local, query="HG-771", egress=False)["evidence"]
+        self.assertEqual({row["id"] for row in visible}, {*extra.values(), *other.values()})
+        with self.assertRaises(MemoryFailure):
+            self.ledger.hide_turn(ids["assistant"], ids["user"])
