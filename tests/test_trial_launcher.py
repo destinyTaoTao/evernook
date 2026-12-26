@@ -735,6 +735,80 @@ class TrialLauncherTests(TestCase):
             a.end(20);
 
             const directions = "刚出站了，接下来往哪里走？";
+            const route = user("山岫书会我取消了，现在只去交接画册。", { id: "change" });
+            const chosen = { kind: "fact", fact_key: key, text: "交接画册的地点是星月阁。", sources: ["E1"] };
+            const discarded = { kind: "fact", fact_key: wrong, text: "山岫书会的地点是溪桥厅。", sources: ["E2"] };
+            const places = { memories: [discarded, chosen], evidence: [
+              { source: "E1", role: "user", text: chosen.text }, { source: "E2", role: "user", text: discarded.text },
+            ] };
+            const accept = { kind: "accept" };
+            const policy = handlers.get("tools/post-execute");
+            function placeResult(data, keys, shown = data) {
+              const content = [{ type: "text", text: JSON.stringify(shown, null, 2) }];
+              return { isError: false, content, value: { content, structuredContent: {
+                ...data, ...(keys ? { fact_keys: keys } : {}),
+              } } };
+            }
+            for (const prior of [route, user("我正在去交接画册。只回复收到。")]) {
+              a.restore(prior, injection);
+              start(58, directions);
+              const exec = { name: recall, agent: a.agent, token: Symbol(), arguments: { query: "地点 路线" } };
+              assert.equal(check(recall, a.agent, exec.arguments, exec), undefined);
+              for (const keys of [undefined, [wrong, key]]) {
+                const original = placeResult(places, keys);
+                const decision = await policy(exec, original, async () => accept);
+                assert.deepEqual(decision, { kind: "accept", value: placeResult({
+                  memories: [chosen], evidence: [places.evidence[0]],
+                }, keys && [key]).value });
+                assert(!JSON.stringify(decision).includes("溪桥厅"));
+                assert.deepEqual(original, placeResult(places, keys));
+              }
+              const mixed = placeResult(places, [wrong, key]);
+              const block = { kind: "block", feedback: [] };
+              assert.equal(await policy(exec, mixed, async () => block), block);
+              for (const invalid of [
+                placeResult({ ...places, truncated: true }),
+                placeResult({ ...places, memories: [discarded] }),
+                placeResult({ ...places, memories: [discarded, chosen, chosen] }),
+                placeResult({ ...places, memories: [discarded, { ...chosen, kind: "episode" }] }),
+                placeResult({ ...places, evidence: [{ ...places.evidence[1], pinned: true }] }),
+                placeResult({ ...places, evidence: [{ ...places.evidence[1], text: "后来又改到南门。" }] }),
+                placeResult({ ...places, memories: [discarded, { ...chosen, sources: discarded.sources }] }),
+                placeResult({ ...places, memories: [discarded, { ...chosen, fact_key: wrong }] }),
+                placeResult(places, [wrong]), placeResult(places, undefined, { memories: [discarded] }),
+                { ...mixed, isError: true },
+              ]) assert.equal(await policy(exec, invalid, async () => accept), accept);
+              for (const change of [{ token: Symbol() }, { agent: b.agent }, { signal: aborted.signal },
+                { name: topic }, { arguments: { ...exec.arguments, topic: "出行" } }]) {
+                assert.equal(await policy({ ...exec, ...change }, mixed, async () => accept), accept);
+              }
+              const altered = { kind: "accept", content: [{ type: "text", text: "另一个策略的结果" }] };
+              assert.equal(await policy(exec, mixed, async () => altered), altered);
+              result(exec, { ...mixed, value: (await policy(exec, mixed, async () => accept)).value });
+              assert.equal(check(fact, a.agent, { slot: key }), undefined);
+              blocked(fact, a.agent, { slot: wrong });
+              assert.equal(await policy(exec, mixed, async () => accept), accept);
+              const late = { ...exec, token: Symbol() };
+              assert.equal(check(recall, a.agent, late.arguments, late), undefined);
+              a.claim(58, user("再查两个地点。"));
+              assert.equal(await policy(late, mixed, async () => accept), accept);
+              assert.equal(await policy(exec, mixed, async () => accept), accept);
+              a.end(58);
+            }
+            for (const [prior, question] of [
+              [route, "之前那个地点和现在的都看一下。"],
+              [user("我正去交接画册和山岫书会。"), directions],
+              [user("我正去交接画册。", { source: { kind: "runtime-context" } }), directions],
+              [user("假如我正在去交接画册。"), directions],
+              [user("我正在去交接画册。接下来再看山岫书会。"), directions],
+            ]) {
+              a.restore(prior);
+              start(58, question);
+              const exec = { name: recall, agent: a.agent, token: Symbol(), arguments: { query: "地点" } };
+              assert.equal(check(recall, a.agent, exec.arguments, exec), undefined);
+              assert.equal(await policy(exec, placeResult(places), async () => accept), accept);
+              a.end(58);
+            }
             const transit = user("我正坐地铁。", { id: "en-route" });
             const undecided = user("松林画展和海风论坛的地点我都还没确定先去哪一个。", { id: "two" });
             for (const [prior, question, expected] of [

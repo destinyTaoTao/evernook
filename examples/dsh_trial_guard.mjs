@@ -497,6 +497,53 @@ const quoteMark = /[「」『』“”‘’《》"'`]/u;
 const directionQuestion = /^(?:(?:我)?(?:刚|刚刚|已经)?(?:下车|到站|出站|下飞机|到了站)(?:了)?[，,。]\s*)?(?:接下来|现在|下一步)?(?:我)?(?:应该|该|要)?(?:往哪(?:里|儿|边)?走|怎么走|去哪(?:里|儿)?)[？?]$/u;
 const transitOnly = /^(?:我)?(?:(?:正|正在|在)?(?:坐车|乘车|坐地铁|坐公交车?|坐火车)|(?:还)?在(?:车上|路上))(?:了|呢)?[。.!！]?(?:\s*(?:这条)?只回(?:复)?收到[。.!！]?)?$/u;
 
+function destinationOf(previous) {
+  const text = userText(previous);
+  if (text.length > 160) return;
+  const before = text.replace(/[。.!！]?\s*(?:这条)?只回(?:复)?收到[。.!！]?$/u, "");
+  const trip = /^(?:我(?:正在|正|已经在)|(?:\p{sc=Han}{2,32}我(?:取消了|不去了)[，,]\s*)?(?:我)?现在只)去(\p{sc=Han}{3,32})[。.!！]?$/u.exec(before);
+  if (trip && !/和|与|或|及|先|再|然后|可能|如果|还是|顺便/u.test(trip[1])) return trip[1];
+}
+
+// Keep the original call and local lookup intact. Narrow only a display
+// composed of separate, fully visible, confirmed place statements.
+function focusedPlaces(result, destination) {
+  const receipt = result.value?.structuredContent;
+  const body = plainText(result);
+  if (!body || body !== plainText(result.value) || !Array.isArray(receipt?.memories)
+    || receipt.memories.length < 2 || !Array.isArray(receipt.evidence ?? [])
+    || Object.keys(receipt).some(k => !["memories", "evidence", "topic_index", "fact_keys"].includes(k))) return;
+  const { fact_keys: keys, ...shown } = receipt;
+  try { if (JSON.stringify(JSON.parse(body)) !== JSON.stringify(shown)) return; } catch { return; }
+  const sources = new Map();
+  let target;
+  for (const item of shown.memories) {
+    const name = typeof item?.text === "string" &&
+      /^(\p{sc=Han}{3,32})的(?:地点|地址|位置|集合点)(?:是|为|在|[：:])[^。，；,;！？!?\n]{1,64}[。.]?$/u.exec(item.text)?.[1];
+    if (!name || item.kind !== "fact" || !factKey.test(item.fact_key)
+      || !Array.isArray(item.sources) || !item.sources.length) return;
+    for (const source of item.sources) {
+      if (typeof source !== "string" || !/^E[1-9]\d*$/u.test(source) || sources.has(source)) return;
+      sources.set(source, item);
+    }
+    if (name === destination) {
+      if (target) return;
+      target = item;
+    } else if (item.text.includes(destination) || destination.includes(name) || /^(?:这|那|该|上述|同一)/u.test(name)) return;
+  }
+  const visibleKeys = shown.memories.map(m => m.fact_key);
+  if (!target || new Set(visibleKeys).size !== visibleKeys.length
+    || (keys !== undefined && JSON.stringify(keys) !== JSON.stringify(visibleKeys))) return;
+  for (const e of shown.evidence ?? []) {
+    const item = sources.get(e?.source);
+    if (!item || e.pinned || e.excerpt || e.text !== item.text) return;
+  }
+  const display = { ...shown, memories: [target] };
+  if (display.evidence) display.evidence = display.evidence.filter(e => sources.get(e.source) === target);
+  const content = [{ type: "text", text: JSON.stringify(display, null, 2) }];
+  return { content, structuredContent: keys ? { ...display, fact_keys: [target.fact_key] } : display };
+}
+
 function clarificationContext(previous, message, onlyPrior = false) {
   if (message.id == null) return;
   const before = userText(previous);
@@ -666,16 +713,17 @@ export function apply(ctx) {
     const direct = !current.seenUser && !browsing && !history;
     const numberEvidence = direct && !multiple ? currentNumberEvidence(agent.session, message) : undefined;
     const design = direct && !numberEvidence && independentDesign(text);
-    let clarification, unsavedPrior;
+    let clarification, unsavedPrior, destination;
     if (direct && !multiple && !numberEvidence && !design && (singleReference.test(text) || directionQuestion.test(text))) {
       const prior = agent.session.deriveMessages?.().filter(isUser) ?? [];
       clarification = clarificationContext(prior.at(-1), message, prior.length === 1);
+      if (!clarification && directionQuestion.test(text)) destination = destinationOf(prior.at(-1));
       unsavedPrior = !prior.length && singleReference.test(text);
     }
     restrict(agent, {
       ...request(turn, browsing, multiple), history, numberEvidence, independentDesign: design,
       current: direct && !multiple && currentLookup(text),
-      clarification, unsavedPrior, seenUser: true, messageId: message.id,
+      clarification, unsavedPrior, destination, seenUser: true, messageId: message.id,
     });
   });
   ctx.tools.guard(({ name, agent, callId, arguments: args, signal, toolSet, token }) => {
@@ -699,6 +747,15 @@ export function apply(ctx) {
       state.pending.add(token);
     }
     return undefined;
+  });
+  ctx.on("tools/post-execute", async ({ agent, name, token, arguments: args, signal }, result, next) => {
+    const decision = await next();
+    const state = states.get(agent)?.state;
+    if (name !== recall || !state?.destination || !state.pending.has(token) || args?.topic != null
+      || signal?.aborted || result.isError !== false || decision.kind !== "accept"
+      || "value" in decision || "content" in decision) return decision;
+    const value = focusedPlaces(result, state.destination);
+    return value ? { ...decision, value } : decision;
   });
   ctx.on("tools/result", ({ agent, name, token, arguments: args, signal, callId }, result) => {
     const state = states.get(agent)?.state;
