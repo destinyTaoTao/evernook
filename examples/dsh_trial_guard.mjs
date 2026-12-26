@@ -189,12 +189,18 @@ function historyScope(call, question) {
   // Don't strip it from a field name or infer an operation absent from the request.
   const suffix = terms.at(-1);
   if (terms.length > 1 && suffix.length > 1 && historyMarker.exec(question)?.[0] === suffix + "前") terms.pop();
-  const target = compact(terms.join(" "));
+  let target = compact(terms.join(" "));
   // A substring may name only an attribute shared by several subjects.
   // Require the entire operand between the user's verb and history marker.
   const command = /^(?:请)?(?:帮我)?(?:先)?(?:追溯|查出|查找|查询|查|读取|读|找出|找)\s*/u.exec(question);
   if (!command || target.length < 2) return;
   const operand = compact(question.slice(command[0].length));
+  // Treat an attached key suffix as an operator only if the user named
+  // the entire same field and explicitly requested its key first.
+  const field = /^([^，,。！？!?]+?)(?:的)?事实键(?:[，,。！？!?]|$)/u.exec(operand)?.[1];
+  if (field && field.length >= 2 && (target === field + "事实键" || target === field + "的事实键")) {
+    target = field;
+  }
   if (!operand.startsWith(target)) return;
   const rest = operand.slice(target.length).split(/[，,。！？!?]/u, 1)[0].trim().replace(/^的\s*/u, "");
   if (rest !== "事实键") {
@@ -208,16 +214,18 @@ function historyScope(call, question) {
     deep: args.deep === true, keyOnly: rest === "事实键" };
 }
 
-// A scoped and an unscoped search are not interchangeable. Execute both
-// proposals. Only the server can establish that one topic did not exist.
+// If both calls reached dsh, require the complete batch before using its
+// sole key. Only a server receipt can establish that a topic did not exist.
 function historyPair(state, calls) {
   const history = state.history;
   if (!history || history.started || state.attempted || state.batch || calls.length !== 2
     || explicitTopic.test(history.question) || explicitDepth.test(history.question)
     || calls.some(c => typeof c.id !== "string" || !c.id.trim()) || calls[0].id === calls[1].id) return;
   const [a, b] = calls.map(call => historyScope(call, history.question));
-  if (!a || !b || (a.topic === null) === (b.topic === null) || a.target !== b.target
-    || a.deep !== b.deep || (a.args.budget ?? 16384) !== (b.args.budget ?? 16384)) return;
+  if (!a || !b || a.target !== b.target || (a.args.budget ?? 16384) !== (b.args.budget ?? 16384)) return;
+  const topicPair = (a.topic === null) !== (b.topic === null) && a.deep === b.deep;
+  const keyPair = a.topic === null && b.topic === null && a.keyOnly && b.keyOnly && a.deep !== b.deep;
+  if (!topicPair && !keyPair) return;
   return { history, plans: new Map([[calls[0].id, a], [calls[1].id, b]]) };
 }
 

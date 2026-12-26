@@ -1283,9 +1283,19 @@ class TrialLauncherTests(TestCase):
             const keyPlan = [...thinking, ...keyFirst, ...lookup(2, { ...search, deep: true }), usage, finishCalls(2)];
             begin(keyQuestion);
             assert.deepEqual(await runPlan(keyPlan), [...thinking, ...keyFirst, usage, finishCalls(1)]);
+            const priorSearch = { ...search, query: "钟楼预约截止时间 变更前 原话" };
+            const attachedKey = { ...expanded, query: "钟楼预约截止时间事实键" };
+            for (const suffix of ["事实键", "的事实键"]) {
+              const one = lookup(1, priorSearch);
+              const two = lookup(2, { ...expanded, query: "钟楼预约截止时间" + suffix });
+              assert.deepEqual(await runPlan([...thinking, ...one, ...two, usage, finishCalls(2)]),
+                [...thinking, ...one, usage, finishCalls(1)]);
+            }
             for (const extra of [
               { ...expanded, budget: 8192 }, { ...expanded, topic: "工作项目" },
               { ...expanded, query: "钟楼 预约开始时间" }, { ...expanded, query: "预约截止时间" },
+              { ...attachedKey, query: "钟楼预约事实键" }, { ...attachedKey, query: "钟楼预约截止时间事实键备注" },
+              { ...attachedKey, query: "预约截止时间的事实键" }, { ...attachedKey, budget: 4096 },
             ]) {
               const frames = [...keyFirst, ...lookup(2, extra), usage, done];
               assert.deepEqual(await runPlan(frames), frames);
@@ -1295,6 +1305,8 @@ class TrialLauncherTests(TestCase):
               assert.deepEqual(await runPlan(keyPlan), keyPlan);
             }
             begin(historyQuestion);
+            const missingKeyRequest = [...deepFirst, ...lookup(2, { ...attachedKey, deep: false }), usage, done];
+            assert.deepEqual(await runPlan(missingKeyRequest), missingKeyRequest);
             assert.deepEqual(await runPlan(mixedDepth), [...thinking, ...deepFirst, usage, finishCalls(1)]);
             assert.deepEqual(await runPlan([...deepFirst, ...lookup(2, { ...search, deep: false, budget: 16384 }),
               ...lookup(3, { ...expanded, topic: null }), usage, done]), [...deepFirst, usage, done]);
@@ -1415,7 +1427,7 @@ class TrialLauncherTests(TestCase):
             const found = { fact_keys: [key] };
             async function recover({ question = keyQuestion, a = scoped, b = plain, left = invalid, right = found,
               reverse = false, skip = false, fail = false, abort = false, prior = false, replace = false,
-              changeId = false, changeArgs = false, duplicate = false, expect = false } = {}) {
+              changeId = false, changeArgs = false, duplicate = false, interrupted = false, expect = false } = {}) {
               begin(question);
               // dsh probes permissions before sending the model request. No tool ran.
               assert.equal(guard({ agent, name: recall, arguments: { query: "fixture" } }), undefined);
@@ -1441,7 +1453,7 @@ class TrialLauncherTests(TestCase):
               }
               assert(read(key), "same-step reads remain denied");
               if (replace) handlers.get("agent/inbox/claimed")({ agent, turn, message: currentUser });
-              event("step/end", 3);
+              handlers.get("session/event")(agent.session, { type: "step/end", data: { turn, step: 3, interrupted } });
               if (expect) assert.deepEqual(allowed, []);
               const response = await step();
               assert.equal(calls.length, before + Number(expect));
@@ -1465,6 +1477,20 @@ class TrialLauncherTests(TestCase):
               { b: { ...plain, topic: "工作项目" } }, { b: { query: "钟楼 预约开始时间" } },
               { question: keyQuestion + "只限钟楼主题。" }, { question: keyQuestion + "用深度检索。" },
             ]) await recover(change);
+            // Unfamiliar replay formats can leave both calls intact. The
+            // host must then verify both receipts before reading history.
+            const pair = { a: priorSearch, b: attachedKey, left: found, right: found };
+            await recover({ ...pair, expect: true });
+            await recover({ ...pair, a: attachedKey, b: priorSearch, reverse: true, expect: true });
+            for (const change of [
+              { left: { fact_keys: [laterKey] } }, { right: { ...found, truncated: true } },
+              { left: invalid }, { right: { fact_keys: [key, "invalid"] } },
+              { b: { ...attachedKey, topic: "钟楼" } }, { b: { ...attachedKey, budget: 4096 } },
+              { b: { ...attachedKey, query: "钟楼预约开始时间事实键" } }, { question: historyQuestion },
+              { question: keyQuestion + "请先浅查再深查。" }, { question: keyQuestion + "限于工作项目主题。" },
+              { skip: true }, { fail: true }, { abort: true }, { interrupted: true }, { replace: true },
+              { changeId: true }, { changeArgs: true }, { duplicate: true }, { prior: true },
+            ]) await recover({ ...pair, ...change });
             begin();
             assert.deepEqual(await runPlan(plan), [...thinking, ...first, usage, finishCalls(1)]);
             receipt({ fact_keys: [key], truncated: true });
