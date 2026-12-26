@@ -366,6 +366,12 @@ function isCallText(text, { verified = false, memoryNamespace = false, empty = f
       const args = tag.slice(opening[0].length).trim();
       return !args || args === '<||DSML|| parameter name="server" string="true">evernook</||DSML|| parameter>';
     }
+    // In an authorized history reply a single, argument-free listing can
+    // accompany one known memory operation. Listing pairs were checked above.
+    if (verified && names === memoryTools && calls.length === 2
+      && /^mcp__evernook__list_mcp_resource(?:s|_templates)$/u.test(name)) {
+      return !tag.slice(opening[0].length).trim();
+    }
     if (!(single && verified) && !names.includes(name)
       && !(memoryNamespace && /^mcp__evernook__[A-Za-z0-9_-]+$/u.test(name))) return false;
     const fields = tag.slice(opening[0].length).split("</||DSML|| parameter>");

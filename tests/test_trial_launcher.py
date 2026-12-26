@@ -1514,8 +1514,12 @@ class TrialLauncherTests(TestCase):
             const listing = '<｜｜DSML｜｜ invoke name="mcp__evernook__list_mcp_resources">\n\n</｜｜DSML｜｜ invoke>';
             const templates = listing.replace("resources", "resource_templates");
             const discovery = envelope(listing, templates);
+            const lookupAgain = invoke(recall, "不可信查询").replace('name="slot"', 'name="query"');
+            const mixedDiscovery = envelope(lookupAgain, listing);
             for (const frames of [
               original,
+              responseFrames(["\n", mixedDiscovery]),
+              responseFrames([envelope(templates, invoke(fact, guessedKey))], false),
               responseFrames(["\n\n", discovery]),
               responseFrames([envelope(templates, listing).replaceAll("｜", "|")], false),
               responseFrames([envelope(invoke(fact, key), invoke(fact, "任意参数"))], false),
@@ -1538,6 +1542,14 @@ class TrialLauncherTests(TestCase):
             for (const [label, frames, context, options] of [
               ["ordinary reply", responseFrames(["最初是九点开放。"]), trusted],
               ["missing context for resource pair", responseFrames([discovery])],
+              ["missing context for mixed pair", responseFrames([mixedDiscovery])],
+              ["other service", responseFrames([envelope(lookupAgain, listing.replace("evernook", "other"))]), trusted],
+              ["unscoped discovery", responseFrames([envelope(lookupAgain, listing.replace("mcp__evernook__", ""))]), trusted],
+              ["untrusted discovery argument", responseFrames([envelope(lookupAgain,
+                invoke("mcp__evernook__list_mcp_resources", "another"))]), trusted],
+              ["unknown batched tool", responseFrames([envelope(invoke("other_tool", guessedKey), listing)]), trusted],
+              ["cancelled mixed pair", responseFrames([mixedDiscovery]), trusted, { signal: aborted.signal }],
+              ["mixed example", responseFrames(["示例：", mixedDiscovery]), trusted],
               ["duplicated resource call", responseFrames([envelope(listing, listing)]), trusted],
               ["mixed servers", responseFrames([discovery.replace("evernook", "other")]), trusted],
               ["untrusted arguments", responseFrames([envelope(listing,
