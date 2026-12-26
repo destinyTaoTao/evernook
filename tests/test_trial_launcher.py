@@ -1618,6 +1618,45 @@ class TrialLauncherTests(TestCase):
             }
             await readHistory(history, "请先查出钟楼预约截止时间的事实键，再用 read_fact 读取上一版及原话。只列当时的截止时间和原句。");
             assert.deepEqual(calls.at(-1), { slot: key, previous: true, include_quotes: true });
+
+            // A compact delivery must still come from the single authorized
+            // version and the exact quote. The model's pseudo-call is inert.
+            const question = "请先查出竹林夜游集合点的事实键，再用 read_fact 读取变更前的版本及原话。只给之前的集合点和当时的原句。";
+            const withSource = (text, source) => ({ ...history, text,
+              quotes: [{ ...history.quotes[0], text: source, start: 2, end: 2 + [...source].length }] });
+            const venue = withSource("竹林夜游集合点是西亭 W70。", "原定在西亭 W70。");
+            const number = withSource("巡展物资的交接编号为 X-913。", "交接编号是 X-913。");
+            for (const [item, prompt, value] of [
+              [venue, question, "西亭 W70"],
+              [number, "查巡展物资的交接编号的上一版， 只列当时的交接编号和原话。", "X-913"],
+            ]) {
+              const context = await readHistory(item, prompt);
+              const compact = responseFrames([value + "\n" + JSON.stringify(item.quotes[0].text)]);
+              assert.deepEqual(await stream(original, context), compact);
+              assert.deepEqual(await stream(responseFrames([discovery], false), context), compact);
+              const ordinary = responseFrames(["有一条附加说明。"]);
+              assert.deepEqual(await stream(ordinary, context), ordinary);
+              assert.deepEqual(await stream(original, context, { signal: aborted.signal }), original);
+              const changed = { ...currentUser, content: [{ type: "text", text: "改查别的事项" }] };
+              assert.deepEqual(await stream(original, context, { messages: [changed, context] }), original);
+              assert.deepEqual(await stream(original, context, { messages: [context, currentUser] }), original);
+              assert.deepEqual(await stream(original, { ...context, content: changed.content }), original);
+            }
+            for (const [item, prompt] of [
+              [venue, question.split("。")[0] + "。"], [venue, question.replace("夜游", "导览")],
+              [venue, question.replace("之前的集合点", "之前的签到点")],
+              [{ ...venue, text: "竹林夜游集合点是备选西亭 W70。" }, question],
+              [{ ...venue, text: "竹林夜游集合点是西亭 W70，另待确认。" }, question],
+              [withSource(venue.text, "原定在西亭 W707。"), question],
+              [{ ...venue, quotes: [...venue.quotes, ...number.quotes] }, question],
+              [{ ...venue, quotes: [{ ...venue.quotes[0], role: "assistant" }] }, question],
+            ]) {
+              const context = await readHistory(item, prompt);
+              const fallback = [item.text, ...item.quotes.map(q => JSON.stringify(q.text))];
+              const output = await stream(original, context);
+              const answer = output.find(frame => frame.type === "block-end").block.text;
+              for (const part of fallback) assert(answer.includes(part), prompt + " " + answer);
+            }
         """
         result = subprocess.run(["node", "--input-type=module", "-", guard.as_uri()], input=probe,
                                 capture_output=True, encoding="utf-8", timeout=10)

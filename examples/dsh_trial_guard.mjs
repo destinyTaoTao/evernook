@@ -121,7 +121,7 @@ function matchesCurrent(parts, receipt) {
 
 const unconfirmedFormat = /^(?:没(?:有)?确认的就说|(?:若|如)无确认(?:的)?(?:就说|请说|则说))未确认$/u;
 
-function currentAnswer(lookup, item) {
+function shortAnswer(lookup, item) {
   const [subject, field] = lookup.parts;
   // Require a whole affirmative statement about the exact subject and field.
   // The looser ordered match remains sufficient to stop searching, not to answer.
@@ -387,7 +387,26 @@ function isCallText(text, { verified = false, memoryNamespace = false, empty = f
   });
 }
 
-function historyAnswer(args, history) {
+function requestedHistoryValue(question, history) {
+  const [first, ...tail] = question.split(/[，,。！？!?]/u).map(s => s.trim()).filter(Boolean);
+  const field = /^只(?:给出?|列出?|返回)(?:(?:之前|原先|当时)的)?(\p{sc=Han}{2,16})[和与及](?:当时的?)?(?:原话|原句|原文|引文)$/u
+    .exec(tail.at(-1) ?? "")?.[1];
+  if (!field || history.quotes.length !== 1) return;
+  const target = /^(?:请)?(?:帮我)?(?:先)?(?:追溯|查出|查找|查询|查|读取|读|找出|找)\s*(\p{sc=Han}{2,50}?)(?:的)?(?:事实键|上一版|旧版)(?:[和与及]原[话句文])?$/u
+    .exec(first)?.[1];
+  if (!target?.endsWith(field)) return;
+  const subject = target.slice(0, -field.length).replace(/的$/u, "");
+  const value = shortAnswer({ parts: [subject, field], formatting: [] }, history)?.answer;
+  const [quote] = history.quotes;
+  if (!value || quote.role !== "user" || quote.end - quote.start !== [...quote.text].length) return;
+  // The value is already restricted to a short location/identifier. Do not
+  // shorten a different code merely because it contains the requested one.
+  const start = quote.text.indexOf(value);
+  if (start < 0 || /[A-Za-z0-9_-]/u.test(quote.text.charAt(start - 1) + quote.text.charAt(start + value.length))) return;
+  return value + "\n" + JSON.stringify(quote.text);
+}
+
+function historyAnswer(args, history, question) {
   // Only the MCP projection of the host's completed read can supply an
   // answer. Never parse rendered Markdown, user messages or model text.
   if (!args.previous || !args.include_quotes || history?.slot !== args.slot
@@ -400,7 +419,8 @@ function historyAnswer(args, history) {
     && ["user", "assistant", "tool"].includes(quote.role) && usable(quote.text)
     && Number.isSafeInteger(quote.start) && quote.start >= 0
     && Number.isSafeInteger(quote.end) && quote.end > quote.start)) return;
-  return ["旧版：" + history.text, ...history.quotes.map(quote => "原话：" + JSON.stringify(quote.text))].join("\n");
+  return requestedHistoryValue(question, history)
+    ?? ["旧版：" + history.text, ...history.quotes.map(quote => "原话：" + JSON.stringify(quote.text))].join("\n");
 }
 
 function plainText(message) {
@@ -829,7 +849,7 @@ export function apply(ctx) {
       state.stopped = true;
       const body = plainText(result);
       if (!hadOtherResult && typeof callId === "string" && callId.trim() && body?.includes(receipt.current_item.text)) {
-        const reply = currentAnswer(state.current, receipt.current_item);
+        const reply = shortAnswer(state.current, receipt.current_item);
         if (reply) state.currentReply = { callId, body, ...reply };
       }
     }
@@ -871,8 +891,9 @@ export function apply(ctx) {
         role: "user", id: randomUUID(), source: { kind: "evernook-history", form: "recall", callId: id },
         content: read.result.content,
       };
-      const answer = historyAnswer(args, read.result.value?.structuredContent?.history);
-      if (answer) state.history.reply = { contextId: context.id, callId: id, answer };
+      const answer = historyAnswer(args, read.result.value?.structuredContent?.history, state.history.question);
+      const body = plainText(context);
+      if (answer && body) state.history.reply = { contextId: context.id, callId: id, body, answer };
       return { ...decision, messages: [...decision.messages, context] };
     } finally {
       state.hostTools?.dispose();
@@ -917,9 +938,19 @@ export function apply(ctx) {
     }
     if (!options.tools?.length && !state.pending.size) {
       const reply = state.history?.reply;
-      if (reply && options.messages?.some(message => message.id === reply.contextId && message.role === "user"
-        && message.source?.kind === "evernook-history" && message.source.callId === reply.callId)) {
-        return filterAnswer(next(), active, text => isCallText(text, { verified: true }) ? reply.answer : undefined, true);
+      if (reply && Array.isArray(options.messages)) {
+        const current = () => {
+          const index = options.messages.findLastIndex(isUser);
+          const user = options.messages[index];
+          return active() && state.messageId != null && state.history?.reply === reply
+            && user?.id === state.messageId && userText(user) === state.history.question
+            && options.messages.slice(index + 1).some(message => message.id === reply.contextId && message.role === "user"
+              && message.source?.kind === "evernook-history" && message.source.callId === reply.callId
+              && plainText(message) === reply.body);
+        };
+        if (current()) {
+          return filterAnswer(next(), current, text => isCallText(text, { verified: true }) ? reply.answer : undefined, true);
+        }
       }
       const currentReply = state.currentReply;
       if (state.stopped && currentReply) {
