@@ -128,6 +128,7 @@ def _revise(ledger: Ledger, key: str, action: str, text: str, quote: str | None)
         proposal = ledger._fingerprint(db, ["desktop.fact", key, action, text])[:16].hex()
         if quote is None and db.execute("SELECT 1 FROM memories WHERE id=?", (proposal,)).fetchone():
             return _replay(db, proposal)
+        expires_at = None
         if action == "assert":
             source = _original(db, key)
             if source["role"] != "user":
@@ -151,10 +152,12 @@ def _revise(ledger: Ledger, key: str, action: str, text: str, quote: str | None)
             if fact["kind"] != "fact" or not fact["current"]:
                 raise MemoryFailure("item_unavailable")
             slot, target = fact["slot"], key
+            # The owner form edits the wording, with no option to extend a deadline.
+            expires_at = fact["expires_at"]
             topic = db.execute("SELECT topic FROM memory_topics WHERE memory=?", (key,)).fetchone()[0]
             origin, _, _ = ledger._capture(db, None, "@review", Event("facts", proposal, "user", text), idle=None)
             ref = EvidenceRef(origin, 0, len(text), text)
-        draft = Draft("fact", slot, text, (ref,), action=action, target=target, topic=topic)
+        draft = Draft("fact", slot, text, (ref,), action=action, target=target, topic=topic, expires_at=expires_at)
         memory._propose(db, draft, draft_id=proposal)
         return {"id": proposal, "state": "pending", "created": True}
 

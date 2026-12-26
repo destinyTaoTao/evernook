@@ -29,6 +29,22 @@ class DesktopSpanTests(TestCase):
     def decide(self, proposal, accept=True):
         return review_command(self.ledger, {"op": "decide", "id": proposal["id"], "accept": accept})
 
+    def test_revising_a_temporary_fact_does_not_extend_its_lifetime(self):
+        text = "本期展会在西门取票。"
+        evidence = self.source(text)
+        memory = Memory(self.ledger)
+        expiry = "2099-03-01T00:00:00.000000+00:00"
+        key = memory.propose(Draft("fact", "tickets", text, (EvidenceRef(evidence, 0, len(text), text),),
+                                   expires_at=expiry))
+        memory.owner_decide(key, accept=True)
+        for action, location in (("correct", "东门"), ("change", "南门")):
+            proposal = self.propose(key, f"本期展会在{location}取票。", action=action)
+            self.assertEqual(self.inspect(proposal)["expires_at"], expiry)
+            self.decide(proposal)
+            key = proposal["id"]
+            self.assertEqual(memory.fact(self.reader, "tickets")["id"], key)
+            self.assertIsNone(memory.fact(self.reader, "tickets", valid_at=expiry))
+
     def test_long_message_supports_independent_facts_and_precise_quote_readback(self):
         app = Application(self.ledger)
         first, last = "合成展会批号 ABC-188。", "民乐厅储物柜编号 XYZ-500。"
