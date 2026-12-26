@@ -13,7 +13,7 @@ import time
 from evernook import Ledger, MemoryFailure, Privacy
 from evernook.dsh_sync import sync_session
 from evernook.platform.paths import provision_private_directory, verify_private_directory
-from evernook.platform.trial import web_running
+from evernook.platform.trial import normal_following, web_running
 from evernook.providers import ModelRouter
 from evernook.service import Client
 
@@ -179,12 +179,16 @@ def capture(root: Path, port: int) -> None:
     client = Client(port, token.read_text(encoding="ascii").strip())
     client.call("capture.receipt", session="trial-readiness", source="check")
     print(f"正在跟读 {path.parent.name} ({tier})。Ctrl+C 停止；重启时选择原会话和原级别即可补读。", flush=True)
-    maneki_file = maneki_token_file(root) if tier == "normal" else None
-    if maneki_file:
-        print("已启用 Maneki 展示。仅尝试展示接下来新一轮的普通模型答复。", flush=True)
-        sync_session(client, path, Privacy.NORMAL, follow=True, maneki_token_file=maneki_file)
-    else:
-        sync_session(client, path, Privacy[tier.upper()], follow=True)
+    if tier == "private":
+        sync_session(client, path, Privacy.PRIVATE, follow=True)
+        return
+    with normal_following(root, port):
+        maneki_file = maneki_token_file(root)
+        if maneki_file:
+            print("已启用 Maneki 展示。仅尝试展示接下来新一轮的普通模型答复。", flush=True)
+            sync_session(client, path, Privacy.NORMAL, follow=True, maneki_token_file=maneki_file)
+        else:
+            sync_session(client, path, Privacy.NORMAL, follow=True)
 
 
 if __name__ == "__main__":

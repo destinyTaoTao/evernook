@@ -240,7 +240,7 @@ with web_running(root, 19001, 'normal'):
         panel = object.__new__(self.daily.Panel)
         panel.root = self.home
         panel.starting_until = 0
-        panel.web, panel.normal, panel.option = Mock(), Mock(), Mock()
+        panel.web, panel.follow, panel.normal, panel.option = Mock(), Mock(), Mock(), Mock()
         panel.actions = {"chat": Mock()}
         panel.reload = Mock()
         (self.home / "models.normal.json").write_text("{}", encoding="utf-8")
@@ -256,6 +256,43 @@ with web_running(root, 19001, 'normal'):
             self.assertEqual(panel.show_web(), "idle")
             panel.actions["chat"].configure.assert_called_with(state="normal")
         panel.reload.assert_not_called()
+
+    def test_following_is_separate_from_a_verified_web_mode(self):
+        panel = object.__new__(self.daily.Panel)
+        panel.root = self.home
+        panel.follow = Mock()
+        with patch.object(self.daily, "normal_followers", return_value=1):
+            panel.show_followers("normal")
+            self.assertIn("Normal 跟读窗口 1 个", panel.follow.configure.call_args.kwargs["text"])
+            panel.show_followers("idle")
+            self.assertIn("检查服务", panel.follow.configure.call_args.kwargs["text"])
+        with patch.object(self.daily, "normal_followers", return_value=0):
+            panel.show_followers("occupied")
+            self.assertIn("原采集窗口", panel.follow.configure.call_args.kwargs["text"])
+        with patch.object(self.daily, "normal_followers", side_effect=MemoryFailure("unsafe_runtime_path")):
+            panel.show_followers("off")
+            self.assertIn("无法核实", panel.follow.configure.call_args.kwargs["text"])
+
+    def test_follower_can_exit_during_inspection_without_masking_bad_permissions(self):
+        from evernook.platform import trial
+
+        host = self.home / "trial-host"
+        provision_private_directory(host)
+        marker = host / "normal-19001-probe.lock"
+        marker.touch()
+
+        def inspect(directory, *, extra_files=()):
+            if extra_files:
+                if exiting:
+                    marker.unlink()
+                raise MemoryFailure("unsafe_runtime_permissions")
+
+        with patch.object(trial, "verify_private_directory", side_effect=inspect):
+            exiting = False
+            with self.assertRaises(MemoryFailure):
+                trial.normal_followers(self.home, 19001)
+            exiting = True
+            self.assertEqual(trial.normal_followers(self.home, 19001), 0)
 
     def test_confirmation_shows_only_normal_destinations_and_refuses_unusable_config(self):
         route = {"model": "unit", "remote": True, "key_env": "TRIAL_KEY"}

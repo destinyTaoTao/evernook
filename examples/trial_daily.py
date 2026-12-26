@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 from evernook import Ledger, MemoryFailure, Privacy
 from evernook.models import timestamp
 from evernook.platform.paths import external, provision_private_directory, verify_private_directory
-from evernook.platform.trial import web_mode
+from evernook.platform.trial import normal_followers, web_mode
 from evernook.providers import ModelRouter
 from evernook.service import Client
 
@@ -339,8 +339,12 @@ class Panel:
         self.option = ttk.Checkbutton(actions, variable=self.normal)
         self.option.pack(side="right")
         self.starting_until = 0
-        self.web = ttk.Label(frame, font=("Microsoft YaHei UI", 10, "bold"), padding=(0, 8, 0, 0))
-        self.web.pack(anchor="w")
+        runtime = ttk.Frame(frame, padding=(0, 8, 0, 0))
+        runtime.pack(fill="x")
+        self.web = ttk.Label(runtime, font=("Microsoft YaHei UI", 10, "bold"))
+        self.web.pack(side="left")
+        self.follow = ttk.Label(runtime)
+        self.follow.pack(side="right")
         ttk.Label(frame, text="Web 对话会发给 dsh 的模型。采集从所选会话开头同步。结束时先停采集，再停 Web。",
                   padding=(0, 10)).pack(anchor="w")
         body = ttk.Frame(frame)
@@ -418,7 +422,23 @@ class Panel:
                               text="下次启动用云端整理 Normal（可能计费）" if configured else "未配置 models.normal.json")
         if not ready or not configured:
             self.normal.set(False)
+        self.show_followers(mode)
         return mode
+
+    def show_followers(self, mode):
+        verified = mode in ("normal", "off", "configured")
+        try:
+            count = normal_followers(self.root, PORT)
+        except (OSError, MemoryFailure):
+            self.follow.configure(text="无法核实跟读状态", foreground="#885222")
+            return
+        if count:
+            label = f"Normal 跟读窗口 {count} 个" + ("" if verified else "，请检查服务")
+        elif mode in ("occupied", "unknown"):
+            label = "跟读状态请在原采集窗口核对"
+        else:
+            label = "未检测到新版 Normal 跟读"
+        self.follow.configure(text=label, foreground="#185a4f" if verified and count else "#885222")
 
     def poll_web(self):
         try:

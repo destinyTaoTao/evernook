@@ -1822,6 +1822,38 @@ class TrialLauncherTests(TestCase):
             sync.assert_called_once_with(client.return_value, log, Privacy.PRIVATE, follow=True)
             self.assertNotIn("other-session", display.getvalue())
 
+    def test_only_confirmed_normal_followers_are_visible_until_exit(self):
+        from evernook.platform.trial import normal_followers, normal_following
+
+        host = self.root / "trial-host"
+        log = host / "dsh/sessions/project/selected-fixture/session.v4.jsonl"
+        log.parent.mkdir(parents=True)
+        log.touch()
+        (host / "normal-8764-leftover.lock").touch()
+        capture = self.launcher["capture"]
+        counts = []
+
+        def sync(client, path, tier, **kwargs):
+            counts.append(normal_followers(self.root, 8764))
+            self.assertEqual(normal_followers(self.root, 8765), 0)
+            if tier == Privacy.NORMAL:
+                with normal_following(self.root, 8764):
+                    self.assertEqual(normal_followers(self.root, 8764), 2)
+                self.assertFalse(any("selected-fixture" in p.name for p in host.glob("normal-*.lock")))
+                raise KeyboardInterrupt
+
+        with (patch.dict(capture.__globals__, Client=Mock(), sync_session=sync),
+              patch("builtins.input", side_effect=["1", "", "1", "private", "1", "normal"]),
+              contextlib.redirect_stdout(StringIO())):
+            capture(self.root, 8764)
+            self.assertEqual(counts, [])
+            capture(self.root, 8764)
+            with self.assertRaises(KeyboardInterrupt):
+                capture(self.root, 8764)
+        self.assertEqual(counts, [0, 1])
+        self.assertEqual(normal_followers(self.root, 8764), 0)
+        self.assertEqual([p.name for p in host.glob("normal-*.lock")], ["normal-8764-leftover.lock"])
+
     def test_double_click_display_uses_the_local_pointer_with_environment_precedence(self):
         pointer = self.root / "maneki-token-path.txt"
         credential = self.root / "display.json"
