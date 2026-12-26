@@ -55,6 +55,60 @@ class MemoryTests(TestCase):
         self.ledger.hide(original.id)
         self.assertNotIn(current, encode(self.memory.context(self.reader, "RC-735", egress=True, matched_profiles=True)))
 
+    def test_directed_comparison_suppresses_only_replies_repeating_obsolete_or_unsolicited_codes(self):
+        raw = self.evidence("收据号是 EH-321。")
+        first = self.accept(Draft("fact", "receipt", raw.quote, (raw,)))
+        stale = self.evidence("EH-321", role="assistant")
+        change = self.evidence("收据改用 EH-654。")
+        latest = self.accept(Draft("fact", "receipt", change.quote, (change,), action="change", target=first))
+        current = self.evidence("收据号 EH-654，宽 12cm。", role="assistant")
+        independent = self.evidence("另有入场券号 CC-408。", role="assistant")
+        both = self.evidence("收据号 EH-654 或 EH-321。", role="assistant")
+        for query in ("EH-321 和 EH-654 哪个有效？", "EH-654 还是 ｅｈ－３２１？", "只查 EH-654"):
+            with self.subTest(query=query):
+                pack = self.memory.context(self.reader, query, matched_profiles=True, egress=True, deep=True)
+                self.assertEqual([m["id"] for m in pack["memories"]], [latest])
+                self.assertNotIn("EH-321", encode(pack))
+                self.assertIn(current.id, encode(pack))
+        result = self.memory.context(self.reader, "EH-321 CC-408", matched_profiles=True, egress=True, deep=True)
+        self.assertIn(independent.id, encode(result))
+        self.assertNotIn(stale.id, encode(result))
+        self.assertNotIn(both.id, encode(result))
+        self.assertEqual(self.ledger.read(self.reader, both.id)["text"], both.quote)
+        self.assertIn(stale.id, encode(self.memory.context(self.reader, "EH-321 EH-654", egress=True, deep=True)))
+
+    def test_mixed_lookup_compares_only_codes_visible_on_each_side_of_a_revision(self):
+        raw = self.evidence("编号 KC-450，附件 https://example.org/KK-501")
+        first = self.accept(Draft("fact", "case", raw.quote, (raw,)))
+        change = self.evidence("编号 KC-730，附件 https://example.org/KC-450")
+        latest = self.accept(Draft("fact", "case", change.quote, (change,), action="correct", target=first))
+        echo = self.evidence("KC-450", role="assistant")
+        independent = self.evidence("KK-501", role="assistant")
+        query = "KC-730 KC-450 KK-501"
+        result = self.memory.context(self.reader, query, matched_profiles=True, egress=True, deep=True)
+        self.assertIn(latest, encode(result))
+        self.assertIn(independent.id, encode(result))
+        self.assertNotIn(echo.id, encode(result))
+        self.assertNotIn("KC-450", encode(result))
+        self.assertNotIn("https://", encode(result))
+
+    def test_directed_echoes_cannot_bypass_the_code_or_candidate_limit(self):
+        raw = self.evidence("寄存编号 WL-709。" + "其他说明。" * 40)
+        old = self.accept(Draft("fact", "storage", raw.quote, (raw,)))
+        echo = self.evidence("WL-709", role="assistant")
+        change = self.evidence("取件请用 KT-623。")
+        self.accept(Draft("fact", "storage", change.quote, (change,), action="correct", target=old))
+        many = "WL-709 " + " ".join(f"AA-{i}" for i in range(10, 18))
+        with self.subTest(limit="codes"):
+            result = self.memory.context(self.reader, many, egress=True, matched_profiles=True, deep=True)
+            self.assertNotIn(echo.id, encode(result))
+        other = self.evidence("WL-709")
+        for i in range(33):
+            self.accept(Draft("episode", f"other-{i}", other.quote, (other,)))
+        with self.subTest(limit="candidates"):
+            result = self.memory.context(self.reader, "WL-709", egress=True, matched_profiles=True, deep=True)
+            self.assertEqual([item["id"] for item in result["evidence"]], [other.id])
+
     def test_withdrawing_latest_fact_does_not_restore_a_cross_turn_echo_of_an_old_code(self):
         raw = self.evidence("书架入库单号为 SH-141。")
         first = self.accept(Draft("fact", "shelf", raw.quote, (raw,)))

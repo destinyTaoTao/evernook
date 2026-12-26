@@ -565,9 +565,9 @@ class Memory:
     @staticmethod
     def _lexical_candidates(db: sqlite3.Connection, expression: str, now: str, ceiling: int,
                             exclude_evidence: str | None, current: CurrentLookup, codes: CodeQuery
-                            ) -> tuple[list[sqlite3.Row], list[sqlite3.Row], int, bool]:
+                            ) -> tuple[list[sqlite3.Row], list[sqlite3.Row], int, frozenset[str]]:
         if not expression:
-            return [], [], 0, False
+            return [], [], 0, frozenset()
         params = {"expression": expression, "now": now, "ceiling": ceiling, "exclude": exclude_evidence}
         profiles = []
         if db.execute("""SELECT 1 FROM memories WHERE kind='user' AND state='active' AND privacy<=?
@@ -579,7 +579,8 @@ class Memory:
 
         # The cutoff counts eligible slots, not revisions. A visible former wording
         # can locate a fact, but never supply its value, key or source to the caller.
-        selection = f"""SELECT m.id,m.kind,m.slot,m.seq,m.expires FROM memory_search s
+        columns = "SELECT m.id,m.kind,m.slot,m.seq,m.expires"
+        selection = f""" FROM memory_search s
             CROSS JOIN memories m ON m.id=s.id
             WHERE memory_search MATCH :expression AND m.state='active' AND m.privacy<=:ceiling
             AND m.kind IN ('episode','fact','experience','insight') AND m.valid<=:now
@@ -588,23 +589,23 @@ class Memory:
         seen: set[str] = set()
         memories: list[sqlite3.Row] = []
         order = " ORDER BY rank,m.seq DESC"
-        stale_code = False
+        blocked_echoes = codes.codes.difference(codes.indexed)
         if codes:
             aliases: dict[str, sqlite3.Row] = {}
-            matches = db.execute(selection + " AND code_match(m.body)" + order,
+            matches = db.execute(columns + ",m.body" + selection + " AND code_match(m.body)" + order,
                                  {**params, "expression": codes.expression()})
             for row in matches:
                 head = current(row["kind"], row["slot"])
-                # A visible match can be obsolete even when no live version
-                # can be returned or a retraction prevents alias promotion.
-                if head is None:
-                    stale_code |= row["kind"] == "fact"
-                    continue
-                if head["id"] in seen:
+                # Test each old code even if there is no usable head or
+                # another term has already selected the current version.
+                if (row["kind"] == "fact" and (head is None or head["id"] != row["id"])
+                        and blocked_echoes != codes.codes):
+                    old = codes.codes if codes.single else codes.matched_codes(row["body"])
+                    live = codes.matched_codes(head["body"]) if head is not None else set()
+                    blocked_echoes.update(old - live)
+                if head is None or head["id"] in seen:
                     continue
                 if head["id"] != row["id"]:
-                    if row["kind"] == "fact" and not stale_code:
-                        stale_code = not codes.matches(head["body"])
                     if (row["kind"] == "fact" and len(aliases) < 32 and row["seq"] < head["seq"]
                             and (row["expires"] is None or row["expires"] > now)
                             and not db.execute("""SELECT 1 FROM memories WHERE kind='fact' AND slot=?
@@ -616,15 +617,17 @@ class Memory:
                 seen.add(head["id"])
                 memories.append(head)
                 if len(memories) == 32:
-                    return profiles, memories, len(memories), stale_code
+                    # The unread tail may contain superseded versions. Do not
+                    # treat the cutoff as proof that a reply is current.
+                    return profiles, memories, len(memories), frozenset(codes.codes)
             for key, head in aliases.items():
                 if key not in seen:
                     seen.add(key)
                     memories.append(head)
                     if len(memories) == 32:
-                        return profiles, memories, len(memories), stale_code
+                        return profiles, memories, len(memories), frozenset(blocked_echoes)
         prioritized = len(memories)
-        for row in db.execute(selection + order, params):
+        for row in db.execute(columns + selection + order, params):
             head = current(row["kind"], row["slot"])
             if head is None or head["id"] in seen or row["kind"] != "fact" and head["id"] != row["id"]:
                 continue
@@ -632,7 +635,7 @@ class Memory:
             memories.append(head)
             if len(memories) == 32:
                 break
-        return profiles, memories, prioritized, stale_code
+        return profiles, memories, prioritized, frozenset(blocked_echoes)
 
     @staticmethod
     def _recent_profiles(query: str, hits: Sequence[sqlite3.Row], recent: Sequence[sqlite3.Row],
@@ -716,7 +719,7 @@ class Memory:
             if codes:
                 exact = True
                 db.create_function("code_match", 1, codes.matches, deterministic=True)
-            matching_profiles, matching_memories, prioritized, stale_code = self._lexical_candidates(
+            matching_profiles, matching_memories, prioritized, blocked_echoes = self._lexical_candidates(
                 db, expression, now, ceiling, exclude_evidence, current, codes)
             preface_budget = budget - budget // 3 if exact else budget
             skipped_sources: set[str] = set()
@@ -749,7 +752,7 @@ class Memory:
             raw = None
             if exact and expression:
                 raw = self._original_candidates(db, query, expression, ceiling, exclude_evidence, egress, current, codes,
-                                                directed=matched_profiles, stale_code=stale_code)
+                                                directed=matched_profiles, blocked_echoes=blocked_echoes)
                 priority = [(row, span) for row, span in raw if codes.matches(row["body"], *span)] if codes else raw
                 # With no exact structured match, keep room for the source
                 # itself before considering summaries of similar identifiers.
@@ -905,7 +908,8 @@ class Memory:
     @staticmethod
     def _original_candidates(db: sqlite3.Connection, query: str, expression: str, ceiling: int,
                              exclude: str | None, egress: bool, current: CurrentLookup, codes: CodeQuery, *,
-                             directed: bool, stale_code: bool = False) -> list[tuple[sqlite3.Row, Span]]:
+                             directed: bool, blocked_echoes: frozenset[str] = frozenset(),
+                             ) -> list[tuple[sqlite3.Row, Span]]:
         # Sort IDs, not the full messages. Both budget passes share the same twelve eligible matches.
         selection = """SELECT e.id
             FROM original_search s JOIN evidence e ON e.id=s.id WHERE original_search MATCH ?
@@ -926,10 +930,12 @@ class Memory:
                 # A prior answer can repeat an old lookup indefinitely. Filter before
                 # the candidate cap so repeated answers cannot crowd out the user.
                 if directed and row["role"] == "assistant":
-                    if codes.matches(row["body"], *span):
-                        if stale_code:
-                            continue
-                    elif prior_codes(normalize(row["body"][span[0]:span[1]])):
+                    matched = codes.matched_codes(row["body"], *span)
+                    try:
+                        visible = source_span(row["body"], *span, egress)
+                    except MemoryFailure:
+                        continue
+                    if matched & blocked_echoes or prior_codes(normalize(visible)) - matched:
                         continue
                 seen.add(key)
                 candidates.append((row, span))

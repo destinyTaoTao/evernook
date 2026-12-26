@@ -313,6 +313,7 @@ class CodeQuery:
         self.egress = egress
         self.codes = topic_codes(normalize(redact_for_egress(query) if egress else query))
         self.single = next(iter(self.codes)) if len(self.codes) == 1 else None
+        self.indexed = sorted(self.codes)[:8]
 
     def __bool__(self) -> bool:
         return bool(self.codes)
@@ -321,28 +322,38 @@ class CodeQuery:
         # A long question can contain more terms than the general OR search.
         # Bound this separate lookup, including pathological lists of codes.
         return " OR ".join("(" + " AND ".join(_query_tokens(code)[:12]) + ")"
-                           for code in sorted(self.codes)[:8])
+                           for code in self.indexed)
 
     def matches(self, body: str, start: int = 0, end: int | None = None) -> bool:
         return self.find(body, start, end) is not None
 
     def find(self, body: str, start: int = 0, end: int | None = None) -> tuple[int, int] | None:
         """Locate an uncut match using original offsets, even after NFKC expansion."""
+        return next(self._spans(body, start, end), None)
+
+    def matched_codes(self, body: str, start: int = 0, end: int | None = None) -> set[str]:
+        """Return only requested whole codes visible in the given range."""
+        if self.single:
+            return {self.single} if self.matches(body, start, end) else set()
+        return {normalize(body[lo:hi]) for lo, hi in self._spans(body, start, end)}
+
+    def _spans(self, body: str, start: int, end: int | None) -> Iterator[tuple[int, int]]:
         from .providers import PII
         from .safety import credential_signal
 
         if not self.codes:
-            return None
+            return
         normalized = normalize(body)
         if self.single and self.single not in normalized:
-            return None
+            return
         if self.egress and credential_signal(body):
-            return None
+            return
         # Detect contacts and paths on the full source, never just an excerpt.
         private = iter(PII.finditer(body)) if self.egress else iter(())
         masked = next(private, None)
+        seen: set[str] = set()
         for word, offset in _code_tokens(normalized):
-            if word not in self.codes:
+            if word not in self.codes or word in seen:
                 continue
             left, right = offset, offset + len(word)
             if not body.isascii() and normalize(body[:left]) != normalized[:offset]:
@@ -358,8 +369,10 @@ class CodeQuery:
             while masked and masked.end() < left:
                 masked = next(private, None)
             if not masked or masked.start() > right:
-                return left, right
-        return None
+                yield left, right
+                seen.add(word)
+                if seen == self.codes:
+                    return
 
 
 def prior_codes(normalized: str) -> set[str]:
