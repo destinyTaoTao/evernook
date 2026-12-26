@@ -1039,6 +1039,43 @@ class WorkflowTests(TestCase):
                 self.assertEqual(worker.status()["recent"][0]["rejection_reasons"], {"fact_revision_conflict": 1})
                 self.assertEqual(memory.proposals(self.confirm), [])
 
+    def test_model_revision_cannot_move_a_code_to_a_similarly_named_subject(self):
+        router = ModelRouter({"micro": {"remote": Provider("https://unused.example/v1", "fixture", True)}},
+                             remote_tasks=frozenset({"micro"}))
+        worker = Meditation(self.ledger, router)
+        other, _ = self._approved_fact(worker.memory, "other", "白鹭营地帐篷的领取号是 BL-723。")
+        target, _ = self._approved_fact(worker.memory, "camp", "松林营地帐篷的领取号是 SL-611。")
+        user = "我说错了，松林营地帐篷的领取号从一开始就是 SL-557。"
+        source = self.ledger.capture(self.capture, Event("camp", "fix", "user", user))
+        job = worker.end_session(self.capture, "camp")
+
+        def respond(provider, route, request):
+            payload = json.loads(request["messages"][-1]["content"])
+            slots = {row["id"]: row["slot"] for row in payload["fact_heads"]}
+
+            def revision(key, text, quote, action):
+                return {"kind": "fact", "slot": slots[key], "target": key, "action": action, "text": text,
+                        "sources": [{"id": source, "quote": quote}]}
+
+            drafts = [
+                revision(other, "松林营地帐篷的领取号已改为 SL-557。", "SL-557", "change"),
+                revision(other, "白鹭营地帐篷的领取号是 SL-557。", user, "correct"),
+                revision(target, "白鹭营地帐篷的领取号是 SL-557。", user, "correct"),
+                revision(target, "松林营地帐篷的领取号是 SL-557。", user, "correct"),
+            ]
+            return {"choices": [{"message": {"content": json.dumps({"drafts": drafts})}}]}
+
+        with patch.object(router, "_request", side_effect=respond):
+            self.assertEqual(worker.run_due(job_id=job), "completed")
+        self.assertEqual(worker.status()["recent"][0]["rejection_reasons"], {"fact_revision_conflict": 3})
+        proposal, = worker.memory.proposals(self.confirm)
+        self.assertEqual((proposal["slot"], proposal["action"], proposal["text"]),
+                         ("camp", "correct", "松林营地帐篷的领取号是 SL-557。"))
+        self.assertEqual(worker.memory.fact(self.reader, "camp")["id"], target)
+        worker.memory.owner_decide(proposal["id"], accept=True)
+        self.assertEqual(worker.memory.fact(self.reader, "camp")["id"], proposal["id"])
+        self.assertEqual(worker.memory.fact(self.reader, "other")["id"], other)
+
     def test_model_revision_can_repeat_its_target_in_fact_versions(self):
         from evernook import EvidenceRef
         from evernook.memory import Draft

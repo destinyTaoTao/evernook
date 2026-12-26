@@ -11,7 +11,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from .ledger import Ledger
-from .lexical import draft_codes, quoted_codes
+from .lexical import conflicting_code_subject, draft_codes, quoted_codes
 from .memory import ACTION_KINDS, Draft, MAX_BASIS, Memory
 from .models import EvidenceRef, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
 from .providers import ModelRouter, Provider, SOURCE_WINDOW, source_preview
@@ -365,9 +365,7 @@ class Meditation:
                     partitions[privacy] = "completed"
                 if job["kind"] == "micro":
                     processed_windows.update({row["id"]: (int(row["offset"]), len(row["text"])) for row in page.sources})
-                converted = self._convert(job, privacy, page.sources, output, provider.remote, page.fact_ids,
-                                          page.revision_targets, {row["id"] for row in page.history},
-                                          conversion_rejected)
+                converted = self._convert(job, privacy, page, output, provider.remote, conversion_rejected)
                 drafts.extend((draft, merge, page.basis, privacy) for draft, merge in converted)
         except MemoryFailure as failure:
             with self.ledger.transaction(write=True) as db:
@@ -622,10 +620,12 @@ class Meditation:
                                       (job["cutoff"], int(privacy), earliest))]
 
     @staticmethod
-    def _convert(job: sqlite3.Row, privacy: Privacy, rows: list[dict[str, str]],
-                 output: list[dict[str, Any]], remote: bool, fact_ids: set[str],
-                 revision_targets: set[str], history_ids: set[str],
+    def _convert(job: sqlite3.Row, privacy: Privacy, page: _PreparedPage,
+                 output: list[dict[str, Any]], remote: bool,
                  rejected: Counter[str]) -> list[tuple[Draft, consolidation.Merge | None]]:
+        rows, fact_ids, revision_targets = page.sources, page.fact_ids, page.revision_targets
+        history_ids = {row["id"] for row in page.history}
+        heads = {row["id"]: row["text"] for row in page.facts}
         source = {row["id"]: row for row in rows}
         result = []
         slots = set()
@@ -652,10 +652,10 @@ class Meditation:
                     merge = consolidation.Merge(tuple(parents), item["merge_subject"])
                 slot = identifier(item["slot"])
                 if kind == "episode":
-                    page = rows[0]["id"]
+                    page_id = rows[0]["id"]
                     if rows[0].get("offset", "0") != "0":
-                        page += "@" + rows[0]["offset"]
-                    slot = _key("session", job["id"], str(privacy), page)
+                        page_id += "@" + rows[0]["offset"]
+                    slot = _key("session", job["id"], str(privacy), page_id)
                 elif kind in {"active", "care", "insight"}:
                     slot = f"{privacy.name.lower()}:{slot}"
                 if (kind, slot) in slots or slot == "owner":
@@ -673,9 +673,11 @@ class Meditation:
                     refs.append(EvidenceRef(row["id"], offset + start, offset + end, original[start:end]))
                 action, target = item.get("action", "assert"), item.get("target")
                 revision = kind == "fact" and action in FACT_REVISIONS
+                body = bounded_text(item["text"], 4096)
                 if revision:
                     if (not isinstance(target, str) or target not in revision_targets
-                            or target not in fact_ids and action not in ("change", "correct")):
+                            or target not in fact_ids and action not in ("change", "correct")
+                            or conflicting_code_subject(heads[target], [body, *(r.quote for r in refs)])):
                         raise MemoryFailure("fact_revision_conflict")
                 versions = item.get("fact_versions", [])
                 if not isinstance(versions, list) or len(versions) > 12:
@@ -686,7 +688,6 @@ class Meditation:
                     versions = []
                 if any(not isinstance(version, str) or version not in fact_ids for version in versions):
                     raise MemoryFailure("invalid_fact_dependency")
-                body = bounded_text(item["text"], 4096)
                 missing = draft_codes(body)
                 if missing:
                     for citation in refs:

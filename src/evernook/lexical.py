@@ -315,6 +315,35 @@ def quoted_codes(text: str, start: int, end: int) -> set[str]:
             if len(left) <= pos and pos + len(word) <= len(left) + len(quote)}
 
 
+def _named_field(text: str) -> tuple[str, str] | None:
+    """A single explicit Chinese subject and field, never a bare correction."""
+    fields = []
+    for run in _HAN_RUN.findall(text):
+        subject, _, field = run.partition("的")
+        if (4 <= len(subject) <= 24 and len(field) >= 2 and "的" not in field
+                and not subject.startswith(("这", "那", "该", "本次", "同一", "上述", "刚才"))
+                and not re.search(r"和|与|及|或者|还是|分别|还有", subject)):
+            fields.append((subject, field[:2]))
+    return fields[0] if len(fields) == 1 else None
+
+
+def conflicting_code_subject(head: str, statements: Sequence[str]) -> bool:
+    """Reject a rival with a common noun and field, not an implicit or shortened reference."""
+    current = _named_field(head)
+    if not current or not prior_codes(normalize(head)):
+        return False
+    name, field = current
+    for text in statements:
+        candidate = _named_field(text)
+        if not candidate or candidate[1] != field or not prior_codes(normalize(text)):
+            continue
+        other = candidate[0]
+        if (other[-2:] == name[-2:] and other[:2] not in name and name[:2] not in other
+                and name not in text and other not in head):
+            return True
+    return False
+
+
 _FACT_CODE = re.compile(r"(?<![a-z0-9_-])[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*(?![a-z0-9_-])")
 _FACT_NAME = re.compile(r"(?<![A-Za-z0-9_-])[A-Z][a-z]{2,31}(?:[ \t]+[A-Z][a-z]{2,31})+(?![A-Za-z0-9_-])")
 _SUBJECT_BOUNDARY = ("的", "由", "位于", "每", "改", "换", "迁")
