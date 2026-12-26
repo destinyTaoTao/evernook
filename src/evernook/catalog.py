@@ -9,6 +9,7 @@ from typing import Any
 
 from . import topics
 from .citations import CONTROLS, LITERAL, PRIOR_JOIN, SOURCE_VISIBLE, catalog_supports
+from .ledger import Ledger
 from .memory import ACTION_KINDS, KINDS, USER_CONFLICT, Memory, _explicit_action
 from .memory import NO_RECEIPTS as NO_RECEIPTS
 from .models import MemoryFailure, bounded_text, encode, timestamp
@@ -249,6 +250,7 @@ def _catalog_ctes(db: sqlite3.Connection, *, inclusion: str = "1") -> str:
     db.execute("PRAGMA main.cache_size=-8192")
     db.create_function("catalog_explicit_action", 1, _explicit_action, deterministic=True)
     db.create_function("catalog_supports", 4, catalog_supports, deterministic=True)
+    db.create_function("catalog_turn_partner", 2, Ledger.turn_partner_source, deterministic=True)
     deps = ("SELECT item,fact FROM action_facts" if
             db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='action_facts'").fetchone()
             else _LEGACY_DEPENDENCIES)
@@ -278,10 +280,12 @@ def _catalog_ctes(db: sqlite3.Connection, *, inclusion: str = "1") -> str:
       deps AS ({deps}),
       restricted AS (
         SELECT DISTINCT r.evidence FROM memories m CROSS JOIN refs r ON r.memory=m.id
-        WHERE m.privacy<=?1 AND {CONTROLS} AND EXISTS (
+        WHERE m.privacy<=?1 AND {CONTROLS} AND (EXISTS (
             SELECT 1 FROM refs linked JOIN memories s ON s.id=linked.memory
             WHERE linked.evidence=r.evidence AND s.kind IN ('episode','experience','insight')
               AND s.state='active' AND s.privacy<=?1)
+          OR EXISTS (SELECT 1 FROM evidence u WHERE u.id=r.evidence AND u.role='user'
+                     AND u.privacy<=?1 AND u.source GLOB 'turn.*.user'))
           AND (({live}) IS NOT TRUE OR (m.kind IN ('fact','user') AND m.base IS NOT NULL
             AND NOT ({exact_revision})))),
       controls AS (
@@ -294,11 +298,18 @@ def _catalog_ctes(db: sqlite3.Connection, *, inclusion: str = "1") -> str:
         WHERE m.privacy<=?1 AND (({CONTROLS}) OR ({LITERAL}))
         GROUP BY r.evidence),
       unsupported AS MATERIALIZED (
-        SELECT r.memory FROM controls c CROSS JOIN refs r ON r.evidence=c.evidence
-        CROSS JOIN memories s ON s.id=r.memory CROSS JOIN evidence e ON e.id=c.evidence
+        SELECT r.memory FROM controls c CROSS JOIN evidence e ON e.id=c.evidence
+        LEFT JOIN evidence a ON e.role='user' AND a.role='assistant' AND a.hidden=0 AND a.privacy=e.privacy
+          AND a.entry=e.entry AND a.session=e.session AND a.branch=e.branch
+          AND a.source=catalog_turn_partner(e.source,e.role)
+          AND NOT EXISTS (SELECT 1 FROM approval_intents WHERE evidence IN (e.id,a.id))
+        CROSS JOIN refs r ON r.evidence IN (c.evidence,a.id)
+        CROSS JOIN memories s ON s.id=r.memory
         WHERE s.kind IN ('episode','experience','insight') AND s.state='active'
-          AND s.privacy<=?1 AND e.privacy<=?1 AND e.hidden=0
-          AND NOT catalog_supports(e.body,c.spans,r.start,r.end))"""
+          AND s.privacy<=?1 AND e.privacy<=?1 AND CASE
+            WHEN e.hidden THEN r.evidence=a.id
+            WHEN r.evidence=a.id THEN NOT catalog_supports(e.body,c.spans,NULL,NULL)
+            ELSE NOT catalog_supports(e.body,c.spans,r.start,r.end) END)"""
 
 
 _ACTION_VISIBLE = """(m.kind NOT IN ('active','care') OR (

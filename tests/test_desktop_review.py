@@ -3,11 +3,15 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 from evernook import Event, EvidenceRef, Ledger, MemoryFailure, Privacy
+from evernook.catalog import query
 from evernook.desktop_review import review_command
 from evernook.memory import Draft, Memory
 from evernook.models import encode
+from evernook.providers import ModelRouter, Provider
+from evernook.service import Application
 
 
 class DesktopReviewTests(TestCase):
@@ -96,6 +100,65 @@ class DesktopReviewTests(TestCase):
         with self.assertRaisesRegex(MemoryFailure, "proposal_revision_conflict"):
             self.run_op("decide", id=pending, accept=True)
         self.assertEqual(self.page("current")["total"], 0)
+
+    def test_corrected_turn_retires_assistant_only_summaries_and_dream_background(self):
+        provider = Provider("http://127.0.0.1:19111", "synthetic")
+        router = ModelRouter({task: {"local": provider} for task in ("micro", "dream")})
+        app = Application(self.ledger, router)
+        text, reply = "青藤展入场码为 GT-821。", "收到，青藤展入场码 GT-821。"
+        ids = self.ledger.capture_turn(self.writer, session="s", turn="one", user=text, assistant=reply)["ids"]
+        proposal = {"kind": "fact", "slot": "admission", "text": text,
+                    "sources": [{"id": ids["user"], "quote": text}]}
+        echo = {"kind": "episode", "slot": "echo", "text": "确认了青藤展入场码 GT-821。",
+                "sources": [{"id": ids["assistant"], "quote": reply}]}
+        with patch.object(router, "summarize", return_value=[proposal, echo]):
+            self.assertEqual(app.meditation.run_due(), "completed")
+        first, = self.page("pending")["items"]
+        self.run_op("decide", id=first["id"], accept=True)
+        episode, = app.read_topic(self.reader, "共同经历")["items"]
+        corrected = self.propose(first["id"], "青藤展入场码为 GT-812。", "correct")["id"]
+        self.assertIn("GT-821", encode(app.memory_map(self.reader)))
+        self.run_op("decide", id=corrected, accept=True)
+        with patch.object(router, "summarize", return_value=[{**echo, "kind": "insight"}]) as model:
+            self.assertEqual(app.meditation.run_dream()["status"], "completed")
+        # The historical corpus can contain old statements, but they cannot
+        # support a new current summary or be advertised as current background.
+        self.assertNotIn("GT-821", encode(model.call_args.kwargs["background"]))
+        for deep in (False, True):
+            packed = app.context(self.reader, "青藤展入场码", matched_profiles=True, deep=deep)
+            self.assertIn("GT-812", encode(packed))
+            self.assertNotIn("GT-821", encode(packed))
+        self.assertNotIn("GT-821", encode(app.memory_map(self.reader)))
+        self.assertEqual(app.read_topic(self.reader, "共同经历", memory_id=episode["id"])["quotes"], [])
+        with self.ledger.transaction() as db:
+            self.assertEqual(query(db, 0, "memory_detail", id=episode["id"])["state"], "historical")
+            previous = query(db, 0, "memories", state="historical")["items"]
+            self.assertEqual({row["kind"] for row in previous}, {"episode", "insight", "fact"})
+            self.assertEqual(query(db, 0, "graph", state="current")["total_memories"], 1)
+
+    def test_retiring_an_echo_does_not_cross_branches_or_privacy_partitions(self):
+        text, reply = "调度室在甲楼。", "记下调度室在甲楼。"
+        records = []
+        for index, (branch, privacy) in enumerate((("main", 0), ("side", 0), ("hidden", 1))):
+            ids = self.ledger.capture_turn(self.writer, session="s", turn="one", branch=branch, privacy=privacy,
+                                           user=text, assistant=reply)["ids"]
+            fact = self.memory.propose(Draft("fact", f"f-{index}", text, (EvidenceRef(ids["user"], 0, len(text), text),)))
+            self.memory.owner_decide(fact, accept=True)
+            ref = EvidenceRef(ids["assistant"], 0, len(reply), reply)
+            summary = self.memory.propose(Draft("episode", f"e-{index}", reply, (ref,)))
+            self.memory.owner_decide(summary, accept=True)
+            records.append((ids, fact, summary))
+        ids, first, original = records[0]
+        revised = self.propose(first, "调度室改到乙楼。", "change")
+        self.run_op("decide", id=revised["id"], accept=True)
+        self.run_op("withdraw", id=ids["user"], partner=None)
+        local = self.ledger.pair("local", {"recall", "private"})
+        for ceiling, expected in ((0, {records[1][2]}), (1, {records[1][2], records[2][2]})):
+            with self.ledger.transaction() as db:
+                page = query(db, ceiling, "memories", state="current", kind="episode")
+                self.assertEqual({r["id"] for r in page["items"]}, expected)
+            result = self.memory.context(local, "调度室", egress=not ceiling, vector_ids=[original])
+            self.assertEqual({m["id"] for m in result["memories"] if m["kind"] == "episode"}, expected)
 
     def test_large_sources_do_not_overflow_the_pipe_or_silently_clip_owner_review(self):
         text = "A" * 65536

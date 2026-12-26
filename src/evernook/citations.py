@@ -6,6 +6,7 @@ import re
 import sqlite3
 from typing import NamedTuple
 
+from .ledger import Ledger
 from .lexical import CodeQuery, normalize, prior_codes, query_grams, topic_codes
 
 CurrentLookup = Callable[[str, str], sqlite3.Row | None]
@@ -170,16 +171,31 @@ def _spans(text: str, citations: Iterable[Citation]) -> list[Span] | None:
     return result
 
 
-def catalog_supports(text: str, citations: str, start: int, end: int) -> bool:
+def catalog_supports(text: str, citations: str, start: int | None, end: int | None) -> bool:
     """Set queries supply all controlling spans together. No per-row SQL in the callback."""
     spans = _spans(text, (Citation(*fields) for fields in json.loads(citations)))
-    return spans is None or any(a <= start and end <= b for a, b in spans)
+    # A reply has no offsets into the user's wording. It needs unrestricted support.
+    return spans is None or (start is not None and end is not None and any(a <= start and end <= b for a, b in spans))
+
+
+def _restricted_answer(db: sqlite3.Connection, evidence: str, current: CurrentLookup, ceiling: int,
+                       retiring: tuple[str, ...] = ()) -> bool:
+    user = Ledger.turn_partner(db, evidence, include_hidden=True)
+    if user is None:
+        return False
+    control = db.execute(f"""SELECT e.hidden FROM evidence e JOIN refs r ON e.id=r.evidence
+        JOIN memories m ON m.id=r.memory WHERE e.id=? AND e.role='user' AND m.privacy<=? AND {CONTROLS} LIMIT 1""",
+        (user, ceiling)).fetchone()
+    # Never read a hidden partner's body or infer a reply from adjacency.
+    return control is not None and (bool(control["hidden"]) or _available(db, user, current, ceiling, retiring) is not None)
 
 
 def spans_supported(db: sqlite3.Connection, refs: Iterable[tuple[str, int, int]],
                     current: CurrentLookup, ceiling: int, *, retiring: tuple[str, ...] = ()) -> bool:
     """Check stored summaries and proposed merges against the same source intervals."""
     for evidence, start, end in refs:
+        if _restricted_answer(db, evidence, current, ceiling, retiring):
+            return False
         spans = _available(db, evidence, current, ceiling, retiring)
         if spans is not None and not any(a <= start and end <= b for a, b in spans):
             return False
@@ -194,17 +210,8 @@ def summary_supported(db: sqlite3.Connection, key: str, current: CurrentLookup, 
 def original_match(db: sqlite3.Connection, row: sqlite3.Row, query: str, current: CurrentLookup,
                    codes: CodeQuery | None = None) -> Span | None:
     """Choose one contiguous match so raw offsets and whole-source redaction still apply."""
-    if row["role"] == "assistant" and row["source"].startswith("turn."):
-        from .ledger import Ledger
-
-        # A captured answer can repeat an obsolete user value. Never guess
-        # correspondence from adjacency, or read a hidden source's body.
-        user = Ledger.turn_partner(db, row["id"], include_hidden=True)
-        if user and (control := db.execute(f"""SELECT e.hidden FROM evidence e JOIN refs r ON e.id=r.evidence
-            JOIN memories m ON m.id=r.memory WHERE e.id=? AND m.privacy=0 AND {CONTROLS} LIMIT 1""",
-            (user,)).fetchone()):
-            if control["hidden"] or _available(db, user, current) is not None:
-                return None
+    if row["role"] == "assistant" and row["source"].startswith("turn.") and _restricted_answer(db, row["id"], current, 0):
+        return None
     spans = _available(db, row["id"], current)
     if spans is None:
         return 0, len(row["body"])

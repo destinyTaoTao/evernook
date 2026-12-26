@@ -311,21 +311,26 @@ class Ledger:
             db.execute("INSERT OR IGNORE INTO pins VALUES (?)", (evidence,))
 
     @staticmethod
+    def turn_partner_source(source: str, role: str) -> str | None:
+        """Map a capture.turn source to its opposite role, with exact format validation."""
+        match = re.fullmatch(r"(turn\.[a-f0-9]{64}\.)(user|assistant)", source)
+        if not match or match[2] != role:
+            return None
+        return match[1] + ("user" if role == "assistant" else "assistant")
+
+    @staticmethod
     def turn_partner(db: sqlite3.Connection, evidence: str, *, include_hidden: bool = False) -> str | None:
         """Match capture.turn's exact source names, never adjacent messages."""
         row = db.execute("""SELECT entry,session,branch,source,role,privacy FROM evidence e
             WHERE id=? AND hidden=0 AND privacy<2 AND NOT EXISTS
             (SELECT 1 FROM approval_intents WHERE evidence=e.id)""", (identifier(evidence),)).fetchone()
-        if row is None:
-            return None
-        match = re.fullmatch(r"(turn\.[a-f0-9]{64}\.)(user|assistant)", row["source"])
-        if not match or match[2] != row["role"]:
+        if row is None or not (source := Ledger.turn_partner_source(row["source"], row["role"])):
             return None
         role = "user" if row["role"] == "assistant" else "assistant"
         other = db.execute("""SELECT id FROM evidence e
             WHERE entry=? AND session=? AND branch=? AND source=? AND role=? AND privacy=? AND (hidden=0 OR ?)
             AND NOT EXISTS (SELECT 1 FROM approval_intents WHERE evidence=e.id)""",
-            (row["entry"], row["session"], row["branch"], match[1] + role, role, row["privacy"], include_hidden)).fetchone()
+            (row["entry"], row["session"], row["branch"], source, role, row["privacy"], include_hidden)).fetchone()
         return str(other["id"]) if other else None
 
     def hide_turn(self, evidence: str, partner: str) -> None:
