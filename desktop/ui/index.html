@@ -135,6 +135,16 @@
           </div>
         </div>
         <form id="revise" hidden autocomplete="off">
+          <div id="quote-fields" hidden>
+            <div class="quote-head">
+              <label for="revise-quote">原话引文（可选）</label>
+              <button type="button" class="secondary" id="use-selection" data-service>引用选段</button>
+            </div>
+            <div class="field">
+              <textarea id="revise-quote" rows="2" spellcheck="false" placeholder="划选上方原话后点击“引用选段”，或粘贴一段连续原文" aria-describedby="quote-status" data-service></textarea>
+            </div>
+            <p id="quote-status" class="lead" role="status"></p>
+          </div>
           <label class="field" id="revision-type">改动类型
             <select id="revise-action" data-service>
               <option value="change">事实发生变化</option>

@@ -11,13 +11,18 @@ function setupReview() {
     evidence:"选择原话可提出事实，或核对后撤回原话和同轮答复。"
   };
   const state = $("review-state"), search = $("review-search");
+  const quote = $("revise-quote"), fact = $("revise-text");
   let item, cursor, next, generation = 0;
+  let factEdited = false, selectedQuote = "";
 
   function closeDetail() {
     item = null;
     $("review-detail").hidden = true;
     $("review-reading").replaceChildren();
-    $("revise-text").value = "";
+    selectedQuote = quote.value = fact.value = "";
+    factEdited = false;
+    $("quote-status").textContent = "";
+    $("revise-submit").textContent = "提交待确认";
     $("partner-reading").replaceChildren();
     $("withdraw-confirm").hidden = true;
     $("withdraw-partner").checked = false;
@@ -120,12 +125,14 @@ function setupReview() {
     const evidence = row.state === "evidence";
     $("review-decision").hidden = row.state !== "pending";
     $("revise").hidden = !evidence && !(row.kind === "fact" && row.state === "current");
+    $("quote-fields").hidden = !evidence;
     $("revision-type").hidden = evidence;
     $("withdraw-preview").hidden = !evidence;
     $("revise-action").value = "change";
     if (!$("revise").hidden) {
-      $("revise-text").value = encoder.encode(row.text).length <= 4096 ? row.text : "";
+      fact.value = encoder.encode(row.text).length <= 4096 ? row.text : "";
       guide();
+      if (evidence) previewQuote();
     }
     body.focus();
     for (const block of body.querySelectorAll(".passage p")) {
@@ -145,6 +152,74 @@ function setupReview() {
       "确认后生效，最多 4096 字节。";
   }
 
+  function matchQuote(original, candidate) {
+    // Textareas normalize CRLF to LF. The core computes the final Unicode range.
+    if (candidate.includes("\n") && !candidate.includes("\r")) {
+      original = original.replace(/\r\n/g, "\n");
+    }
+    const start = original.indexOf(candidate);
+    if (start < 0) return "quote_not_found";
+    return original.indexOf(candidate, start + 1) < 0 ? "" : "quote_ambiguous";
+  }
+
+  // Keep the exact selected newline characters until the textarea is edited.
+  const literalQuote = () => selectedQuote || quote.value;
+
+  function previewQuote() {
+    const status = $("quote-status");
+    const literal = literalQuote(), text = literal || fact.value.trim();
+    let error = "", warn = false;
+    let hint = "留空时，会按事实内容在原话中查找唯一匹配的原句。";
+    if (literal && (!literal.trim() || encoder.encode(literal).length > 4096 || /[\uD800-\uDFFF]/u.test(literal))) {
+      error = "invalid_quote";
+    } else if (text) {
+      const mismatch = matchQuote(item.text, text);
+      if (!mismatch) hint = literal ? "将引用这段原文，事实内容可另行改写。" : "已按事实内容定位到唯一原句。";
+      else if (literal) error = mismatch;
+      else if (encoder.encode(item.text).length > 4096) error = "quote_required";
+      else {
+        warn = true;
+        hint = "未匹配到唯一原句，将引用整条原话。日后更正可能影响同条中其他内容的召回。";
+      }
+    }
+    status.className = "lead" + (error ? " bad" : warn ? " warn" : "");
+    status.textContent = error ? message(error) : hint;
+    $("revise-submit").textContent = warn ? "引用整条并提交待确认" : "提交待确认";
+    return !error;
+  }
+
+  fact.oninput = () => {
+    factEdited = true;
+    if (item?.state === "evidence") previewQuote();
+  };
+  function updateFact() {
+    if (!factEdited) {
+      const value = literalQuote() || item.text;
+      fact.value = encoder.encode(value).length <= 4096 ? value : "";
+    }
+    previewQuote();
+  }
+  quote.oninput = () => {
+    selectedQuote = "";
+    updateFact();
+  };
+  // Keep the original selection when focus would otherwise move to the button.
+  $("use-selection").onmousedown = event => event.preventDefault();
+  $("use-selection").onclick = () => {
+    if (item?.state !== "evidence") return;
+    const selection = window.getSelection();
+    const range = selection?.rangeCount === 1 && selection.getRangeAt(0);
+    const source = $("review-reading").querySelector(".passage p");
+    if (!range || range.collapsed || !source.contains(range.commonAncestorContainer)) {
+      $("quote-status").textContent = "请先在上方原话中选取一段文字，或直接粘贴引文。";
+      return;
+    }
+    selectedQuote = range.toString();
+    quote.value = selectedQuote;
+    updateFact();
+    quote.focus();
+  };
+
   $("review-filter").onsubmit = event => {
     event.preventDefault();
     return perform(() => list());
@@ -158,12 +233,17 @@ function setupReview() {
   $("revise").onsubmit = event => {
     event.preventDefault();
     if (!item || $("revise").hidden) return;
-    const text = $("revise-text").value.trim();
+    const text = fact.value.trim();
     const action = item.state === "evidence" ? "assert" : $("revise-action").value;
+    const literal = action === "assert" ? literalQuote() : "";
+    if (action === "assert" && !previewQuote()) {
+      quote.focus();
+      return;
+    }
     return perform(async () => {
       if (!text || encoder.encode(text).length > 4096) throw "invalid_text";
       const ticket = generation;
-      const proposal = await invoke({op:"revise", id:item.id, text, action});
+      const proposal = await invoke({op:"revise", id:item.id, text, action, ...(literal && {quote:literal})});
       if (ticket !== generation) return;
       if (proposal.state !== "pending") {
         await list(null, proposal.state === "current" ? "该事实已生效。" :

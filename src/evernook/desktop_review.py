@@ -87,8 +87,36 @@ def _inspect(db: sqlite3.Connection, key: str) -> dict[str, Any]:
     return item
 
 
-def _revise(ledger: Ledger, key: str, action: str, text: str) -> dict[str, Any]:
-    if action not in ("assert", "change", "correct"):
+def _assertion_ref(key: str, body: str, text: str, quote: str | None) -> EvidenceRef:
+    try:
+        phrase = text if quote is None else bounded_text(quote, 4096)
+    except MemoryFailure:
+        raise MemoryFailure("invalid_quote") from None
+    # Textareas use LF even for pasted Windows text. Keep ledger offsets in the original string.
+    normalized = "\n" in phrase and "\r" not in phrase and "\r\n" in body
+    source = body.replace("\r\n", "\n") if normalized else body
+    start = source.find(phrase)
+    if start < 0 or source.find(phrase, start + 1) >= 0:
+        if quote is not None:
+            raise MemoryFailure("quote_not_found" if start < 0 else "quote_ambiguous")
+        if len(body.encode()) > 4096:
+            raise MemoryFailure("quote_required")
+        return EvidenceRef(key, 0, len(body), body)
+    end = start + len(phrase)
+    if normalized:
+        offsets = [i for i, char in enumerate(body) if not (i and char == "\n" and body[i - 1] == "\r")]
+        offsets.append(len(body))
+        start, end = offsets[start], offsets[end]
+    return EvidenceRef(key, start, end, body[start:end])
+
+
+def _replay(db: sqlite3.Connection, proposal: str) -> dict[str, Any]:
+    prior = catalog.query(db, 0, "memory_detail", id=proposal)
+    return {"id": proposal, "state": prior["state"], "created": False}
+
+
+def _revise(ledger: Ledger, key: str, action: str, text: str, quote: str | None) -> dict[str, Any]:
+    if action not in ("assert", "change", "correct") or (action != "assert" and quote is not None):
         raise MemoryFailure("invalid_request")
     bounded_text(text, 4096)
     if credential_signal(text):
@@ -98,15 +126,25 @@ def _revise(ledger: Ledger, key: str, action: str, text: str) -> dict[str, Any]:
         # The same request after a lost response must not add another source or
         # offer an already approved/rejected proposal for a second decision.
         proposal = ledger._fingerprint(db, ["desktop.fact", key, action, text])[:16].hex()
-        if db.execute("SELECT 1 FROM memories WHERE id=?", (proposal,)).fetchone():
-            prior = catalog.query(db, 0, "memory_detail", id=proposal)
-            return {"id": proposal, "state": prior["state"], "created": False}
+        if quote is None and db.execute("SELECT 1 FROM memories WHERE id=?", (proposal,)).fetchone():
+            return _replay(db, proposal)
         if action == "assert":
             source = _original(db, key)
             if source["role"] != "user":
                 raise MemoryFailure("item_unavailable")
+            ref = _assertion_ref(key, source["text"], text, quote)
+            # Explicit and inferred quotes for the same span describe the same proposal.
+            # Unqualified requests keep the original id, including pre-upgrade retries.
+            scoped = ledger._fingerprint(db, ["desktop.fact", key, action, text, ref.start, ref.end])[:16].hex()
+            prior = db.execute("""SELECT memory FROM refs WHERE memory IN (?,?) AND evidence=?
+                                  AND start=? AND end=?""", (proposal, scoped, key, ref.start, ref.end)).fetchone()
+            if prior:
+                return _replay(db, prior["memory"])
+            if quote is not None:
+                proposal = scoped
             slot, target = "desktop." + key, None
-            ref = EvidenceRef(key, 0, len(source["text"]), source["text"])
+            if ref.start or ref.end != len(source["text"]):
+                slot += f".{ref.start}.{ref.end}"
             topic = None
         else:
             fact = catalog.query(db, 0, "memory_detail", id=key)
@@ -135,8 +173,8 @@ def review_command(ledger: Ledger, data: dict[str, Any]) -> dict[str, Any]:
     if op == "decide" and set(data) == {"op", "id", "accept"}:
         Memory(ledger).owner_decide(key, accept=data["accept"], ceiling=0)
         return {"id": key, "accepted": data["accept"]}
-    if op == "revise" and set(data) == {"op", "id", "action", "text"}:
-        return _revise(ledger, key, data["action"], data["text"])
+    if op == "revise" and set(data) - {"quote"} == {"op", "id", "action", "text"}:
+        return _revise(ledger, key, data["action"], data["text"], data.get("quote"))
     if op == "withdraw" and set(data) == {"op", "id", "partner"}:
         partner = data["partner"]
         with ledger.transaction(write=True) as db:

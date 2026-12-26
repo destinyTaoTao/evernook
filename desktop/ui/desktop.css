@@ -1062,6 +1062,21 @@ kbd {
 }
 
 .passage mark { background: var(--accent-soft); color: inherit; }
+#quote-fields { margin-bottom: 14px; }
+.quote-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  font-size: 13.5px;
+  font-weight: 550;
+  margin-bottom: 6px;
+}
+#use-selection { padding: 4px 12px; }
+#revise-quote { min-height: 60px; }
+#quote-status { margin-top: 6px; }
+#quote-status.warn { color: var(--amber); }
+#quote-status.bad { color: var(--danger); }
 #revise, #review-decision, #withdraw-confirm {
   margin-top: 20px;
   padding-top: 18px;

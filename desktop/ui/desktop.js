@@ -42,6 +42,10 @@ const errors = {
   proposal_revision_conflict: "原版本已变化，请重新核对最新事实。",
   fact_already_exists: "此原话已有事实，请在“当前事实”中变更或更正。",
   fact_revision_conflict: "事实版本已变化，请重新核对最新事实。",
+  invalid_quote: "请引用不超过 4096 字节的连续原文，不能仅含空白。",
+  quote_not_found: "原话中未找到这段引文，请保留原文的标点和空格。",
+  quote_ambiguous: "这段引文在原话中出现多次，请多选一些上下文。",
+  quote_required: "原话较长，请先选取或粘贴一段能唯一定位的原文。",
   response_too_large: "记录过长，请在可信终端核对。",
   local_operation_failed: "请检查记忆目录、权限和磁盘空间后重试。"
 };

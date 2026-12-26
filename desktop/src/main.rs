@@ -91,6 +91,8 @@ enum Action {
         id: String,
         text: String,
         action: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        quote: Option<String>,
     },
     Withdraw {
         id: String,
@@ -408,6 +410,7 @@ mod tests {
             r#"{"op":"inspect","id":"x"}"#,
             r#"{"op":"decide","id":"x","accept":false}"#,
             r#"{"op":"revise","id":"x","action":"correct","text":"示例"}"#,
+            r#"{"op":"revise","id":"x","action":"assert","text":"示例","quote":"示例引文"}"#,
             r#"{"op":"withdraw","id":"x","partner":null}"#,
             r#"{"op":"model_status"}"#,
             r#"{"op":"organize"}"#,
