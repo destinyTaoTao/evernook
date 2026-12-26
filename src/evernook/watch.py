@@ -92,10 +92,12 @@ def _diagnostics(db: sqlite3.Connection) -> dict[str, Any]:
 def snapshot(ledger: Ledger, *, jobs: bool = False, previews: bool = True,
              distribution: Callable[[sqlite3.Connection], dict[str, Any]] | None = None,
              totals: Callable[[sqlite3.Connection], dict[str, Any]] | None = None) -> dict[str, Any]:
-    now = timestamp()
     items = []
     with ledger.transaction() as db:
         db.execute("PRAGMA query_only=ON")
+        # BEGIN is deferred. Pin the snapshot before taking the activity cutoff.
+        db.execute("SELECT 1 FROM ledger").fetchone()
+        now = timestamp()
         # All layers, including their quotes, share a single read transaction.
         if previews:
             current = [row for kind in ("soul", "user", "active", "care", "episode", "experience", "insight")
@@ -164,11 +166,11 @@ def viewer_server(ledger: Ledger, access: str, *, jobs: bool = False, local_mode
 
     def overview_body() -> tuple[bytes, str]:
         nonlocal cached_overview
-        now = timestamp()
-        today = datetime.fromisoformat(now).astimezone().date().isoformat()
         with ledger.transaction() as db:
             db.execute("PRAGMA query_only=ON")
             stamp = checkpoint(db, 0)
+            now = timestamp()
+            today = datetime.fromisoformat(now).astimezone().date().isoformat()
             with cache_lock:
                 previous = cached_overview
             if previous is not None and previous[0] == stamp and previous[1] == today:

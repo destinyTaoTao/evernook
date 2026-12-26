@@ -221,6 +221,35 @@ class WatchTests(TestCase):
             self.assertEqual(view["reviews"], [])
             self.assertNotIn("样本来源 personal", str(view))
 
+    def test_overview_counts_a_commit_just_before_opening_the_snapshot(self):
+        from evernook.local import _running
+
+        memory = Memory(self.ledger)
+        transaction = self.ledger.transaction
+        inserted = False
+
+        def concurrent_commit(**kwargs):
+            nonlocal inserted
+            if not inserted:
+                inserted = True
+                memory.note("并发入账的合成手记")
+            return transaction(**kwargs)
+
+        with viewer_server(self.ledger, "test") as server, _running(server):
+            conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            self.addCleanup(conn.close)
+            headers = {"Authorization": "Bearer test"}
+            with patch.object(self.ledger, "transaction", side_effect=concurrent_commit):
+                conn.request("GET", "/overview", headers=headers)
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                page = json.loads(response.read())
+            self.assertEqual(page["entries"][0]["count"], 1)
+            self.assertEqual(page["activity"][-1]["count"], 1)
+            headers["If-None-Match"] = response.getheader("ETag")
+            conn.request("GET", "/overview", headers=headers)
+            self.assertEqual(conn.getresponse().status, 304)
+
     def test_overview_cache_reuses_unchanged_checkpoint_and_refreshes_on_write_or_schedule(self):
         self.ledger.ensure_tables(dream_schedule.TABLE)
         with viewer_server(self.ledger, "cache-token", jobs=True) as server:
