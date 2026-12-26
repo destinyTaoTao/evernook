@@ -3,6 +3,7 @@ from datetime import datetime
 from http.client import HTTPConnection
 import json
 from pathlib import Path
+from socket import MSG_PEEK
 from tempfile import TemporaryDirectory
 from threading import Thread
 from unittest import TestCase
@@ -145,6 +146,44 @@ class BrowseHostTests(TestCase):
         self.assertEqual(replay(offline_ids, via_web["checkpoint"], lambda args: self.post(args)[1], 2), expected)
         self.assertEqual(self.post({"resource":"evidence", "day":datetime.now().astimezone().date().isoformat()})[1]["total"], 44)
         self.assertEqual(self.post({"resource":"evidence_detail", "id":withdrawn})[0], 400)
+
+    def test_rejected_post_sends_empty_denial_before_receiving_the_body(self):
+        body = b'{"resource":"sessions"}'
+        for denied in ({"Origin": "https://example.org"}, {"Authorization": "Bearer other"}):
+            with self.subTest(header=next(iter(denied))):
+                conn = HTTPConnection("127.0.0.1", self.viewer, timeout=4)
+                try:
+                    conn.putrequest("POST", "/query")
+                    conn.putheader("Content-Type", "application/json")
+                    conn.putheader("Content-Length", str(len(body)))
+                    for key, value in {"Authorization": "Bearer watch-test", **denied}.items():
+                        conn.putheader(key, value)
+                    conn.endheaders()
+                    # The rejection must already be on the wire. A client
+                    # sending the body separately must still see that status.
+                    self.assertEqual(conn.sock.recv(1, MSG_PEEK), b"H")
+                    conn.send(body)
+                    response = conn.getresponse()
+                    self.assertEqual((response.status, response.read()), (403, b""))
+                finally:
+                    conn.close()
+        self.assertEqual(self.post({"resource": "sessions"})[0], 200)
+
+    def test_rejection_closes_even_if_the_client_never_sends_its_declared_body(self):
+        conn = HTTPConnection("127.0.0.1", self.viewer, timeout=4)
+        try:
+            conn.putrequest("POST", "/query")
+            conn.putheader("Content-Length", "24")
+            conn.endheaders()
+            # HTTPConnection closes its end on an HTTP/1.0 response. Keep a
+            # handle open to check that the server ends the exchange itself.
+            with conn.sock.dup() as peer:
+                response = conn.getresponse()
+                self.assertEqual((response.status, response.read()), (403, b""))
+                peer.settimeout(2)
+                self.assertEqual(peer.recv(1), b"")
+        finally:
+            conn.close()
 
     def test_dedicated_browse_scope_and_terminal_jobs_gate(self):
         with self.assertRaisesRegex(MemoryFailure, "permission_denied"):

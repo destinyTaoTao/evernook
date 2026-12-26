@@ -11,6 +11,7 @@ import json
 import secrets
 import sqlite3
 from threading import Lock
+from time import monotonic
 from typing import Any, cast
 import webbrowser
 
@@ -23,6 +24,8 @@ from .memory import Memory
 from .meditation import Meditation
 from .models import MemoryFailure, encode, timestamp
 from .platform.loopback import LoopbackHTTPServer
+
+_QUERY_LIMIT = 16 * 1024
 
 
 def _quotes(db: sqlite3.Connection, memory_id: str) -> list[dict[str, Any]]:
@@ -271,8 +274,34 @@ def viewer_server(ledger: Ledger, access: str, *, jobs: bool = False, local_mode
                 return
             self._send(200, body, "application/json")
 
+        def _finish_denial(self) -> None:
+            # The empty 403 is already sent. Closing while the client is
+            # sending a separate body can reset the response on Windows.
+            self.close_connection = True
+            lengths = self.headers.get_all("Content-Length") or []
+            if "Transfer-Encoding" in self.headers or len(lengths) != 1:
+                return
+            size = lengths[0]
+            if not (1 <= len(size) <= 5 and size.isascii() and size.isdecimal()):
+                return
+            remaining = int(size)
+            if remaining > _QUERY_LIMIT:
+                return
+            deadline = monotonic() + 0.1
+            try:
+                while remaining and (timeout := deadline - monotonic()) > 0:
+                    self.request.settimeout(timeout)
+                    chunk = self.rfile.read1(remaining)
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+            except (ConnectionError, TimeoutError):
+                # The peer may stop sending as soon as it sees the denial.
+                return
+
         def do_POST(self) -> None:
             if not self._local() or not self._authorized():
+                self._finish_denial()
                 return
             if self.path != "/query":
                 self._send(404)
@@ -282,7 +311,7 @@ def viewer_server(ledger: Ledger, access: str, *, jobs: bool = False, local_mode
                         or len(self.headers.get_all("Content-Length") or []) != 1):
                     raise MemoryFailure("invalid_request")
                 length = int(self.headers["Content-Length"])
-                if not 0 < length <= 16 * 1024:
+                if not 0 < length <= _QUERY_LIMIT:
                     raise MemoryFailure("invalid_request")
                 args = json.loads(self.rfile.read(length))
                 if not isinstance(args, dict):
