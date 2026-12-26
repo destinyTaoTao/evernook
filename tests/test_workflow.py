@@ -1678,6 +1678,65 @@ class WorkflowTests(TestCase):
                 server.shutdown()
                 thread.join(5)
 
+    def test_compact_location_mcp_separates_named_events_before_rendering_and_key_selection(self):
+        import anyio
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        app = Application(self.ledger)
+        wanted = "松岛读书会的地点是月影堂。"
+        other = "交接手稿的地点是远帆楼。"
+        selected, _ = self._approved_fact(app.memory, "club", wanted)
+        rival, ref = self._approved_fact(app.memory, "handover", other)
+        query = "松岛读书会 地点"
+        with server_for(app, 0) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                async def check(matched):
+                    params = StdioServerParameters(
+                        command=sys.executable,
+                        args=["-B", "-m", "evernook.cli", "mcp", "--port", str(server.server_address[1]),
+                              "--compact"] + (["--matched-profiles"] if matched else []),
+                        env={**os.environ, "EVERNOOK_TOKEN": self.reader, "PYTHONIOENCODING": "utf-8"})
+                    with anyio.fail_after(20):
+                        async with stdio_client(params) as (reader, writer):
+                            async with ClientSession(reader, writer) as session:
+                                await session.initialize()
+                                for output in ("json", "markdown"):
+                                    for phrase in (query, "松岛读书会的地点", "读书会 地点", "松岛读书会地点"):
+                                        for deep in (False, True):
+                                            item = await session.call_tool("recall", {"query": phrase, "deep": deep,
+                                                                                       "format": output})
+                                            self.assertFalse(item.is_error)
+                                            self.assertIn(wanted, item.content[0].text)
+                                            self.assertNotIn("远帆楼", item.content[0].text)
+                                            self.assertNotIn("远帆楼", encode(item.structured_content))
+                                            self.assertNotIn(rival, encode(item.structured_content))
+                                            if matched:
+                                                self.assertEqual(item.structured_content["fact_keys"], ["fact:" + selected])
+                                for scope in ({"query": "地点"}, {"query": "松岛读书会和交接手稿的地点"},
+                                              {"query": query, "topic": "事实资料"}):
+                                    both = await session.call_tool("recall", scope)
+                                    self.assertIn(wanted, both.content[0].text)
+                                    self.assertIn(other, both.content[0].text)
+                                if matched:
+                                    extra = "交接手稿的地点是远帆楼，松岛读书会也在那里集合。"
+                                    self.ledger.capture(self.capture, Event("fixture", "more", "user", extra))
+                                    mixed = await session.call_tool("recall", {"query": query, "deep": True})
+                                    self.assertIn(extra, mixed.content[0].text)
+                                    self.ledger.pin(self.capture, ref)
+                                    pinned = await session.call_tool("recall", {"query": query, "deep": True})
+                                    self.assertTrue(any(e["text"] == other and e.get("pinned")
+                                                        for e in pinned.structured_content["evidence"]))
+
+                anyio.run(check, False)
+                anyio.run(check, True)
+                self.assertEqual(self.ledger.read(self.reader, ref)["text"], other)
+            finally:
+                server.shutdown()
+                thread.join(5)
+
     def test_matched_profile_mcp_returns_visible_fact_keys_only_in_structured_content(self):
         import anyio
         from mcp import ClientSession, StdioServerParameters

@@ -1,15 +1,43 @@
 """Read-only stdio MCP. All four tools request egress-safe data."""
 
 import json
+import re
 from typing import Annotated, Any, Literal
 
-from .lexical import normalize, query_grams
+from .lexical import han_bigrams, normalize, object_query, query_grams
 from .memory import DEFAULT_BUDGET, MAX_RECALL_BUDGET, MIN_RECALL_BUDGET
 from .models import MemoryFailure
 from .prompt import (compact_context, fact_key, is_fact_key, map_markdown, render_fact_markdown,
                      render_recall_markdown, topic_markdown)
 from .service import Client
 from .topics import TOPICS
+
+
+def _focus_place(bundle: dict[str, Any], query: str) -> None:
+    """Omit independent place statements matched only through the shared field."""
+    lookup = re.fullmatch(r"([\u3400-\u4dbf\u4e00-\u9fff]{3,32})\s*(地点|地址|集合点|位置)", object_query(query))
+    if not lookup or re.search(r"和|与|及|或|分别|还有|所有|全部", query):
+        return
+    subject, field = lookup.groups()
+    statement = re.compile(rf"([\u3400-\u4dbf\u4e00-\u9fff]{{3,32}})的{field}(?:是|为|在|:)\s*"
+                           r"[^，,。！？!?；;\n]{1,64}[。.]?")
+    facts = [(item, match[1]) for item in bundle["memories"]
+             if item["kind"] == "fact" and (match := statement.fullmatch(normalize(item["text"])))]
+    if not any(subject in name for _, name in facts):
+        return
+    pairs = han_bigrams(subject)
+    omitted = {item["id"] for item, name in facts
+               if not re.search(r"^(?:这|那|该|本次|同一|上述|更正|补充)|和|与|及|或", name)
+               and pairs.isdisjoint(han_bigrams(item["text"]))}
+    if not omitted:
+        return
+    bundle["memories"] = [m for m in bundle["memories"] if m["id"] not in omitted]
+    kept = {ref["id"] for layer in ("soul", "user", "active", "care", "memories")
+            for item in bundle[layer] for ref in item["sources"]}
+    # A source can also contain a correction, or evidence for another item.
+    copies = {(r["id"], item["text"]) for item, _ in facts if item["id"] in omitted for r in item["sources"]}
+    bundle["evidence"] = [e for e in bundle["evidence"] if e["pinned"] or e.get("excerpt") or e["id"] in kept
+                          or (e["id"], e["text"]) not in copies]
 
 
 def _current_item(bundle: dict[str, Any], keys: list[str], query: str, rendered: str) -> dict[str, str] | None:
@@ -77,6 +105,8 @@ def serve_stdio(port: int, token: str, *, compact: bool = False, matched_profile
             else:
                 rendered = json.dumps(reply, indent=2, ensure_ascii=False)
             return CallToolResult(content=[TextContent(type="text", text=rendered)], structured_content=reply)
+        if compact and topic is None:
+            _focus_place(bundle, query)
         status: dict[str, object] = {}
         if not any(bundle[layer] for layer in ("soul", "user", "active", "care", "memories", "evidence")):
             limited = bool(bundle["truncated"])
