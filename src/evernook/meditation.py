@@ -11,6 +11,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from .ledger import Ledger
+from .lexical import draft_codes, quoted_codes
 from .memory import ACTION_KINDS, Draft, MAX_BASIS, Memory
 from .models import EvidenceRef, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
 from .providers import ModelRouter, Provider, SOURCE_WINDOW, source_preview
@@ -686,6 +687,14 @@ class Meditation:
                 if any(not isinstance(version, str) or version not in fact_ids for version in versions):
                     raise MemoryFailure("invalid_fact_dependency")
                 body = bounded_text(item["text"], 4096)
+                missing = draft_codes(body)
+                if missing:
+                    for citation in refs:
+                        origin = source[citation.id]
+                        if origin["role"] == "user":
+                            missing.difference_update(quoted_codes(origin["text"], citation.start, citation.end))
+                    if missing:
+                        raise MemoryFailure("unsupported_identifier")
                 if job["kind"] == "dream" and kind in {"insight", "experience"}:
                     body = consolidation.anchor_dates(body, tuple(refs), source)
                 draft = Draft(kind, slot, body, tuple(refs), action, target,

@@ -300,6 +300,21 @@ def prior_codes(normalized: str) -> set[str]:
             if not (_SUFFIX.fullmatch(word) or _MEASURE.fullmatch(word)) or _PRIOR_LABEL.search(normalized, 0, start)}
 
 
+def draft_codes(body: str) -> set[str]:
+    """Keep case for evidence checks, even though recall is case-insensitive."""
+    codes = prior_codes(normalize(body))
+    return {word for word, _ in _code_tokens(unicodedata.normalize("NFKC", body)) if word.lower() in codes}
+
+
+def quoted_codes(text: str, start: int, end: int) -> set[str]:
+    """Check word boundaries on both sides, including cuts through a source window."""
+    left = unicodedata.normalize("NFKC", text[max(0, start - 1):start])
+    quote = unicodedata.normalize("NFKC", text[start:end])
+    right = unicodedata.normalize("NFKC", text[end:end + 1])
+    return {word for word, pos in _code_tokens(left + quote + right)
+            if len(left) <= pos and pos + len(word) <= len(left) + len(quote)}
+
+
 _FACT_CODE = re.compile(r"(?<![a-z0-9_-])[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*(?![a-z0-9_-])")
 _FACT_NAME = re.compile(r"(?<![A-Za-z0-9_-])[A-Z][a-z]{2,31}(?:[ \t]+[A-Z][a-z]{2,31})+(?![A-Za-z0-9_-])")
 _SUBJECT_BOUNDARY = ("的", "由", "位于", "每", "改", "换", "迁")

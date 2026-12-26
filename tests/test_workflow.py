@@ -1194,6 +1194,51 @@ class WorkflowTests(TestCase):
         self.local = self.ledger.pair("local", {"recall", "private"})
         self.confirm = self.ledger.pair("trusted-ui", {"confirm"})
 
+    def test_generated_identifiers_need_whole_quoted_user_evidence(self):
+        router = ModelRouter({"micro": {"local": Provider("http://127.0.0.1:10001", "fixture")}})
+        worker = Meditation(self.ledger, router)
+        question = "交稿后缀定了吗？"
+        answer = "用 _K7V，展台是 Y42。"
+        text = "木盒编号是ＡＢ-２４１，托运单号为XY53。重量12千克。"
+        q = self.ledger.capture(self.capture, Event("codes", "q", "user", question))
+        a = self.ledger.capture(self.capture, Event("codes", "a", "assistant", answer))
+        u = self.ledger.capture(self.capture, Event("codes", "u", "user", text))
+        job = worker.end_session(self.capture, "codes")
+        drafts = [
+            ("episode", "助手建议用 `_K7V`。", q, question),
+            ("episode", "展台是 Y42。", a, answer),
+            ("fact", "木盒编号是 AB-241。", u, "重量12千克"),
+            ("fact", "木盒编号是 AB-24。", u, "ＡＢ-２４"),
+            ("fact", "单号 Y53。", u, "Y53"),
+            ("fact", "单号 xy53。", u, "XY53"),
+            ("fact", "木盒编号 AB-241，单号 XY54。", u, text),
+            ("fact", "托运单号 XY53。", u, "XY53"),
+            ("episode", "木盒编号是 AB-241，重量 12kg。", u, "木盒编号是ＡＢ-２４１"),
+        ]
+        proposals = [{"kind": kind, "slot": f"item{i}", "text": body, "sources": [{"id": key, "quote": quote}]}
+                     for i, (kind, body, key, quote) in enumerate(drafts)]
+        with patch.object(router, "summarize", return_value=proposals):
+            self.assertEqual(worker.run_due(job_id=job), "completed")
+        self.assertEqual(worker.status()["recent"][0]["rejection_reasons"], {"unsupported_identifier": 7})
+        proposal, = worker.memory.proposals(self.confirm)
+        self.assertEqual(proposal["text"], drafts[-2][1])
+        self.assertEqual([item["text"] for item in worker.memory.context(self.reader, "木盒")["memories"]],
+                         [drafts[-1][1]])
+        self.assertEqual(self.ledger.read(self.reader, a)["text"], answer)
+
+    def test_dream_cannot_use_a_background_identifier_without_its_user_quote(self):
+        router = ModelRouter({"dream": {"local": Provider("http://127.0.0.1:10001", "fixture")}})
+        worker = Meditation(self.ledger, router)
+        self._approved_fact(worker.memory, "station", "站牌编号为 BH-433。")
+        text = "这次换站了吗？"
+        source = self.ledger.capture(self.capture, Event("station", "q", "user", text))
+        draft = {"kind": "insight", "slot": "transfer", "text": "现在在 BH-433 换车。",
+                 "sources": [{"id": source, "quote": text}]}
+        with patch.object(router, "summarize", return_value=[draft]):
+            self.assertEqual(worker.run_dream()["status"], "completed")
+        self.assertEqual(worker.status()["recent"][0]["rejection_reasons"], {"unsupported_identifier": 1})
+        self.assertEqual([item["kind"] for item in worker.memory.context(self.reader, "BH-433")["memories"]], ["fact"])
+
     def test_remote_batch_redacts_and_never_mixes_private_or_secret(self):
         router = ModelRouter({"micro": {"remote": Provider("https://unused.example/v1", "synthetic", True)}},
                              remote_tasks=frozenset({"micro"}))
