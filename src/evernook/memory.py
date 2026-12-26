@@ -746,8 +746,14 @@ class Memory:
                           egress=egress)
             raw = None
             if exact and expression:
+                # The priority prefix contains literal code matches and live
+                # versions reached through an older code. Do not let a reply
+                # repeating an alias spend the budget reserved for its head.
+                followed_alias = matched_profiles and any(
+                    row["kind"] == "fact" and not codes.matches(row["body"])
+                    for row in matching_memories[:prioritized])
                 raw = self._original_candidates(db, query, expression, ceiling, exclude_evidence, egress, current, codes,
-                                                directed=matched_profiles)
+                                                directed=matched_profiles, followed_alias=followed_alias)
                 priority = [(row, span) for row, span in raw if codes.matches(row["body"], *span)] if codes else raw
                 # With no exact structured match, keep room for the source
                 # itself before considering summaries of similar identifiers.
@@ -902,8 +908,8 @@ class Memory:
 
     @staticmethod
     def _original_candidates(db: sqlite3.Connection, query: str, expression: str, ceiling: int,
-                             exclude: str | None, egress: bool, current: CurrentLookup, codes: CodeQuery, *, directed: bool
-                             ) -> list[tuple[sqlite3.Row, Span]]:
+                             exclude: str | None, egress: bool, current: CurrentLookup, codes: CodeQuery, *,
+                             directed: bool, followed_alias: bool = False) -> list[tuple[sqlite3.Row, Span]]:
         # Sort IDs, not the full messages. Both budget passes share the same twelve eligible matches.
         selection = """SELECT e.id
             FROM original_search s JOIN evidence e ON e.id=s.id WHERE original_search MATCH ?
@@ -923,9 +929,12 @@ class Memory:
                     continue
                 # A prior answer can repeat an old lookup indefinitely. Filter before
                 # the candidate cap so repeated answers cannot crowd out the user.
-                if (directed and row["role"] == "assistant" and not codes.matches(row["body"], *span)
-                        and prior_codes(normalize(row["body"][span[0]:span[1]]))):
-                    continue
+                if directed and row["role"] == "assistant":
+                    if codes.matches(row["body"], *span):
+                        if followed_alias:
+                            continue
+                    elif prior_codes(normalize(row["body"][span[0]:span[1]])):
+                        continue
                 seen.add(key)
                 candidates.append((row, span))
                 if len(candidates) == 12:

@@ -32,6 +32,29 @@ class MemoryTests(TestCase):
         self.ledger.pin(self.writer, original.id)
         self.assertIn(original.id, {i["id"] for i in directed(query)["evidence"] if i["pinned"]})
 
+    def test_directed_old_code_lookup_does_not_revive_a_later_assistant_echo(self):
+        original = self.evidence("木盒收据号是 RC-735。")
+        first = self.accept(Draft("fact", "receipt", original.quote, (original,)))
+        repeated = self.ledger.capture_turn(self.writer, session="s", turn="asked-later",
+                                             user="到前台了，报哪个号？", assistant="RC-735")
+        echo = repeated["ids"]["assistant"]
+        change = self.evidence("改为 NH-486。")
+        current = self.accept(Draft("fact", "receipt", change.quote, (change,), action="correct", target=first))
+        for deep, budget in ((True, 8192), (False, 640)):
+            result = self.memory.context(self.reader, "RC-735", egress=True, matched_profiles=True,
+                                         deep=deep, budget=budget)
+            self.assertEqual([item["id"] for item in result["memories"]], [current])
+            self.assertNotIn("RC-735", encode(result))
+            self.assertNotIn(echo, encode(result))
+            self.assertLessEqual(len(encode(result).encode()), budget)
+        self.assertEqual(self.ledger.read(self.reader, echo)["text"], "RC-735")
+        other = self.evidence("另一门票仍使用 RC-735。")
+        exact = self.memory.context(self.reader, "RC-735", egress=True, matched_profiles=True, deep=True)
+        self.assertIn(other.id, encode(exact))
+        self.assertNotIn(echo, encode(exact))
+        self.ledger.hide(original.id)
+        self.assertNotIn(current, encode(self.memory.context(self.reader, "RC-735", egress=True, matched_profiles=True)))
+
     def test_directed_originals_reserve_room_for_user_after_repeated_assistant_codes(self):
         raw = self.evidence("取件编号请用 JA-428。" + "说明。" * 20)
         for i in range(15):
