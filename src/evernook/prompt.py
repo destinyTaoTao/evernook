@@ -48,7 +48,8 @@ def compact_context(bundle: dict[str, Any]) -> dict[str, Any]:
 
 _KINDS = {"soul": "人设", "user": "画像", "active": "事项", "care": "关怀",
           "episode": "情景", "experience": "经验", "insight": "洞见", "fact": "事实"}
-_FACT_KEY = re.compile(r"fact:[0-9a-f]{32}")
+# Owner drafts use UUIDs, consolidation jobs bind a stable ID to their input page.
+_FACT_KEY = re.compile(r"fact:(?:[0-9a-f]{32}|memory:[0-9a-f]{40})")
 
 
 def is_fact_key(key: str) -> bool:

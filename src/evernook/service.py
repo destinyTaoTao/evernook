@@ -25,6 +25,7 @@ from .meditation import Meditation
 from .memory import DEFAULT_BUDGET, Memory
 from .models import Event, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
 from .platform.loopback import LoopbackHTTPServer
+from .prompt import is_fact_key
 from .providers import ModelRouter, NoRedirect, source_span
 from .safety import credential_signal
 from .vector import VectorSearch
@@ -148,7 +149,7 @@ class Application:
         effective, known = timestamp(valid_at), timestamp(known_at)
         with self.ledger.transaction() as db:
             ceiling = self._read_ceiling(db, token, budget, egress)
-            if re.fullmatch(r"fact:[a-f0-9]{32}", slot):
+            if is_fact_key(slot):
                 anchor = readable_memory(db, ceiling, slot[5:])
                 if anchor is None or anchor["kind"] != "fact" or anchor["state"] != "active":
                     return result

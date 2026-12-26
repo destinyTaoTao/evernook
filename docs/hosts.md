@@ -32,6 +32,8 @@ session 和 source 使用宿主稳定 ID。跨运行重试时保留 branch 和�
 
 `read_fact` 的 `valid_at` 指定生效时间，`known_at` 指定获知截止时间。`previous=true` 读取所选版本生效前一刻的有效事实，沿用同一获知截止时间和权限。更正按该截止时间已知的更正记录生效。当时有效但现已到期的事实可用 `valid_at` 核对。找不到可见版本或有效前值时返回 `fact: null` 和 `truncated: false`。缺少 `recall` 权限时返回 `permission_denied`。
 
+接入端应将本轮召回得到的事实键原样传给 `read_fact.slot`。手工事实可返回 `fact:` 后接 32 位小写十六进制串，会话沉淀和每日梦境生成的事实可返回 `fact:memory:` 后接 40 位小写十六进制串。两种键均需核对引用版本的可见性。请勿拼接、截短或从自然语言中提取键。
+
 `include_quotes=true` 额外返回 `quotes`，每项包含直接引用的来源 `id`、`role`、`occurred_at`、引文 `text` 和原文区间 `[start, end)`。区间以 Unicode 码点计数。来源、确认及摘要使用的其他依据均按读取时的可见性核验。已撤回的依据不会因指定了历史时间而恢复。Private 仅供附有 `private` 权限且设置 `egress=false` 的本机读取。出机时，在完整原文上匹配隐私标识，再处理引用区间。
 
 `fact` 和 `quotes` 共用完整 JSON 响应的 UTF-8 字节预算。预算或出机过滤导致省略时，`truncated` 为 `true`。引文按完整引用区间装包，未返回事实时 `quotes` 为空。省略 `include_quotes` 或传入 `false` 时，响应只含 `fact` 和 `truncated`。

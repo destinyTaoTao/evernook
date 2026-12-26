@@ -5,7 +5,7 @@ export const inject = ["tools", "agents", "llm"];
 
 const recall = "mcp__evernook__recall";
 const fact = "mcp__evernook__read_fact";
-const factKey = /^fact:[a-f0-9]{32}$/u;
+const factKey = /^fact:(?:[a-f0-9]{32}|memory:[a-f0-9]{40})$/u;
 const topic = "mcp__evernook__read_topic";
 const browseTools = ["mcp__evernook__memory_map", topic];
 const memoryTools = [recall, fact, ...browseTools];
@@ -346,7 +346,7 @@ function historyAnswer(args, history) {
     || typeof history.fact_key !== "string" || !factKey.test(history.fact_key)
     || history.fact_key === args.slot || !Array.isArray(history.quotes) || !history.quotes.length) return;
   const usable = text => typeof text === "string" && text.trim()
-    && !/[|｜]{2}DSML[|｜]{2}|mcp__evernook__|fact:[a-f0-9]{32}/u.test(text);
+    && !/[|｜]{2}DSML[|｜]{2}|mcp__evernook__|fact:(?:[a-f0-9]{32}|memory:[a-f0-9]{40})/u.test(text);
   if (!usable(history.text) || !history.quotes.every(quote =>
     typeof quote?.id === "string" && /^[a-f0-9]{32}$/u.test(quote.id)
     && ["user", "assistant", "tool"].includes(quote.role) && usable(quote.text)

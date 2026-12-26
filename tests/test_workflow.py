@@ -18,6 +18,7 @@ from evernook import Event, EvidenceRef, Ledger, MemoryFailure, Privacy
 from evernook.memory import Draft, Memory
 from evernook.meditation import Meditation
 from evernook.models import encode, timestamp
+from evernook.prompt import fact_key, is_fact_key
 from evernook.providers import ModelRouter, Provider
 from evernook.runs import query_runs
 from evernook.service import Application, Client, server_for
@@ -66,6 +67,16 @@ class WorkflowTests(TestCase):
         memory.owner_decide(proposal["id"], accept=True)
         self.assertEqual(memory.fact(self.reader, "observatory")["id"], proposal["id"])
         self.assertEqual(memory.fact(self.reader, "observatory", valid_at=previous["valid_at"])["text"], original)
+        app = Application(self.ledger)
+        row = app.read_fact(self.reader, "observatory")["fact"]
+        key = fact_key(row)
+        self.assertEqual(key, "fact:" + proposal["id"])
+        self.assertTrue(key.startswith("fact:memory:"))
+        self.assertFalse(any(is_fact_key(v) for v in (key[:-1], key + "0", key.upper(), key.replace("memory:", ""))))
+        self.assertEqual(app.read_fact(self.reader, key, include_quotes=True)["quotes"][0]["text"], revision)
+        self.assertEqual(app.read_fact(self.reader, key, previous=True)["fact"]["id"], target)
+        self.ledger.hide(source)
+        self.assertIsNone(app.read_fact(self.reader, key, previous=True)["fact"])
 
     def test_related_fact_heads_use_only_the_partition_user_text_in_the_current_page(self):
         router = ModelRouter({"micro": {

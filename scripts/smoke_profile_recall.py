@@ -14,6 +14,7 @@ from time import perf_counter
 
 import evernook
 from evernook import Ledger
+from evernook.prompt import is_fact_key
 from evernook.service import Application, Client
 
 if __package__:
@@ -33,7 +34,6 @@ RAW_ANSWER_SHA256 = b"EVERNOOK_NATIVE_RAW_ANSWER_SHA256 "
 CLOSED_ACCESS = {"direct", "clarify", "number"}
 HISTORY_CALL_ID = re.compile(r"evernook-history-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 HISTORY_STATUSES = {"dispatched", "completed", "invalid_dispatch", "rejected", "unmatched_result", "error", "empty_result"}
-FACT_KEY = re.compile(r"fact:[0-9a-f]{32}")
 TOOL_PREFIX = "mcp__evernook__"
 RECALL = TOOL_PREFIX + "recall"
 READ_FACT = TOOL_PREFIX + "read_fact"
@@ -372,7 +372,7 @@ def history_events(events, stderr, session):
     if (position is None or position != step_position(receipt.get("after"))
             or not isinstance(call_id, str) or not HISTORY_CALL_ID.fullmatch(call_id)
             or not isinstance(lookup_id, str) or not lookup_id or lookup_id == call_id
-            or not isinstance(slot, str) or not FACT_KEY.fullmatch(slot)
+            or not isinstance(slot, str) or not is_fact_key(slot)
             or args.keys() != {"slot", "previous", "include_quotes"} or args["previous"] is not True
             or args["include_quotes"] is not True or not isinstance(body, str) or not body.strip()):
         return failure("invalid_marker")

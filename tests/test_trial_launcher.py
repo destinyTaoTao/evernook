@@ -1193,7 +1193,7 @@ class TrialLauncherTests(TestCase):
               type, data: { turn, step, message: { content } },
             });
             event("step/end", 1);
-            const laterKey = "fact:" + "e".repeat(32);
+            const laterKey = "fact:memory:" + "e".repeat(40);
             event("assistant/message", 2, [first.at(-1).block, lookup(2, { slot: laterKey }, fact).at(-1).block]);
             receipt({ fact_keys: [laterKey] });
             const read = slot => guard({ name: fact, agent, arguments: { slot },

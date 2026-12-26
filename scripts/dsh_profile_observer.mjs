@@ -10,7 +10,7 @@ const fact = prefix + "read_fact";
 const turnGuard = "EVERNOOK_TRIAL_TOOLS";
 const historyPrefix = "evernook-history-";
 const historyId = /^evernook-history-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
-const factKey = /^fact:[0-9a-f]{32}$/u;
+const factKey = /^fact:(?:[0-9a-f]{32}|memory:[0-9a-f]{40})$/u;
 const evernookNames = tools => tools.map(tool => tool.name).filter(name => name.startsWith(prefix)).sort();
 const textContent = content => content?.filter(block => block.type === "text").map(block => block.text).join("");
 
