@@ -108,6 +108,22 @@ def fact_heads(db: sqlite3.Connection, privacy: Privacy, now: str) -> list[sqlit
         ORDER BY decided DESC,seq DESC LIMIT ?3""", (int(privacy), now, FACT_HEAD_LIMIT)).fetchall()
 
 
+def code_subject(statement: str) -> str | None:
+    """Subject of a short standalone affirmative code declaration, if explicit."""
+    statement = normalize(statement).strip().rstrip("。.")
+    codes = prior_codes(statement)
+    if len(codes) != 1:
+        return None
+    prefix, _, suffix = statement.partition(next(iter(codes)))
+    prefix = prefix.rstrip()
+    if (suffix or not prefix.isalpha() or re.search(r"提醒|待办|不|可能|还是|或者|是否|假如|假设|如果|好像|也许|据说", prefix)):
+        return None
+    for verb in ("是", "为", "改成", "换成"):
+        if prefix.endswith(verb) and len(prefix) >= len(verb) + 3:
+            return prefix.removesuffix(verb)
+    return None
+
+
 def competing_heads(heads: Sequence[sqlite3.Row], inputs: Sequence[dict[str, str]], *, remote: bool) -> set[str]:
     """Only narrow a complete, single-subject declaration before sending a micro page."""
     users = [item for item in inputs if item["role"] == "user"]
@@ -115,13 +131,8 @@ def competing_heads(heads: Sequence[sqlite3.Row], inputs: Sequence[dict[str, str
             or len(users[0]["text"]) > SOURCE_WINDOW):
         return set()
     try:
-        statement = normalize(source_preview(users[0], remote)).strip().rstrip("。.")
-        codes = prior_codes(statement)
-        if len(codes) != 1:
-            return set()
-        prefix, _, suffix = statement.partition(next(iter(codes)))
-        if (suffix or not prefix.rstrip().endswith(("是", "为", "改成", "换成"))
-                or not prefix.rstrip().isalpha() or re.search(r"提醒|待办|不|可能|还是|或者|是否", prefix)):
+        statement = source_preview(users[0], remote)
+        if not code_subject(statement):
             return set()
         return {row["id"] for row in heads if row["action"] != "dispute" and len(row["body"]) <= 360
                 and conflicting_code_subject(model_preview(row["body"], remote, 360), [statement])}

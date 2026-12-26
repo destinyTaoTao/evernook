@@ -136,6 +136,31 @@ class DesktopReviewTests(TestCase):
         self.assertIn("ABC-003", str(model.call_args))
         self.assertNotIn("ABC-002", str(model.call_args))
 
+    def test_summary_can_ground_an_exact_echo_only_in_its_own_explicit_user_statement(self):
+        router = ModelRouter({"micro": {"local": Provider("http://127.0.0.1:19111", "synthetic")}})
+        app = Application(self.ledger, router)
+        label, code = "藤花展领票码", "AB-711"
+        statement, reply = f"{label}为 {code}。", f"收到，{label} {code}。"
+        for i, user in enumerate((statement, f"{label}是 {code} 吗？", f"{label}不是 {code}。",
+                                  f"灯展领票码为 {code}。", f"{label}为 {code}3。", "哪个号？")):
+            session = f"dialogue-{i}"
+            if i == 5:
+                self.ledger.capture_turn(self.writer, session=session, turn="prior", user=statement, assistant="好。")
+            ids = self.ledger.capture_turn(self.writer, session=session, turn="one", user=user, assistant=reply)["ids"]
+            job = app.meditation.end_session(self.writer, session)
+            echo = {"kind": "episode", "slot": "echo", "text": f"确认了{label} {code}。",
+                    "sources": [{"id": ids["assistant"], "quote": reply}]}
+            with patch.object(router, "summarize", return_value=[echo, {**echo, "kind": "fact"}]):
+                self.assertEqual(app.meditation.run_due(job_id=job), "completed")
+            run = app.meditation.status()["recent"][0]
+            self.assertEqual(run["rejection_reasons"], {"unsupported_identifier": 2 if i else 1})
+            if i == 0:
+                item, = app.read_topic(self.reader, "共同经历")["items"]
+                refs = {ref["id"]: (ref["start"], ref["end"]) for ref in item["sources"]}
+                self.assertEqual(refs, {ids["user"]: (0, len(user)), ids["assistant"]: (0, len(reply))})
+        self.assertEqual(len(app.read_topic(self.reader, "共同经历")["items"]), 1)
+        self.assertEqual(self.page("pending")["items"], [])
+
     def test_corrected_turn_retires_assistant_only_summaries_and_dream_background(self):
         provider = Provider("http://127.0.0.1:19111", "synthetic")
         router = ModelRouter({task: {"local": provider} for task in ("micro", "dream")})

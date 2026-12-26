@@ -11,7 +11,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from .ledger import Ledger
-from .lexical import conflicting_code_subject, draft_codes, quoted_codes
+from .lexical import conflicting_code_subject, draft_codes, normalize, quoted_codes
 from .memory import ACTION_KINDS, Draft, MAX_BASIS, Memory
 from .models import EvidenceRef, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
 from .providers import ModelRouter, Provider, SOURCE_WINDOW, source_preview
@@ -148,6 +148,25 @@ class _PreparedPage:
     basis: frozenset[str]
     fact_ids: set[str]
     revision_targets: set[str]
+    paired_users: dict[str, str]
+
+
+def _echo_source(page: _PreparedPage, source: dict[str, dict[str, str]], citation: EvidenceRef,
+                 body: str, codes: set[str], remote: bool) -> EvidenceRef | None:
+    """A cited reply can repeat its own user's whole, visible declaration."""
+    user = source.get(page.paired_users.get(citation.id, ""))
+    if not user or user["role"] != "user" or len(codes) != 1:
+        return None
+    text = user["text"]
+    if user["offset"] != "0" or len(text) > SOURCE_WINDOW or source_preview(user, remote) != text:
+        return None
+    subject = consolidation.code_subject(text)
+    if not subject or subject not in normalize(body) or subject not in normalize(citation.quote):
+        return None
+    answer = source[citation.id]["text"]
+    if draft_codes(text) == codes == quoted_codes(answer, citation.start, citation.end):
+        return EvidenceRef(user["id"], 0, len(text), text)
+    return None
 
 
 class Meditation:
@@ -617,7 +636,11 @@ class Meditation:
         # A scheduled successor can be private. Keep write eligibility local.
         revision_targets = {row["id"] for row in selected_heads if row["revisable"]}
         basis = frozenset(dependencies | {row["id"] for row in batch_inputs})
-        return _PreparedPage(batch_inputs, facts, active, history, tuple(context_sources), basis, fact_ids, revision_targets)
+        # Pair within this page only. Never expose the mapping to a provider.
+        pairs = {item["id"]: partner for item in batch_inputs if item["role"] == "assistant"
+                 and (partner := Ledger.turn_partner(db, item["id"])) is not None}
+        return _PreparedPage(batch_inputs, facts, active, history, tuple(context_sources), basis, fact_ids,
+                             revision_targets, pairs)
 
     @staticmethod
     def _sources(db: sqlite3.Connection, job: sqlite3.Row) -> list[sqlite3.Row]:
@@ -716,7 +739,11 @@ class Meditation:
                         if origin["role"] == "user":
                             missing.difference_update(quoted_codes(origin["text"], citation.start, citation.end))
                     if missing:
-                        raise MemoryFailure("unsupported_identifier")
+                        echo = (_echo_source(page, source, refs[0], body, missing, remote)
+                                if kind in {"episode", "insight"} and len(refs) == 1 and merge is None else None)
+                        if echo is None:
+                            raise MemoryFailure("unsupported_identifier")
+                        refs.append(echo)
                 if job["kind"] == "dream" and kind in {"insight", "experience"}:
                     body = consolidation.anchor_dates(body, tuple(refs), source)
                 draft = Draft(kind, slot, body, tuple(refs), action, target,
