@@ -17,8 +17,8 @@ from uuid import uuid4
 from . import topics
 from .citations import CurrentLookup, Span, original_match, summary_supported
 from .ledger import Ledger
-from .lexical import (CodeQuery, excerpt_bounds, han_bigrams, index_terms, normalize, object_query, query_expression,
-                      query_grams, weak_original_matches, weak_profile_matches, weak_profile_source_matches)
+from .lexical import (CodeQuery, excerpt_bounds, han_bigrams, index_terms, normalize, object_query, prior_codes,
+                      query_expression, query_grams, weak_original_matches, weak_profile_matches, weak_profile_source_matches)
 from .models import Event, EvidenceRef, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
 from .providers import redact_for_egress, source_span
 from .safety import credential_signal
@@ -745,7 +745,8 @@ class Memory:
                           egress=egress)
             raw = None
             if exact and expression:
-                raw = self._original_candidates(db, query, expression, ceiling, exclude_evidence, egress, current, codes)
+                raw = self._original_candidates(db, query, expression, ceiling, exclude_evidence, egress, current, codes,
+                                                directed=matched_profiles)
                 priority = [(row, span) for row, span in raw if codes.matches(row["body"], *span)] if codes else raw
                 # With no exact structured match, keep room for the source
                 # itself before considering summaries of similar identifiers.
@@ -783,7 +784,8 @@ class Memory:
             sparse = len(bundle["memories"]) < 2 and (not supplemented or len(candidates) < 2)
             if expression and (deep or sparse or exact and not bundle["evidence"]):
                 if raw is None:
-                    raw = self._original_candidates(db, query, expression, ceiling, exclude_evidence, egress, current, codes)
+                    raw = self._original_candidates(db, query, expression, ceiling, exclude_evidence, egress, current,
+                                                    codes, directed=matched_profiles)
                 self._add_originals(bundle, raw, query, budget, budget, egress, skipped_sources,
                                     originals=originals, profile_sources=profile_sources)
             if profile_sources and originals:
@@ -891,7 +893,7 @@ class Memory:
 
     @staticmethod
     def _original_candidates(db: sqlite3.Connection, query: str, expression: str, ceiling: int,
-                             exclude: str | None, egress: bool, current: CurrentLookup, codes: CodeQuery
+                             exclude: str | None, egress: bool, current: CurrentLookup, codes: CodeQuery, *, directed: bool
                              ) -> list[tuple[sqlite3.Row, Span]]:
         # Sort IDs, not the full messages. Both budget passes share the same twelve eligible matches.
         selection = """SELECT e.id
@@ -909,6 +911,11 @@ class Memory:
                 row = db.execute("SELECT * FROM evidence WHERE id=?", (key,)).fetchone()
                 span = original_match(db, row, query, current, codes) if egress else (0, len(row["body"]))
                 if span is None or (priority and span != (0, len(row["body"])) and not codes.matches(row["body"], *span)):
+                    continue
+                # A prior answer can repeat an old lookup indefinitely. Filter before
+                # the candidate cap so repeated answers cannot crowd out the user.
+                if (directed and row["role"] == "assistant" and not codes.matches(row["body"], *span)
+                        and prior_codes(normalize(row["body"][span[0]:span[1]]))):
                     continue
                 seen.add(key)
                 candidates.append((row, span))

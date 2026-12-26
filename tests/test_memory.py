@@ -11,6 +11,36 @@ from evernook.service import Application
 
 
 class MemoryTests(TestCase):
+    def test_directed_originals_do_not_recycle_unsolicited_assistant_identifiers(self):
+        asked = self.evidence("画册交稿后缀确认了吗？")
+        echo = self.evidence("画册交稿后缀用 `_D9K`。", role="assistant")
+        neutral = self.evidence("画册规格是 12cm。", role="assistant")
+
+        def directed(query):
+            return self.memory.context(self.reader, query, deep=True, egress=True, matched_profiles=True)
+
+        query = "画册 交稿后缀"
+        plain = self.memory.context(self.reader, query, deep=True, egress=True)
+        self.assertIn(echo.id, encode(plain))
+        self.assertEqual({i["id"] for i in directed(query)["evidence"]}, {asked.id, neutral.id})
+        self.assertNotIn(echo.id, encode(directed(query + " _D9K3")))
+        self.assertIn(echo.id, encode(directed("_D9K")))
+        self.assertEqual(self.ledger.read(self.reader, echo.id)["text"], echo.quote)
+        with self.assertRaisesRegex(MemoryFailure, "not_found"):
+            self.ledger.pin(self.writer, echo.id)
+        original = self.evidence("封底的图案用 _F3V。")
+        self.ledger.pin(self.writer, original.id)
+        self.assertIn(original.id, {i["id"] for i in directed(query)["evidence"] if i["pinned"]})
+
+    def test_directed_originals_reserve_room_for_user_after_repeated_assistant_codes(self):
+        raw = self.evidence("取件编号请用 JA-428。" + "说明。" * 20)
+        for i in range(15):
+            self.ledger.capture_turn(self.writer, session="echo", turn=str(i),
+                                     user="帮忙看一下。", assistant=f"取件编号可能是 BY-{100+i}。")
+        for deep in (False, True):
+            result = self.memory.context(self.reader, "取件编号", deep=deep, egress=True, matched_profiles=True)
+            self.assertEqual([item["id"] for item in result["evidence"]], [raw.id])
+
     def test_new_user_original_beats_other_projects_even_without_an_older_target_summary(self):
         for name in ("古琴排练", "手作课程"):
             self.memory.note(name + "的集合地点在南门。")
