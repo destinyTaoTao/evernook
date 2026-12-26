@@ -112,6 +112,8 @@ function matchesCurrent(parts, receipt) {
   return true;
 }
 
+const unconfirmedFormat = /^(?:没(?:有)?确认的就说|(?:若|如)无确认(?:的)?(?:就说|请说|则说))未确认$/u;
+
 function currentAnswer(lookup, item) {
   const [subject, field] = lookup.parts;
   // Require a whole affirmative statement about the exact subject and field.
@@ -142,7 +144,7 @@ function currentAnswer(lookup, item) {
   if (format) {
     const only = /^只(?:给|报|回|说)(.+)$/u.exec(format)?.[1];
     if (only !== field && !(only && (label === only || location === only || (location && only === "地点")))
-      && !/^(?:没(?:有)?确认的就说|若无确认(?:的)?(?:就说|请说|则说)|如无确认(?:的)?(?:就说|请说|则说))未确认$/u.test(format)) return;
+      && !unconfirmedFormat.test(format)) return;
   }
   return value;
 }
@@ -699,6 +701,12 @@ export function apply(ctx) {
       state.empty.add(queryId(args));
       // Scoped shallow search can still be deepened. Browsing can move to another topic.
       if (!state.browsing && !state.multiple && args.topic == null) state.stopped = true;
+      const formats = state.current?.formatting;
+      if (state.stopped && !state.batch && !state.pending.size && formats?.length === 1
+        && unconfirmedFormat.test(formats[0]) && typeof callId === "string" && callId.trim()) {
+        const body = plainText(result);
+        if (body) state.emptyReply = { callId, body };
+      }
     }
     if (state.current && name === recall && args.topic == null && !state.batch && !state.pending.size
       && matchesCurrent(state.current.parts, receipt)) {
@@ -804,8 +812,12 @@ export function apply(ctx) {
           isCallText(text, { memoryNamespace: true }) ? currentReply.answer : undefined, true);
       }
       if (state.stopped && !state.otherResult && !state.keys.size) {
-        return filterAnswer(next(), active, text =>
-          isCallText(text, { memoryNamespace: true, empty: true }) ? "没找到。" : undefined, true);
+        return filterAnswer(next(), active, text => {
+          if (!isCallText(text, { memoryNamespace: true, empty: true })) return;
+          // The user can ask for a fixed uncertainty label, never arbitrary replacement text.
+          return state.emptyReply && hasCurrentReply(options.messages, state.messageId, state.current.question,
+            state.emptyReply) ? "未确认。" : "没找到。";
+        }, true);
       }
     }
     if (state.unsavedPrior && !state.otherResult && !state.keys.size && Array.isArray(options.messages)) {

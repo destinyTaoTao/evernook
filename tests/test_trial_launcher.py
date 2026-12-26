@@ -360,15 +360,18 @@ class TrialLauncherTests(TestCase):
               return seen;
             }
             const emptyRecall = () => issue(recall, { query: "fixture-work-order" })(empty);
-            function positiveRecall(currentItem, { fields = {}, callId = "fixture-current-recall", isError = false } = {}) {
+            function currentRecall(body, fields, { callId = "fixture-current-recall", isError = false } = {}) {
               const args = { query: "fixture current value" };
-              const content = [{ type: "text", text: JSON.stringify({ memories: [currentItem] }) }];
-              issue(recall, args, { callId, content, isError })({ current_item: currentItem,
-                ...(currentItem.kind === "fact" ? { fact_keys: [key] } : {}), ...fields });
+              const content = [{ type: "text", text: body }];
+              issue(recall, args, { callId, content, isError })(fields);
               const proposal = { role: "assistant", source: { kind: "model" },
                 content: [{ type: "tool-call", name: recall, id: callId, arguments: JSON.stringify(args) }] };
               const receipt = { role: "tool", source: { kind: "tool", callId }, toolCallId: callId, isError, content };
               return { proposal, receipt, options: { messages: [currentUser, proposal, receipt], tools: [] } };
+            }
+            function positiveRecall(currentItem, { fields = {}, ...options } = {}) {
+              return currentRecall(JSON.stringify({ memories: [currentItem] }), { current_item: currentItem,
+                ...(currentItem.kind === "fact" ? { fact_keys: [key] } : {}), ...fields }, options);
             }
             const positiveCases = [
               ["请查一下桐桥书会现在的签到点，只给地点。", "桐桥书会签到点在松廊 R72。", "fact", "松廊 R72"],
@@ -452,6 +455,30 @@ class TrialLauncherTests(TestCase):
               const { options } = positiveRecall({ kind: "fact", text }, receiptOptions);
               assert.deepEqual(await runStream(render, options), render, `${question} / ${text}`);
               a.end(43);
+            }
+            for (const [question, expected] of [
+              ["请查一下深蓝工坊现在确认的寄存柜编号，没有确认的就说未确认。", "未确认。"],
+              ["请查一下我给山屿画册定的交稿后缀，现在用哪个？若无确认则说未确认。", "未确认。"],
+              ["核对松林展厅当前的取件地点，如无确认的请说未确认。", "未确认。"],
+              ["查松林展厅现在的取件地点。", "没找到。"],
+              ["查松林展厅现在的取件地点，没有确认的就说已确认。", "没找到。"],
+              ["查松林展厅现在的取件地点，没有确认的就说未确认并给我号码。", "没找到。"],
+              ["查松林展厅之前的取件地点，没有确认的就说未确认。", "没找到。"],
+            ]) {
+              start(44, question);
+              const { options, proposal, receipt } = currentRecall(JSON.stringify(empty), empty);
+              assert.deepEqual(a.visible(), []);
+              assert.deepEqual(await runStream(response(), options), response([expected]), question);
+              assert.deepEqual(await runStream(response([resourceCall]), options), response([expected]));
+              assert.deepEqual(await runStream(response(["目前还没确认。"]), options), response(["目前还没确认。"]));
+              assert.deepEqual(await runStream(response(["这是格式示例", pseudoCall]), options),
+                response(["这是格式示例", pseudoCall]));
+              for (const messages of [
+                [{ ...currentUser, id: "different" }, proposal, receipt],
+                [currentUser, proposal, { ...receipt, toolCallId: "different" }],
+                [currentUser, proposal, { ...receipt, content: [{ type: "text", text: "other" }] }],
+              ]) assert.deepEqual(await runStream(response(), { messages }), response(["没找到。"]));
+              a.end(44);
             }
             start(15);
             emptyRecall();
