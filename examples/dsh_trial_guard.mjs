@@ -146,7 +146,19 @@ function currentAnswer(lookup, item) {
     if (only !== field && !(only && (label === only || location === only || (location && only === "地点")))
       && !unconfirmedFormat.test(format)) return;
   }
-  return value;
+  return { answer: value, concise: Boolean(label && format) };
+}
+
+function restatesIdentifier(text, [subject, field], value) {
+  // Keep qualifications, explanations and attribution intact. Only strip a
+  // redundant subject and field when both the model and the receipt agree.
+  const sentence = text.trim();
+  if (!sentence.startsWith(subject)) return false;
+  const clause = sentence.slice(subject.length)
+    .replace(/^(?:的)?(?:现在|目前|当前|现已|已)?(?:确认)?的?/u, "");
+  if (!clause.startsWith(field)) return false;
+  const label = /^(?:是|为|[：:]) *([^。\s]+)。?$/u.exec(clause.slice(field.length))?.[1];
+  return label === value || label === `**${value}**` || label === `\`${value}\``;
 }
 
 function queryId(args) {
@@ -716,8 +728,8 @@ export function apply(ctx) {
       state.stopped = true;
       const body = plainText(result);
       if (!hadOtherResult && typeof callId === "string" && callId.trim() && body?.includes(receipt.current_item.text)) {
-        const answer = currentAnswer(state.current, receipt.current_item);
-        if (answer) state.currentReply = { callId, body, answer };
+        const reply = currentAnswer(state.current, receipt.current_item);
+        if (reply) state.currentReply = { callId, body, ...reply };
       }
     }
     if (state.stopped || state.keys.size !== previousSize || state.history !== priorHistory || hostHistory(state)) {
@@ -811,8 +823,11 @@ export function apply(ctx) {
       if (state.stopped && currentReply) {
         const current = () => active() && state.currentReply === currentReply
           && hasCurrentReply(options.messages, state.messageId, state.current.question, currentReply);
-        if (current()) return filterAnswer(next(), current, text =>
-          isCallText(text, { memoryNamespace: true }) ? currentReply.answer : undefined, true);
+        const { answer, concise } = currentReply;
+        if (current()) return filterAnswer(next(), current, text => {
+          if (isCallText(text, { memoryNamespace: true })
+            || (concise && restatesIdentifier(text, state.current.parts, answer))) return answer;
+        }, !concise);
       }
       if (state.stopped && !state.otherResult && !state.keys.size) {
         return filterAnswer(next(), active, text => {

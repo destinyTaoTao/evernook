@@ -231,8 +231,9 @@ export function apply(ctx) {
     }) + "\n");
     if (!ready) throw new Error("EVERNOOK_NATIVE_TOOLS_UNAVAILABLE");
     if (!offline) {
-      // The guard wraps this observer. Count raw protocol text without logging it.
-      let singleAnswer = closed || (mode === "history" && host?.text !== undefined && !expected.length);
+      // Compare a closed step with its delivery without logging the raw model text.
+      let singleAnswer = closed || (mode === "history" && host?.text !== undefined && !expected.length)
+        || (mode === "current" && stopped && !options.tools?.length);
       let answerHash;
       let numberCall = false;
       const stream = next();

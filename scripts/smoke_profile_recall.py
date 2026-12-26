@@ -446,7 +446,7 @@ def turn(entry, root, patch, env, prompt, case, attempt, phase, log, session=Non
     if history:
         selected = history_events(selected, stderr, session)
     host_read = history and any(row["type"] == "tool_result" and row.get("origin") == "host" for row in selected)
-    if live and returncode == 0 and not malformed and (host_read or access in CLOSED_ACCESS):
+    if live and returncode == 0 and not malformed and (host_read or access == "current" or access in CLOSED_ACCESS):
         hashes = [line[len(RAW_ANSWER_SHA256):] for line in stderr.splitlines() if line.startswith(RAW_ANSWER_SHA256)]
         if len(hashes) == 1 and re.fullmatch(rb"[0-9a-f]{64}", hashes[0]):
             process["raw_answer_sha256"] = hashes[0].decode("ascii")

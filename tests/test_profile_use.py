@@ -630,7 +630,11 @@ class ProfileUseTest(TestCase):
                 value: { structuredContent: { current_item: { kind: "user", text } } } });
               allowed = open;
               const stream = handlers.get("llm/stream")({ sessionId: "test", tools: open ? [{ name: recall }] : [],
-                messages: [{ role: "system", content: [{ type: "text", text: "用户明确推迟或取消的事项略去。" }] }] });
+                messages: [{ role: "system", content: [{ type: "text", text: "用户明确推迟或取消的事项略去。" }] }] },
+                async function* () {
+                  yield { type: "block-end", block: { type: "text", text: "synthetic reply" } };
+                  yield { type: "finish", reason: { kind: "stop" } };
+                });
               for await (const chunk of stream) if (chunk.type === "finish") break;
             }
         """
@@ -640,6 +644,14 @@ class ProfileUseTest(TestCase):
                      input=probe.encode(), capture_output=True, env=env, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         self.assertEqual([row["ready"] for row in native.tool_observations(result.stderr)], [True] * 4)
+        self.assertNotIn(native.RAW_ANSWER_SHA256, result.stderr)
+        env.update(EVERNOOK_OBSERVER_OFFLINE="0")
+        result = run(["node", "--input-type=module", "-", native.OBSERVER.as_uri()],
+                     input=probe.encode(), capture_output=True, env=env, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        hashes = [line for line in result.stderr.splitlines() if line.startswith(native.RAW_ANSWER_SHA256)]
+        self.assertEqual(hashes, [native.RAW_ANSWER_SHA256 + sha256(b"synthetic reply").hexdigest().encode("ascii")])
+        self.assertNotIn(b"synthetic reply", result.stderr)
 
     @skipUnless(which("node"), "the dsh trial observer requires Node.js")
     def test_native_history_observer_correlates_the_authoritative_execution_token(self):

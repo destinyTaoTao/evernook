@@ -393,6 +393,36 @@ class TrialLauncherTests(TestCase):
               assert.deepEqual(await runStream(response(["已有正常答复。"]), options), response(["已有正常答复。"]));
               a.end(40);
             }
+            const identifierItem = { kind: "fact", text: "清漪书社确认保管编号为 CT-450。" };
+            const plainNumber = "清漪书社保管编号是 CT-450。";
+            for (const question of ["查清漪书社当前的保管编号，只给编号。",
+              "请核对清漪书社现在确认的保管编号，如无确认则说未确认。"]) {
+              start(45, question);
+              const { options, proposal, receipt } = positiveRecall(identifierItem);
+              for (const frames of [
+                response([plainNumber]), response(["清漪书社目前确认的保管编号是 **CT-", "450**。"]),
+                response(["清漪书社的保管编号为 `CT-450`"], { deltas: false }),
+              ]) assert.deepEqual(await runStream(frames, options), response(["CT-450"]));
+              for (const text of [
+                "另一书社保管编号是 CT-450。", "清漪书社寄存编号是 CT-450。", "清漪书社保管编号是 CT-451。",
+                "清漪书社保管编号可能是 CT-450。", "清漪书社曾确认的保管编号是 CT-450。",
+                "清漪书社未确认的保管编号是 CT-450。", "清漪书社保管编号是 CT-450，周五到期。",
+                "清漪书社保管编号是 CT-450。\n来源为前台。", "原句：清漪书社保管编号是 CT-450。",
+                "清漪书社保管编号是 **CT-450。", "清漪书社保管编号是 CT-450 或 CT-455。",
+              ]) assert.deepEqual(await runStream(response([text]), options), response([text]));
+              const original = response([plainNumber]);
+              const failed = response([plainNumber], { finish: { type: "finish", reason: { kind: "error" } } });
+              assert.deepEqual(await runStream(failed, options), failed);
+              assert.deepEqual(await runStream(original, { messages: [currentUser, proposal,
+                { ...receipt, toolCallId: "other" }] }), original);
+              a.end(45);
+            }
+            for (const question of ["查清漪书社当前的保管编号。", "查清漪书社当前的保管编号，给我来源。"]) {
+              start(46, question);
+              const { options } = positiveRecall(identifierItem);
+              assert.deepEqual(await runStream(response([plainNumber]), options), response([plainNumber]));
+              a.end(46);
+            }
             const [placeQuestion, placeText] = positiveCases[0];
             start(41, placeQuestion);
             const { proposal, receipt, options } = positiveRecall({ kind: "fact", text: placeText });
