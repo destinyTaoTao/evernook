@@ -34,6 +34,32 @@ def _han_support(text: str, direct: set[str], possible: set[str]) -> set[str]:
     return (possible & han_bigrams(text)) | (direct & han_bigrams(text, skipped=True))
 
 
+def profile_pair_matches(query: str, bodies: Sequence[str]) -> Iterator[tuple[bool, set[str]]]:
+    """Return direct-match status and the independent pairs supporting each profile."""
+    direct = han_bigrams(query)
+    if not direct:
+        for _ in bodies:
+            yield False, set()
+        return
+    possible = direct | han_bigrams(query, skipped=True)
+    # A model may split a four-character attribute into two search terms.
+    # Count its contraction only alongside the contracted subject in the
+    # same profile. Never bridge punctuation or a coordinated request.
+    normalized = normalize(query)
+    words = normalized.split()
+    joint: set[str] = set()
+    if (len(words) >= 3 and 3 <= len(words[0]) <= 4 and len(words[1]) == len(words[2]) == 2
+            and all(_HAN_RUN.fullmatch(word) for word in words)
+            and not re.search(r"和|与|及|或者|还是|分别|还有|[\r\n]", normalized)):
+        joint = {words[0][0] + words[0][-1], words[1][0] + words[2][-1]}
+    for text in bodies:
+        pairs = han_bigrams(text)
+        hits = (possible & pairs) | (direct & han_bigrams(text, skipped=True))
+        if len(joint) == 2 and joint <= pairs:
+            hits.update(joint)
+        yield not direct.isdisjoint(pairs), hits
+
+
 def weak_profile_matches(query: str, bodies: Sequence[str]) -> set[int]:
     """Find isolated trailing matches when another profile has independent support.
 
@@ -42,14 +68,10 @@ def weak_profile_matches(query: str, bodies: Sequence[str]) -> set[int]:
     """
     if len(bodies) < 2:
         return set()
-    direct = han_bigrams(query)
-    if not direct:
-        return set()
-    terms = [term for term in query_grams(query) if not _HAN_RUN.search(term)]
-    possible = direct | han_bigrams(query, skipped=True)
-    support = [_han_support(body, direct, possible) for body in bodies]
+    support = [hits for _, hits in profile_pair_matches(query, bodies)]
     if not any(len(hits) > 1 for hits in support):
         return set()
+    terms = [term for term in query_grams(query) if not _HAN_RUN.search(term)]
     covered = set[str]().union(*support)
     anchors: set[str] = set()
     for part in re.split(r"[、，,；;\n和与及]", normalize(query)):

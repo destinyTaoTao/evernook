@@ -18,8 +18,8 @@ from . import topics
 from .citations import CurrentLookup, Span, original_match, summary_supported
 from .ledger import Ledger
 from .lexical import (CodeQuery, excerpt_bounds, han_bigrams, index_terms, normalize, object_query, prior_codes,
-                      query_expression, query_grams, rival_code_matches, weak_original_matches, weak_profile_matches,
-                      weak_profile_source_matches)
+                      profile_pair_matches, query_expression, query_grams, rival_code_matches, weak_original_matches,
+                      weak_profile_matches, weak_profile_source_matches)
 from .models import Event, EvidenceRef, MemoryFailure, Privacy, bounded_text, encode, identifier, timestamp
 from .providers import redact_for_egress, source_span
 from .safety import credential_signal
@@ -634,19 +634,13 @@ class Memory:
         remaining = [row for row in recent if row["id"] not in seen]
         if not matched_only:
             return remaining
-        pairs = han_bigrams(query)
-        if not pairs:
-            return []
-        query_skips = han_bigrams(query, skipped=True)
         direct, approximate = [], []
-        for row in remaining:
-            body = han_bigrams(row["body"])
-            if not pairs.isdisjoint(body):
+        matches = profile_pair_matches(query, [row["body"] for row in remaining])
+        for row, (literal, shared) in zip(remaining, matches):
+            if literal:
                 direct.append(row)
-            else:
-                shared = (query_skips & body) | (pairs & han_bigrams(row["body"], skipped=True))
-                if shared:
-                    approximate.append((row, len(shared)))
+            elif shared:
+                approximate.append((row, len(shared)))
         # One abbreviated pair is weak evidence when there is already a direct match.
         return direct + [row for row, count in approximate if count > 1 or not (hits or direct)]
 

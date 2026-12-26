@@ -1111,6 +1111,7 @@ class MemoryTests(TestCase):
         independent = self.evidence("讲座入场按登记顺序。")
 
         for query, profile, competing in (("陶艺课 分装 发料 顺序 排列约定", handoff_profile, labels),
+                                          ("展览标签 排列 顺序 约定", label_profile, handoff),
                                           ("展览标签 排序 排列 顺序 校对 习惯", label_profile, handoff)):
             with self.subTest(query=query):
                 ordinary = self.memory.context(self.reader, query, egress=True)
@@ -1123,6 +1124,30 @@ class MemoryTests(TestCase):
         self.assertTrue({labels.id, handoff.id} <= {row["id"] for row in both["evidence"]})
         ordinary = self.memory.context(self.reader, "", topic="沟通偏好", deep=True)
         self.assertEqual(self.memory.context(self.reader, "", topic="沟通偏好", deep=True, matched_profiles=True), ordinary)
+
+    def test_abbreviated_subject_and_split_attribute_need_independent_support(self):
+        main = self.evidence("考卷的编号从一开始。")
+        other = self.evidence("库房序号按楼层排。")
+        self.accept(Draft("user", "exam", main.quote, (main,)))
+        self.accept(Draft("user", "store", other.quote, (other,)))
+
+        def slots(query):
+            data = self.memory.context(self.reader, query, matched_profiles=True)
+            return {row["slot"] for row in data["user"]}
+
+        for query in ("考试试卷 编排 序号", "考试试卷  编排\t序号 习惯"):
+            with self.subTest(query=query):
+                self.assertEqual(slots(query), {"exam"})
+        for query in ("考试试卷 记录 序号", "考试试卷 编排、序号", "考试试卷 编排 序号 和 库房",
+                      "讲义册 编排 序号", "序号", "考试试卷 编排 序号 库房",
+                      "考试试卷 编排\n序号", "考试试卷 编排 序号 和 备注"):
+            with self.subTest(query=query):
+                self.assertIn("store", slots(query))
+        self.ledger.hide(main.id)
+        for slot, text in (("separate", "考卷请放在门口。"), ("code", "挂锁编号在背面。")):
+            source = self.evidence(text)
+            self.accept(Draft("user", slot, text, (source,)))
+        self.assertEqual(slots("考试试卷 编排 序号"), {"store"})
 
     def test_profile_source_selection_preserves_pins_and_independent_literals(self):
         main = self.evidence("银杏书签从左到右依摆放顺序归档，这个习惯继续保留。")
