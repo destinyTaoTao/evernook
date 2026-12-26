@@ -332,7 +332,10 @@ function isCallText(text, { verified = false, memoryNamespace = false, empty = f
     const opening = /^<\|\|DSML\|\| invoke name="([^\s"<>\p{Cc}]+)">/u.exec(tag);
     if (!opening) return false;
     const name = opening[1];
-    if (empty && single && name === "list_mcp_resources" && tag === opening[0]) return true;
+    if (empty && single && name === "list_mcp_resources") {
+      const args = tag.slice(opening[0].length).trim();
+      return !args || args === '<||DSML|| parameter name="server" string="true">evernook</||DSML|| parameter>';
+    }
     if (!(single && verified) && !names.includes(name)
       && !(memoryNamespace && /^mcp__evernook__[A-Za-z0-9_-]+$/u.test(name))) return false;
     const fields = tag.slice(opening[0].length).split("</||DSML|| parameter>");

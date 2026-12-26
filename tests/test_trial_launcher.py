@@ -322,6 +322,7 @@ class TrialLauncherTests(TestCase):
             const resourceInvocation = invocation("mcp__evernook__list_mcp_resources",
               parameter("server", "untrusted"), parameter("number", "XX-9999"));
             const resourceCall = envelope(resourceInvocation);
+            const listHere = invocation("list_mcp_resources", parameter("server", "evernook"));
             const reasoning = [
               { type: "block-start", index: 0, blockType: "reasoning" },
               { type: "reasoning-delta", index: 0, text: "fixture reasoning" },
@@ -470,6 +471,7 @@ class TrialLauncherTests(TestCase):
               assert.deepEqual(a.visible(), []);
               assert.deepEqual(await runStream(response(), options), response([expected]), question);
               assert.deepEqual(await runStream(response([resourceCall]), options), response([expected]));
+              assert.deepEqual(await runStream(response([envelope(listHere)]), options), response([expected]));
               assert.deepEqual(await runStream(response(["目前还没确认。"]), options), response(["目前还没确认。"]));
               assert.deepEqual(await runStream(response(["这是格式示例", pseudoCall]), options),
                 response(["这是格式示例", pseudoCall]));
@@ -500,6 +502,8 @@ class TrialLauncherTests(TestCase):
             }
             for (const frames of [
               response(["\n\n", ...resourceCall.match(/[\s\S]{1,13}/gu)]),
+              response(["\n\n", ...envelope(listHere).match(/[\s\S]{1,7}/gu)]),
+              response([envelope(listHere).replaceAll("｜", "|")], { deltas: false }),
               response([envelope(invocation("mcp__evernook__inspect_fixture"))], { deltas: false }),
               response([envelope(recallInvocation, resourceInvocation)]),
               response([envelope(resourceInvocation, resourceInvocation)]),
@@ -514,6 +518,12 @@ class TrialLauncherTests(TestCase):
               ["another tool", response([envelope(otherInvocation)])],
               ["short alias", response([shortRecall])],
               ["unregistered operation", unregistered],
+              ["other resource server", response([envelope(invocation("list_mcp_resources",
+                parameter("server", "evernook-extra")))])],
+              ["additional parameter", response([envelope(invocation("list_mcp_resources",
+                parameter("server", "evernook"), parameter("cursor", "fixture")))])],
+              ["wrong argument", response([envelope(invocation("list_mcp_resources",
+                parameter("name", "evernook")))])],
               ["other enumeration", response([envelope(invocation("list_mcp_prompts"))])],
               ["unknown operation", response([shortRecall.replace('name="recall"', 'name="recall_other"')])],
               ["similar server name", response([resourceCall.replace("mcp__evernook__", "mcp__evernook_extra__")])],
@@ -521,6 +531,8 @@ class TrialLauncherTests(TestCase):
               ["invalid operation name", response([envelope(invocation("mcp__evernook__read/fixture"))])],
             ];
             const controls = [
+              ["second invocation", response([envelope(listHere, recallInvocation)])],
+              ["resource example", response(["引用示例", envelope(listHere)])],
               ["resource enumeration with prose", response(["示例", bareList])],
               ["more than one enumeration", response([envelope(invocation("list_mcp_resources"),
                 invocation("list_mcp_resources"))])],
