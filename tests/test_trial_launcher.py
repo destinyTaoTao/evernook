@@ -1259,6 +1259,44 @@ class TrialLauncherTests(TestCase):
             begin();
             const runPlan = (frames, changes) => stream(frames, null, { ...options, ...changes });
             assert.deepEqual(await runPlan(plan), [...thinking, ...first, usage, finishCalls(1)]);
+            // One current field, one unscoped lookup. In a serial executor
+            // the first empty receipt will already close the tool.
+            const presentQuestion = "请查一下我为茶会手册定的校对后缀，现在用哪个？没有确认的就说未确认。";
+            begin(presentQuestion);
+            const present = lookup(1, { query: "茶会手册 校对 后缀" });
+            const duplicate = lookup(2, { query: "茶会手册 校对后缀", deep: true });
+            const currentPlan = [...thinking, ...present, ...duplicate, usage, finishCalls(2)];
+            const single = [...thinking, ...present, usage, finishCalls(1)];
+            assert.deepEqual(await runPlan(currentPlan), single);
+            for (const query of ["茶会手册 校对 后缀", "茶会手册的校对后缀", "茶会 手册 校对后缀"]) {
+              const extra = lookup(2, { query, format: "markdown", budget: 16384 });
+              assert.deepEqual(await runPlan([...present, ...extra, usage, done]), [...present, usage, done]);
+            }
+            const another = lookup(2, { query: "茶会手册 排版后缀" });
+            for (const extra of [another, lookup(2, { query: "茶会手册" }),
+              lookup(2, { query: "茶会手册 旧版 校对后缀" }), lookup(2, { query: "茶会手册 校对后缀", topic: "工作" }),
+              lookup(2, { query: "茶会手册 校对后缀", budget: 1024 }), lookup(2, { query: "茶会手册 校对后缀", deep: 1 }),
+              lookup(2, { query: "茶会手册 校对后缀" }, fact), lookup(2, { query: "茶会手册 校对后缀" }, recall, "lookup-1"),
+              [...duplicate, ...lookup(3, { query: "茶会手册 排版后缀" })]]) {
+              const frames = [...present, ...extra, usage, done];
+              assert.deepEqual(await runPlan(frames), frames);
+            }
+            const cancelled = new AbortController();
+            cancelled.abort();
+            for (const changes of [{ messages: [] }, { tools: [] }, { signal: cancelled.signal },
+              { model: "other" }, { messages: [{ ...currentUser, id: "changed" }] }]) {
+              assert.deepEqual(await runPlan(currentPlan, changes), currentPlan);
+            }
+            for (const question of ["请查一下茶会手册的校对后缀。", presentQuestion + "另查排版后缀。",
+              presentQuestion + "；再查登记号码。", "请查一下茶会手册现在的校对后缀和排版后缀。",
+              "请按主题深查茶会手册现在的校对后缀。"]) {
+              begin(question);
+              assert.deepEqual(await runPlan(currentPlan), currentPlan, question);
+            }
+            begin(presentQuestion);
+            receipt({ empty_reason: "invalid_topic" });
+            assert.deepEqual(await runPlan(currentPlan), currentPlan, "no collapsing after an attempted search");
+            begin();
             // A search may keep the change verb separate from the field.
             // Only a trailing verb explicitly used in the request is an operator.
             const withChange = lookup(1, { query: "场馆 开放时间 变更" });

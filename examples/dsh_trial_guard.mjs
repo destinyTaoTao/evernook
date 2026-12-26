@@ -172,9 +172,7 @@ function queryId(args) {
   return JSON.stringify([args.topic ?? null, args.deep === true, args.query.normalize("NFKC").trim().replace(/\s+/gu, " ")]);
 }
 
-// Limit one explicit fact lookup at a time. This is a request budget, not
-// evidence that two differently worded searches would return the same key.
-function historyScope(call, question) {
+function recallArguments(call) {
   if (call?.type !== "tool-call" || call.name !== recall || typeof call.arguments !== "string") return;
   let args;
   try { args = JSON.parse(call.arguments); } catch { return; }
@@ -186,6 +184,25 @@ function historyScope(call, question) {
     || (args.deep !== undefined && typeof args.deep !== "boolean")
     || (args.format !== undefined && !["markdown", "json"].includes(args.format))
     || (args.budget !== undefined && (!Number.isInteger(args.budget) || args.budget < 512 || args.budget > 65536))) return;
+  return args;
+}
+
+// Only a complete, current, unscoped operand qualifies. The first call
+// retains the provider's exact query, depth, budget and response format.
+function currentScope(call, [subject, field]) {
+  const args = recallArguments(call);
+  if (!args || args.topic != null) return;
+  const target = args.query.replace(/\s+/gu, "");
+  if (target !== subject + field && target !== subject + "的" + field) return;
+  return { key: args.budget ?? 16384, deep: args.deep === true };
+}
+
+// Limit one explicit fact lookup at a time. This is a request budget, not
+// evidence that two differently worded searches would return the same key.
+function historyScope(call, question) {
+  const args = recallArguments(call);
+  if (!args) return;
+  const { query } = args;
   // Compare the whole subject and attribute, not just the first noun.
   // Only explicit history operators may differ. Never rewrite the query.
   const compact = text => text.replace(/(?<=\p{sc=Han})\s+(?=\p{sc=Han})/gu, "");
@@ -255,7 +272,7 @@ function checkPair(batch, name, callId, token, args, receipt) {
   return true;
 }
 
-function firstLookupOnly(frames, types, model, question) {
+function firstLookupOnly(frames, types, model, { question, parts }) {
   const finish = frames.at(-1);
   if (finish?.type !== "finish" || finish.reason?.kind !== "tool-calls") return;
   // Unscoped deep recall adds original evidence after the memory results.
@@ -274,10 +291,10 @@ function firstLookupOnly(frames, types, model, question) {
     const end = frames[i++];
     if (end?.type !== "block-end" || end.index !== index) return;
     const call = end.block;
-    const lookup = historyScope(call, question);
+    const lookup = parts ? currentScope(call, parts) : historyScope(call, question);
     if (!lookup || typeof call.id !== "string" || !call.id.trim() || ids.has(call.id)) return;
     if (scope && lookup.key !== scope.key) return;
-    if (scope && lookup.deep !== scope.deep
+    if (!parts && scope && lookup.deep !== scope.deep
       && !(implicitScope && scope.topic === null && (scope.deep || scope.keyOnly))) return;
     if (deltas.some(d => d.index !== index || d.id !== call.id || (d.name !== undefined && d.name !== recall)
       || typeof d.argumentsDelta !== "string")) return;
@@ -302,7 +319,7 @@ function firstLookupOnly(frames, types, model, question) {
   return [...output, { ...finish, replayState: { ...replay, blocks: retained } }];
 }
 
-async function* historyLookups(stream, current, model, question) {
+async function* limitLookups(stream, current, model, request) {
   // Commit a complete proposal before dsh records assistant/message and
   // schedules the batch. A later tool guard cannot unpublish extra calls.
   const types = new Map();
@@ -338,7 +355,7 @@ async function* historyLookups(stream, current, model, question) {
     throw error;
   }
   if (tail.length) {
-    const selected = current() ? firstLookupOnly(tail, types, model, question) : undefined;
+    const selected = current() ? firstLookupOnly(tail, types, model, request) : undefined;
     yield* selected ?? tail;
   }
 }
@@ -908,15 +925,19 @@ export function apply(ctx) {
     const state = states.get(agent)?.state;
     if (!state?.seenUser || state.independentDesign) return next();
     const active = () => !options.signal?.aborted && states.get(agent)?.state === state;
-    if (state.history && !state.history.started && state.messageId != null) {
-      const { question } = state.history;
+    const lookup = state.history ?? state.current;
+    if (lookup && state.messageId != null && (!lookup.parts || (lookup.parts.length === 2
+      && lookup.parts.every(part => /^\p{sc=Han}{2,32}$/u.test(part))
+      && !explicitDepth.test(lookup.question) && !explicitTopic.test(lookup.question)))) {
+      const { question } = lookup;
       const current = () => {
         const user = Array.isArray(options.messages) && options.messages.findLast(isUser);
-        return active() && !state.pending.size && !state.keys.size && !state.stopped && state.history?.question === question
+        return active() && !state.pending.size && !state.keys.size && !state.stopped
+          && (lookup.parts ? state.current === lookup && !state.attempted : state.history === lookup && !lookup.started)
           && options.tools?.length === 1 && options.tools[0]?.name === recall
           && user?.id === state.messageId && userText(user) === question;
       };
-      if (current()) return historyLookups(next(), current, options.model, question);
+      if (current()) return limitLookups(next(), current, options.model, lookup);
     }
     if (state.numberEvidence) {
       const evidence = state.numberEvidence;
