@@ -46,7 +46,7 @@ Pop-Location
 在仓库根目录使用安装了 `.[mcp]` 的 CPython 3.14 环境，准备上述编译工具、Git、uv、Node.js 和 npx。安装器与开发工具下载需要网络。以下命令会在全新的外部目录内构建、验收冻结内核，逐项执行 Rust 测试，再用指定版本的 Tauri CLI 生成当前用户安装包。
 
 ~~~powershell
-$out = Join-Path $env:LOCALAPPDATA 'EverNook-Build\desktop-0.5.1'
+$out = Join-Path $env:LOCALAPPDATA 'EverNook-Build\desktop-0.5.2'
 python -I -B -X utf8 scripts/build_desktop.py $out --with-webview2
 ~~~
 
@@ -81,7 +81,7 @@ MACOSX_DEPLOYMENT_TARGET=14.0 python -I -B -X utf8 scripts/build_desktop.py "$wo
 在已安装项目的本机环境生成一次性接收目录，只把输出的公钥填入手动运行的 `recipient` 字段。私钥仅保存在指定目录。运行成功后，下载该次运行的 `apple-silicon-sealed` 并解压到仓库外。上传内容只有加密后的映像，保留一天。以下示例使用 PowerShell。
 
 ~~~powershell
-$receiver = Join-Path $env:LOCALAPPDATA 'EverNook-Build\receiver-0.5.1'
+$receiver = Join-Path $env:LOCALAPPDATA 'EverNook-Build\receiver-0.5.2'
 python -I -B -X utf8 scripts/dmg_transfer.py prepare $receiver
 # 从相应提交的构建日志核对原始 DMG 的 SHA-256，再执行接收
 python -I -B -X utf8 scripts/dmg_transfer.py receive $receiver <密文绝对路径> <原始DMG的SHA256> <新的DMG绝对路径>

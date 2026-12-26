@@ -1,4 +1,4 @@
-# 忆栖桌面版 0.5.1
+# 忆栖桌面版 0.5.2
 
 ## Windows 安装与首次使用
 
@@ -6,8 +6,8 @@
 
 | 文件 | 选择依据 |
 | --- | --- |
-| `EverNook-0.5.1-Windows-x64-Setup.exe` | 已有 WebView2 时直接安装。缺少时需联网安装微软运行时。 |
-| `EverNook-0.5.1-Windows-x64-Offline-Setup.exe` | 同时带有微软 WebView2 安装程序，适合离线环境。 |
+| `EverNook-0.5.2-Windows-x64-Setup.exe` | 已有 WebView2 时直接安装。缺少时需联网安装微软运行时。 |
+| `EverNook-0.5.2-Windows-x64-Offline-Setup.exe` | 同时带有微软 WebView2 安装程序，适合离线环境。 |
 
 1. 使用可信来源的安装包。用 `Get-FileHash -Algorithm SHA256 -LiteralPath <文件>` 对比交付的 `SHA256SUMS`。当前本机构建未使用发布者证书签名，散列只能核对内容。先退出旧版忆栖，按默认位置安装。如果要从 0.3 恢复数据，先按下方步骤操作，再打开主窗口。
 2. 双击桌面或开始菜单的 **EverNook Desktop**。首次打开会创建本机账本，默认目录为 `%LOCALAPPDATA%\EverNookData`。程序文件默认在 `%LOCALAPPDATA%\EverNook Desktop`，请保持两个目录分离。
@@ -41,7 +41,7 @@
 
 目标为 macOS 14 及以上的 Apple Silicon Mac，提供[原生构建与检查步骤](../CONTRIBUTING.md#在-apple-silicon-上构建)。本机验证包只使用 ad hoc 签名，未使用 Developer ID 或公证。不要绕过系统安全提示安装未知来源的应用。
 
-在构建机上挂载 `EverNook-0.5.1-macOS-arm64.dmg`，将 **EverNook Desktop.app** 拖到“应用程序”后再打开。配对文件会记录内核路径，请勿从临时挂载位置配对。写手记可按 `⌘ + Enter`。关闭主窗口后可由菜单栏或 Dock 唤回，退出后再替换应用。账本默认位于 `~/Library/Application Support/EverNookData`。移除应用不会删除这个独立目录。
+在构建机上挂载 `EverNook-0.5.2-macOS-arm64.dmg`，将 **EverNook Desktop.app** 拖到“应用程序”后再打开。配对文件会记录内核路径，请勿从临时挂载位置配对。写手记可按 `⌘ + Enter`。关闭主窗口后可由菜单栏或 Dock 唤回，退出后再替换应用。账本默认位于 `~/Library/Application Support/EverNookData`。移除应用不会删除这个独立目录。
 
 使用保留所有权的本机卷。账本与配对目录应仅本人可访问，目录权限为 `0700`，文件为 `0600`。宽权限、带额外 ACL、链接到其他文件的账本或凭据会被拒绝，应用不会自动调整原文件权限。不要把记忆放进共享目录或同步盘。
 

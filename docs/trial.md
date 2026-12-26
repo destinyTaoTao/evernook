@@ -1,8 +1,8 @@
-# EverNook 0.5.1 终端版试用
+# EverNook 0.5.2 终端版试用
 
 已准备好专用 dsh 目录时，可直接按 [14 天日用核对](#14-天日用核对)开始。
 
-以下命令和路径适用于 0.5.1。已有 0.3.0rc2 终端版时，可继续从原安装目录启动。不同版本各用独立目录。需要迁移到桌面版时，参阅[从 0.3.0rc2 导入](https://github.com/destinyTaoTao/evernook/blob/main/docs/desktop.md#从-030rc2-导入)。
+以下命令和路径适用于 0.5.2。已有 0.3.0rc2 终端版时，可继续从原安装目录启动。不同版本各用独立目录。需要迁移到桌面版时，参阅[从 0.3.0rc2 导入](https://github.com/destinyTaoTao/evernook/blob/main/docs/desktop.md#从-030rc2-导入)。
 
 第一次使用建议先开本机入口，写一条手记，查到原话后再接入其他助手。默认不调用模型，不改日常宿主配置。试用范围为 Windows x64、固定 NTFS 磁盘、标准 CPython 3.14 和 SQLite FTS5。
 
@@ -11,14 +11,14 @@
 已有独立安装时直接双击安装目录的 **Open-EverNook.cmd**。需要安装时使用[本机构建的离线包](https://github.com/destinyTaoTao/evernook/blob/main/CONTRIBUTING.md#构建-windows-x64-离线包)。用 PowerShell 7 在 ZIP 所在目录核对文件，另与可信来源给出的 SHA-256 比对。随包清单只能用于检查完整性。
 
 ~~~powershell
-$zip = 'EverNook-0.5.1-win-amd64.zip'
+$zip = 'EverNook-0.5.2-win-amd64.zip'
 $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
 if ((Get-Content -LiteralPath SHA256SUMS -ErrorAction Stop) -cnotcontains "$hash  $zip") { throw 'ZIP 校验失败' }
 $hash
 ~~~
 
 1. 确认 `python --version` 为 3.14.x，完整解压 ZIP。双击 **Install.cmd**。安装器按清单逐项核验，在新目录内用自带的 wheel 安装 MCP 与依赖，最后检查环境。无需联网或提供模型密钥。
-2. 打开 `%LOCALAPPDATA%\EverNook-Local\0.5.1`，双击 **Open-EverNook.cmd**。安装器遇到同名目录会停止。如需独立副本，在解压目录运行 `python -I -B -X utf8 install.py --target "D:\EverNook-New"`，使用尚不存在且位于仓库外的目录。桌面便携版请另放一个目录。桌面版和终端版默认使用不同账本，都监听 18765，切换前先退出正在运行的服务。
+2. 打开 `%LOCALAPPDATA%\EverNook-Local\0.5.2`，双击 **Open-EverNook.cmd**。安装器遇到同名目录会停止。如需独立副本，在解压目录运行 `python -I -B -X utf8 install.py --target "D:\EverNook-New"`，使用尚不存在且位于仓库外的目录。桌面便携版请另放一个目录。桌面版和终端版默认使用不同账本，都监听 18765，切换前先退出正在运行的服务。
 3. 安装目录下的 `memory` 存放账本，`Guide.txt` 和 `docs` 可离线查阅。按 `1` 写下“纸样的批号是 JM-735。”，在观察台按 `/` 搜索 `JM-735`。切换“原话”和“记忆”可查看原文与逐字引用。使用 `0` 正常退出，再次双击会打开同一账本。
 
 ### 备份与恢复
@@ -99,7 +99,7 @@ $trial = Join-Path $env:LOCALAPPDATA 'EverNook-Local/Trial-0.5.1-14d'
 在校验并完整解压后的新版终端包根目录运行。安装器会拒绝已有目录。
 
 ~~~powershell
-$trial = Join-Path $env:LOCALAPPDATA 'EverNook-Local/Trial-0.5.1-14d'
+$trial = Join-Path $env:LOCALAPPDATA 'EverNook-Local/Trial-0.5.2-14d'
 python -I -B -X utf8 install.py --target $trial
 if ($LASTEXITCODE) { throw '独立安装失败' }
 foreach ($name in 'dsh_trial.py','dsh_trial_guard.mjs','trial_daily.py','Open-Daily.cmd') {
