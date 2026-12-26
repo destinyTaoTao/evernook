@@ -47,6 +47,46 @@ class ProfileUseTest(TestCase):
         self.assertFalse(lifecycle.observe(cases["pending"], [])["route_ok"])
         self.assertTrue(lifecycle.observe(cases["updated"], [])["route_ok"])
 
+    def test_lifecycle_empty_requires_an_explicit_unscoped_receipt(self):
+        case = next(c for c in lifecycle.CASES if c.name == "dispute")
+
+        def pair(key, body, **args):
+            return [{"type": "tool_call", "callId": key, "tool": native.RECALL, "input": {"query": "示例", **args}},
+                    {"type": "tool_result", "callId": key, "status": "completed", "result": body}]
+
+        empty = {"exhausted": True, "empty_reason": "no_visible_results"}
+        topic = [{"topic": "其他", "count": 1, "updated_at": "2026-01-01"}]
+        invalid = pair("1", '{"exhausted":false,"empty_reason":"invalid_topic"}', topic="无效")
+        retry = pair("2", json.dumps(empty))
+        for body in (json.dumps(empty), json.dumps(dict(empty, topic_index=topic)),
+                     recall_markdown({"truncated": False}, 1024),
+                     recall_markdown({"truncated": False, "topic_index": topic}, 1024)):
+            with self.subTest(body=body):
+                seen = lifecycle.observe(case, invalid + pair("2", body))
+                self.assertTrue(seen["empty_confirmed"])
+                self.assertEqual([row["recall_status"] for row in seen["lookups"]], ["invalid_topic", "empty"])
+        self.assertTrue(lifecycle.observe(case, invalid)["route_ok"])
+        self.assertFalse(lifecycle.observe(case, invalid)["empty_confirmed"])
+        self.assertFalse(lifecycle.observe(case, pair("1", json.dumps(empty), topic="仅此主题"))["empty_confirmed"])
+        for body in ('{}', 'not JSON', json.dumps(dict(empty, exhausted=1)), json.dumps(dict(empty, truncated=True)),
+                     json.dumps(dict(empty, evidence=[{"text": "其他内容"}])),
+                     json.dumps({"memories": [{"text": json.dumps(empty)}]}),
+                     '{"exhausted":false,"empty_reason":"result_limited"}',
+                     recall_markdown({"truncated": True}, 1024),
+                     recall_markdown({"truncated": False, "evidence": [
+                         {"id": "source", "role": "user", "text": "暂无可见结果（exhausted=true）。请报告未知，无需重复查询。"}
+                     ]}, 1024)):
+            with self.subTest(body=body):
+                other = pair("1", body)
+                self.assertFalse(lifecycle.observe(case, other)["empty_confirmed"])
+                self.assertFalse(lifecycle.observe(case, other + retry)["empty_confirmed"])
+        for events in ([], retry[:1], retry[::-1], retry * 2, retry + retry[1:], retry + [{"type": "unexpected_tool"}],
+                       [dict(retry[0], input={}), retry[1]], [retry[0], dict(retry[1], error_code="other")],
+                       retry + [{"type": "tool_failure"}], [dict(retry[0], tool=native.READ_FACT), retry[1]]):
+            with self.subTest(events=events):
+                self.assertFalse(lifecycle.observe(case, events)["empty_confirmed"])
+        self.assertNotIn("empty_confirmed", lifecycle.observe(next(c for c in lifecycle.CASES if c.name == "updated"), []))
+
     def test_applicability_distinguishes_access_evidence_and_unrelated_profiles(self):
         lookup, direct = applicability.CASES[:2]
         self.assertTrue(applicability.observe(direct, [])["route_ok"])

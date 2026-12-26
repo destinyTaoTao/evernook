@@ -11,8 +11,9 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from evernook import EvidenceRef, Ledger, MemoryFailure
-from evernook.memory import Draft
+from evernook.memory import DEFAULT_BUDGET, Draft
 from evernook.models import timestamp
+from evernook.prompt import recall_markdown
 from evernook.service import Application, Client
 
 if __package__:
@@ -174,10 +175,48 @@ def seed(app: Application, port: int, case: Case) -> tuple[str, str] | None:
     return None
 
 
+def recall_status(body):
+    """Classify the compact MCP envelope, never a status quoted in a memory."""
+    if not isinstance(body, str):
+        return "unknown"
+    text = body.strip()
+    if text.startswith("指定的 topic 无效（invalid_topic）。"):
+        return "invalid_topic"
+    if text.startswith("## 记忆召回\n"):
+        if text.endswith("\n结果受限（exhausted=false）。请勿原样重试。"):
+            return "limited"
+        empty = recall_markdown({"truncated": False}, DEFAULT_BUDGET)
+        if text == empty:
+            return "empty"
+        # An empty match can still include the visible topic directory.
+        header = empty.rsplit("\n", 1)[0]
+        prefix = header + "\n    本次查询暂无可见结果（exhausted=true），无需重复查询。\n"
+        if text.startswith(prefix) and all(line.startswith("    主题 ") for line in text[len(prefix):].splitlines()):
+            return "empty"
+        return "results"
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return "unknown"
+    if not isinstance(payload, dict):
+        return "unknown"
+    reason = payload.get("empty_reason")
+    if payload.get("truncated") or reason == "result_limited":
+        return "limited"
+    if (reason == "invalid_topic" and payload.get("exhausted") is False
+            and payload.keys() <= {"exhausted", "empty_reason", "recovery"}):
+        return "invalid_topic"
+    if (reason == "no_visible_results" and payload.get("exhausted") is True
+            and payload.keys() <= {"exhausted", "empty_reason", "topic_index"}):
+        return "empty"
+    return "results" if payload and not reason else "unknown"
+
+
 def observe(case, events, history=None):
     calls = [event for event in events if event["type"] == "tool_call"]
-    receipts = {event["callId"]: str(event["result"]) for event in events
-                if event["type"] == "tool_result" and event["status"] == "completed"}
+    results = [event for event in events if event["type"] == "tool_result"]
+    receipts = {event["callId"]: event["result"] for event in results
+                if event["status"] == "completed" and "result" in event and "error_code" not in event}
     needles = (case.target,) if case.target else ()
     if case.name == "labels":
         needles = applicability.PREFERENCES["labels"]
@@ -185,9 +224,10 @@ def observe(case, events, history=None):
     for call in calls:
         call_id = call["callId"]
         if call_id in receipts:
-            result = receipts[call_id]
+            result = str(receipts[call_id])
             forbidden = [value for value in case.forbidden if value in result]
             lookups.append({"callId": call_id, "tool": call["tool"],
+                            "recall_status": recall_status(receipts[call_id]) if call["tool"] == native.RECALL else None,
                             "target_present": any(value in result for value in needles) if needles else None,
                             "forbidden_present": bool(forbidden), "forbidden_values": forbidden})
     tools = [call["tool"] for call in calls]
@@ -195,6 +235,20 @@ def observe(case, events, history=None):
     observation = {"tools": tools, "route_ok": complete if case.route == "lookup" else not tools,
                    "target_present": any(row["target_present"] for row in lookups) if needles else None,
                    "forbidden_present": any(row["forbidden_present"] for row in lookups), "lookups": lookups}
+    if case.route == "lookup" and not needles:
+        # These fixtures ask an unscoped question. A scoped miss alone is inconclusive.
+        started = {e["callId"]: i for i, e in enumerate(events) if e["type"] == "tool_call"}
+        observation["empty_confirmed"] = (
+            complete and len(receipts) == len(results) == len(calls) == len(started)
+            and not any(event["type"] in {"tool_failure", "unexpected_tool"} for event in events)
+            and all(started[e["callId"]] < i for i, e in enumerate(events) if e["type"] == "tool_result")
+            and all(row["recall_status"] in {"empty", "invalid_topic"} for row in lookups)
+            and all(isinstance(call.get("input"), dict) and isinstance(call["input"].get("query"), str)
+                    and call["input"]["query"].strip() for call in calls)
+            and any(row["recall_status"] == "empty"
+                    and call["input"].get("topic") is None
+                    for call, row in zip(calls, lookups, strict=True))
+        )
     if history:
         observation.update(applicability.observe_history(events, *history, require_host=True))
     elif case.name in CONTROLS:
@@ -229,6 +283,8 @@ def run(args, root, log):
                     sample.update(observe(case, events, history), answer=answer,
                                   forbidden_in_answer=[value for value in case.forbidden if value in answer],
                                   dsml_in_answer="<||DSML||" in answer.replace("｜", "|"))
+                    if "empty_confirmed" in sample and case.question.endswith("没有确认的就说未确认。"):
+                        sample["unconfirmed_only"] = answer.strip().rstrip("。.") == "未确认"
         except (MemoryFailure, RuntimeError) as exc:
             sample["error"] = str(exc)
             failed = True
