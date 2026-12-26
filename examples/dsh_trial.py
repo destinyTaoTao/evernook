@@ -13,6 +13,7 @@ import time
 from evernook import Ledger, MemoryFailure, Privacy
 from evernook.dsh_sync import sync_session
 from evernook.platform.paths import provision_private_directory, verify_private_directory
+from evernook.platform.trial import web_running
 from evernook.providers import ModelRouter
 from evernook.service import Client
 
@@ -116,7 +117,8 @@ def chat(root: Path, port: int, entry: Path, *, no_open: bool, processing: str =
                        "--host", "127.0.0.1", "--port", "0"]
             if no_open:
                 command.append("--no-open")
-            return subprocess.call(command, cwd=host / "workspace", env=env)
+            with web_running(root, port, processing):
+                return subprocess.call(command, cwd=host / "workspace", env=env)
         finally:
             if service.poll() is None:
                 service.terminate()

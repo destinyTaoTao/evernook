@@ -7,17 +7,31 @@ from datetime import date, timedelta
 import json
 import os
 from pathlib import Path
+import socket
 import sqlite3
 import subprocess
 import sys
+from time import monotonic
 from urllib.parse import urlsplit
 
 from evernook import Ledger, MemoryFailure, Privacy
 from evernook.platform.paths import provision_private_directory, verify_private_directory
+from evernook.platform.trial import web_mode
 from evernook.providers import ModelRouter
+from evernook.service import Client
 
 
 DAYS = 14
+PORT = 18766
+WEB_LABELS = {
+    "idle": "Web 尚未启动",
+    "starting": "正在启动 Web，等待服务确认",
+    "off": "本机服务在线    ·    云端整理已关闭",
+    "normal": "本机服务在线    ·    Normal 云端整理已开启，可能逐轮计费",
+    "configured": "本机服务在线    ·    请在启动窗口核对模型配置",
+    "occupied": "端口已占用    ·    无法核实当前服务的整理模式",
+    "unknown": "无法验证本机服务    ·    请检查启动窗口和试用目录",
+}
 METRICS = {
     "asked": "记忆问题", "correct": "答对", "missed": "应查未查", "irrelevant": "无关召回",
     "stale": "误用旧值", "corrections": "手动纠正", "useful": "正确沉淀", "omitted": "漏提",
@@ -164,10 +178,31 @@ def destinations(root):
     return "、".join(sorted(hosts))
 
 
+def web_status(root, port):
+    """Never infer consent from a checkbox, an occupied port, or a config file."""
+    try:
+        mode = web_mode(root, port)
+        if mode is None:
+            with socket.socket() as probe:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                try:
+                    probe.bind(("127.0.0.1", port))
+                except OSError:
+                    return "occupied"
+            return "idle"
+        token = root / "memory/trial-web-capture.token"
+        verify_private_directory(token.parent, extra_files=(token,))
+        client = Client(port, token.read_text(encoding="ascii").strip(), timeout=0.5)
+        client.call("capture.receipt", session="trial-readiness", source="check")
+        return mode
+    except (MemoryFailure, OSError, ValueError):
+        return "unknown"
+
+
 def command_for(root, action, *, normal=False):
     python = [sys.executable, "-I", "-B", "-X", "utf8"]
     if action in ("chat", "capture"):
-        command = [*python, str(root / "dsh_trial.py"), action, str(root), "--port", "18766"]
+        command = [*python, str(root / "dsh_trial.py"), action, str(root), "--port", str(PORT)]
         if action == "chat":
             command.extend(["--processing", "normal" if normal else "off"])
     elif action in ("watch", "inbox"):
@@ -233,13 +268,17 @@ class Panel:
         frame.pack(fill="both", expand=True)
         actions = ttk.Frame(frame)
         actions.pack(fill="x")
+        self.actions = {}
         for title, action in [("启动 Web", "chat"), ("选择采集", "capture"), ("观察任务", "watch"), ("核对提案", "inbox")]:
-            ttk.Button(actions, text=title, command=lambda a=action: self.start(a)).pack(side="left", padx=(0, 8))
+            button = ttk.Button(actions, text=title, command=lambda a=action: self.start(a))
+            button.pack(side="left", padx=(0, 8))
+            self.actions[action] = button
         self.normal = tk.BooleanVar(value=False)
-        option = ttk.Checkbutton(actions, text="本次用云模型整理 Normal（可能计费）", variable=self.normal)
-        option.pack(side="right")
-        if not (self.root / "models.normal.json").is_file():
-            option.configure(state="disabled", text="未配置 models.normal.json")
+        self.option = ttk.Checkbutton(actions, variable=self.normal)
+        self.option.pack(side="right")
+        self.starting_until = 0
+        self.web = ttk.Label(frame, font=("Microsoft YaHei UI", 10, "bold"), padding=(0, 8, 0, 0))
+        self.web.pack(anchor="w")
         ttk.Label(frame, text="Web 对话会发给 dsh 的模型。采集从所选会话开头同步。结束时先停采集，再停 Web。",
                   padding=(0, 10)).pack(anchor="w")
         body = ttk.Frame(frame)
@@ -293,6 +332,7 @@ class Panel:
         ttk.Label(frame, textvariable=self.status, padding=(0, 4), foreground="#215e50").pack(anchor="w")
         window.protocol("WM_DELETE_WINDOW", self.close)
         self.reload()
+        self.poll_web()
         window.update_idletasks()
         window.minsize(window.winfo_reqwidth(), window.winfo_reqheight())
 
@@ -300,8 +340,33 @@ class Panel:
         from tkinter import messagebox
         messagebox.showinfo("已保存的 14 天核对汇总", summary_text(self.days), parent=self.window)
 
+    def show_web(self):
+        mode = web_status(self.root, PORT)
+        if mode in ("off", "normal", "configured") or monotonic() >= self.starting_until:
+            self.starting_until = 0
+        elif mode in ("occupied", "idle"):
+            mode = "starting"
+        ready = mode == "idle"
+        self.web.configure(text=WEB_LABELS[mode],
+                           foreground="#885222" if mode in ("occupied", "unknown") else "#185a4f")
+        self.actions["chat"].configure(state="normal" if ready else "disabled")
+        configured = (self.root / "models.normal.json").is_file()
+        self.option.configure(state="normal" if ready and configured else "disabled",
+                              text="下次启动用云端整理 Normal（可能计费）" if configured else "未配置 models.normal.json")
+        if not ready or not configured:
+            self.normal.set(False)
+        return mode
+
+    def poll_web(self):
+        # Update the running mode without reloading or discarding a draft review.
+        if self.window.state() != "iconic":
+            self.show_web()
+        self.window.after(3000 if self.starting_until else 12000, self.poll_web)
+
     def start(self, action):
         from tkinter import messagebox
+        if action == "chat" and self.show_web() != "idle":
+            return
         normal = action == "chat" and self.normal.get()
         try:
             if normal and not messagebox.askokcancel(
@@ -312,8 +377,9 @@ class Panel:
                     parent=self.window, default="cancel"):
                 return
             launch(self.root, action, normal=normal)
-            if normal:
-                self.normal.set(False)
+            if action == "chat":
+                self.starting_until = monotonic() + 10
+                self.show_web()
             self.status.set("已请求打开独立窗口，请在该窗口确认运行结果。完成采集后点刷新。")
         except MemoryFailure:
             self.status.set("无法确认云模型地址，请检查 models.normal.json。")
@@ -382,6 +448,7 @@ class Panel:
         self.show(int(rows[0]))
 
     def refresh(self):
+        self.show_web()
         if self.discard():
             self.reload()
 

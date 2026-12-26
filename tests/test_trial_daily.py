@@ -4,13 +4,16 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from unittest import TestCase, skipUnless
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from evernook import Event, Ledger, MemoryFailure, Privacy
 from evernook import runs
+from evernook.platform.paths import provision_private_directory
+from evernook.platform.trial import web_mode, web_running
 
 
 @skipUnless(sys.platform == "win32", "dedicated Windows dsh trial")
@@ -119,6 +122,53 @@ class DailyTest(TestCase):
             self.assertEqual("--jobs" in args, action == "watch")
         with self.assertRaises(ValueError):
             command(self.home, "unexpected")
+
+    def test_runtime_releases_on_process_death_and_does_not_trust_an_unauthenticated_marker(self):
+        host = self.home / "trial-host"
+        provision_private_directory(host)
+        code = """
+import os, sys
+from pathlib import Path
+from evernook.platform.trial import web_mode, web_running
+root = Path(sys.argv[1])
+with web_running(root, 19001, 'normal'):
+    assert web_mode(root, 19001) == 'normal'
+    os._exit(0)
+"""
+        subprocess.run([sys.executable, "-I", "-B", "-c", code, self.home], check=True, timeout=10)
+        self.assertIsNone(web_mode(self.home, 19001))
+        with web_running(self.home, 19001, "off"):
+            self.assertEqual(web_mode(self.home, 19001), "off")
+            self.assertIsNone(web_mode(self.home, 19002))
+            self.assertEqual(self.daily.web_status(self.home, 19001), "unknown")
+        self.assertEqual((host / "web-19001.lock").read_bytes(), bytes(3))
+        with web_running(self.home, 19001, "configured"):
+            self.assertEqual(web_mode(self.home, 19001), "configured")
+            with web_running(self.home, 19001, "normal"):
+                self.assertEqual(self.daily.web_status(self.home, 19001), "unknown")
+        (host / "web-19001.lock").write_bytes(b"bad")
+        self.assertEqual(self.daily.web_status(self.home, 19001), "unknown")
+
+    def test_running_mode_is_independent_of_start_setting_and_form_draft(self):
+        panel = object.__new__(self.daily.Panel)
+        panel.root = self.home
+        panel.starting_until = 0
+        panel.web, panel.normal, panel.option = Mock(), Mock(), Mock()
+        panel.actions = {"chat": Mock()}
+        panel.reload = Mock()
+        (self.home / "models.normal.json").write_text("{}", encoding="utf-8")
+        for mode in ("normal", "off", "configured", "occupied", "unknown"):
+            with patch.object(self.daily, "web_status", return_value=mode), patch.object(self.daily, "launch") as launch:
+                panel.start("chat")
+                launch.assert_not_called()
+                panel.actions["chat"].configure.assert_called_with(state="disabled")
+                self.assertEqual(panel.option.configure.call_args.kwargs["state"], "disabled")
+                self.assertEqual(panel.web.configure.call_args.kwargs["text"], self.daily.WEB_LABELS[mode])
+                panel.normal.set.assert_called_with(False)
+        with patch.object(self.daily, "web_status", return_value="idle"):
+            self.assertEqual(panel.show_web(), "idle")
+            panel.actions["chat"].configure.assert_called_with(state="normal")
+        panel.reload.assert_not_called()
 
     def test_confirmation_shows_only_normal_destinations_and_refuses_unusable_config(self):
         route = {"model": "unit", "remote": True, "key_env": "TRIAL_KEY"}

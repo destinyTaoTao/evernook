@@ -5,6 +5,7 @@ from io import StringIO
 from pathlib import Path
 import runpy
 from shutil import which
+import socket
 import subprocess
 from tempfile import TemporaryDirectory
 from unittest import TestCase, skipUnless
@@ -36,6 +37,34 @@ class TrialLauncherTests(TestCase):
         self.assertEqual(reader.read_text(), read_token)
         with self.assertRaises(MemoryFailure):
             ledger.capture_receipt(read_token, "empty", "check")
+
+    def test_daily_runtime_reflects_authenticated_service_not_next_start_setting(self):
+        daily = runpy.run_path(str(Path(__file__).resolve().parents[1] / "examples/trial_daily.py"))
+        remote = {"base_url": "https://127.0.0.1:1", "model": "fixture", "remote": True}
+        settings = {"providers": {task: {"remote": remote} for task in ("micro", "dream")},
+                    "remote_tasks": ["micro", "dream"]}
+        config = self.root / "models.normal.json"
+        config.write_text(json.dumps(settings), encoding="utf-8")
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        status = daily["web_status"]
+        self.assertEqual(status(self.root, port), "idle")
+        other = self.root / "other"
+        other.mkdir()
+        self.launcher["setup"](other)
+
+        def while_running(*args, **kwargs):
+            self.assertEqual(status(self.root, port), mode)
+            self.assertEqual(status(other, port), "occupied")
+            config.write_text("{}", encoding="utf-8")
+            self.assertEqual(status(self.root, port), mode)
+            return 0
+
+        for mode in ("normal", "off"):
+            with patch("subprocess.call", side_effect=while_running), contextlib.redirect_stdout(StringIO()):
+                self.launcher["chat"](self.root, port, Path(__file__), no_open=True, processing=mode)
+            self.assertEqual(status(self.root, port), "idle")
 
     @skipUnless(which("node"), "the dsh trial guard requires Node.js")
     def test_guard_limits_tools_and_repairs_only_an_exhausted_current_turn(self):
