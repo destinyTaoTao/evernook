@@ -204,6 +204,14 @@ def viewer_server(ledger: Ledger, access: str, *, jobs: bool = False, local_mode
             pass
 
         def _send(self, status: int, body: bytes = b"", mime: str = "text/plain", *, etag: str | None = None) -> None:
+            try:
+                self._write_response(status, body, mime, etag)
+            except (ConnectionError, TimeoutError):
+                # A newer checkpoint can cancel this fetch during transmission.
+                # Never try to write a second HTTP status to the closed stream.
+                self.close_connection = True
+
+        def _write_response(self, status: int, body: bytes, mime: str, etag: str | None) -> None:
             self.send_response(status)
             if status != 304:
                 self.send_header("Content-Type", mime + "; charset=utf-8")

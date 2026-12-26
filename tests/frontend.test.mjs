@@ -1,0 +1,183 @@
+// Run the shipped scripts without a browser, network, real clipboard or ledger.
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import {test} from "node:test";
+import {setImmediate as settled} from "node:timers/promises";
+import vm from "node:vm";
+
+function element() {
+  const listeners = {};
+  return {
+    value:"", options:[], children:[], dataset:{}, style:{}, classList:{add(){}, remove(){}, toggle(){}},
+    addEventListener(event, fn) { listeners[event] = fn; },
+    fire(event) { return listeners[event]({preventDefault(){}}); },
+    add(){}, setAttribute(){}, removeAttribute(){}, focus(){}, scrollIntoView(){}, contains(){ return false; },
+    get childNodes() { return this.children; },
+    cloneNode(){ return element(); }, insertBefore(){}, click(){}, remove(){},
+    append(...items) { this.children.push(...items); },
+    replaceChildren(...items) { this.children = items; },
+    querySelector(selector) { return selector === "mark" ? null : element(); }
+  };
+}
+
+function page() {
+  const elements = {};
+  const el = id => elements[id] ??= element();
+  const document = {
+    documentElement:element(), body:element(), activeElement:element(), getElementById:el,
+    createElement:element, createElementNS:element, createTextNode:String, createDocumentFragment:element,
+    querySelectorAll:()=>[], querySelector:element, addEventListener(){}
+  };
+  const ctx = vm.createContext({
+    document, window:element(), navigator:{}, Option:class {}, TextEncoder, AbortController, AbortSignal,
+    location:{hash:"#test"}, sessionStorage:{setItem(){}}, history:{replaceState(){}},
+    setTimeout(){}, setInterval(){}, clearTimeout(){}, requestAnimationFrame(){}
+  });
+  const run = code => vm.runInContext(code, ctx);
+  const load = path => run(readFileSync(new URL("../" + path, import.meta.url), "utf8"));
+  return {el, ctx, run, load};
+}
+
+const result = (page, status = 200) => ({ok:status === 200, status, json:async()=>page});
+const memory = {id:"m:test", type:"memory", kind:"episode", label:"withdrawn", text:"withdrawn"};
+const graph = (checkpoint, nodes) => ({checkpoint, nodes, edges:[]});
+
+function viewer() {
+  const {el, ctx, run, load} = page();
+  el("graph-view").hidden = el("records").hidden = true;
+  const server = {stamp:"A", posts:0, exports:0, query:()=>result(graph("A", [memory]))};
+  ctx.getComputedStyle = () => ({getPropertyValue:()=>""});
+  ctx.XMLSerializer = class { serializeToString() { return "<svg/>"; } };
+  ctx.Blob = Blob;
+  ctx.URL = {createObjectURL() { server.exports++; return "blob:test"; }};
+  ctx.fetch = async (url, options) => {
+    if (url === "/overview") {
+      const stamp = server.stamp;
+      if (options.headers["If-None-Match"] === stamp) return result(null, 304);
+      return {...result({checkpoint:stamp, pending_total:0}), headers:{get:()=>stamp}};
+    }
+    assert.equal(url, "/query");
+    server.posts++;
+    return server.query(JSON.parse(options.body));
+  };
+  for (const script of ["watch", "explorer", "graph"]) load("src/evernook/web/" + script + ".js");
+  run('data = {checkpoint:"A"}; overviewEtag = "A"');
+  return {el, run, server, tick:()=>run("refresh()")};
+}
+
+for (const view of ["graph", "memories", "evidence_detail"]) {
+  test(view + " ignores the late pre-withdrawal response even if subsequent polls are 304", async () => {
+    const {run, el, server, tick} = viewer();
+    let resolveOld;
+    server.query = () => new Promise(resolve => { resolveOld = resolve; });
+    if (view === "graph") run('showView("graph")');
+    else if (view === "memories") run('explorer.open({resource:"memories"})');
+    else run('explorer.open({resource:"evidence_detail", id:"test"})');
+    server.stamp = "B";
+    server.query = () => view === "graph" ? result(graph("B", [])) :
+      view === "memories" ? result({checkpoint:"B", items:[], total:0}) : result({error:"item_unavailable"}, 400);
+    await tick();
+    const old = view === "graph" ? graph("A", [memory]) : view === "memories" ?
+      {checkpoint:"A", items:[memory], total:1} : {checkpoint:"A", text:"withdrawn", id:"test", role:"user"};
+    resolveOld(result(old));
+    await settled();
+    await tick();
+    await tick();
+    assert.equal(server.posts, 2);
+    assert.doesNotMatch(JSON.stringify(el(view === "graph" ? "graph-svg" : "catalog-results")), /withdrawn/);
+    if (view === "evidence_detail") assert.match(el("catalog-info").textContent, /不可见/);
+  });
+}
+
+test("failed graph refresh removes old content and retries on 304", async () => {
+  const {run, el, server, tick} = viewer();
+  await run('showView("graph")');
+  assert.match(JSON.stringify(el("graph-svg")), /withdrawn/);
+  server.stamp = "B";
+  server.query = () => result(null, 503);
+  await tick();
+  assert.doesNotMatch(JSON.stringify(el("graph-svg")), /withdrawn/);
+  assert.equal(el("graph-export").disabled, true);
+  server.query = () => result(graph("B", [{...memory, label:"updated"}]));
+  await tick();
+  assert.match(JSON.stringify(el("graph-svg")), /updated/);
+  assert.equal(el("graph-export").disabled, false);
+  await tick();
+  assert.equal(server.posts, 3);
+});
+
+test("transient detail failure retries on 304, then stops once current", async () => {
+  const {run, el, server, tick} = viewer();
+  server.query = () => result(null, 503);
+  run('explorer.open({resource:"evidence_detail", id:"test"})');
+  await settled();
+  assert.match(el("catalog-info").textContent, /未能读取/);
+  server.query = () => result({checkpoint:"A", id:"test", text:"recovered", role:"user"});
+  await tick();
+  assert.match(JSON.stringify(el("catalog-results")), /recovered/);
+  await tick();
+  assert.equal(server.posts, 2);
+});
+
+test("export checks visibility again before creating a file", async () => {
+  const {run, el, server} = viewer();
+  await run('showView("graph")');
+  server.stamp = "B";
+  server.query = () => result(graph("B", []));
+  await el("graph-export").fire("click");
+  assert.equal(server.exports, 0);
+  assert.equal(el("graph-export").disabled, true);
+  assert.doesNotMatch(JSON.stringify(el("graph-svg")), /withdrawn/);
+});
+
+test("an unchanged graph is exportable without fetching it again", async () => {
+  const {run, el, server} = viewer();
+  await run('showView("graph")');
+  await el("graph-export").fire("click");
+  assert.equal(server.posts, 1);
+  assert.equal(server.exports, 1);
+});
+
+test("an evidence anchor with no memory edges remains visible", async () => {
+  const {run, el, server} = viewer();
+  server.query = args => result(args.focus_id ? {...graph("A", [
+    {type:"evidence", id:"e:only", raw_id:"only", label:"standalone", text:"standalone"}
+  ]), focus:"e:only"} : graph("A", []));
+  await run('memoryGraph.open("e:only")');
+  assert.equal(server.posts, 1);
+  assert.equal(el("graph-view").hidden, false);
+  assert.match(JSON.stringify(el("graph-svg")), /standalone/);
+  assert.equal(el("graph-inspector").hidden, false);
+});
+
+test("desktop replay keeps the source key but no snippet or visibility promise", async () => {
+  const {ctx, el, run, load} = page();
+  el("compose").elements = {privacy:Object.assign([], {value:"normal"})};
+  el("pair").elements = {capture:[]};
+  el("agents").hidden = true;
+  let nonce = 0;
+  ctx.crypto = {getRandomValues:array=>array.fill(++nonce)};
+  const ids = [];
+  ctx.window.__TAURI__ = {core:{async invoke(_, {action}) {
+    if (action.op === "start") return {root:"test", port:1, version:"test"};
+    ids.push(action.id);
+    if (ids.length === 1) throw "response_lost";
+    return {id:"0123456789", created:false};
+  }}};
+  load("desktop/ui/desktop.js");
+  await settled();
+  el("text").value = "withdrawn";
+  el("compose").fire("input");
+  el("compose").fire("submit");
+  await settled();
+  assert.equal(el("text").value, "withdrawn");
+  await el("retry").onclick();
+  el("compose").fire("submit");
+  await settled();
+  assert.equal(ids.length, 2);
+  assert.equal(ids[0], ids[1]);
+  assert.equal(el("text").value, "");
+  assert.doesNotMatch(run("JSON.stringify(sessionNotes)"), /withdrawn/);
+  assert.match(JSON.stringify(el("recent-list")), /01234567/);
+  assert.doesNotMatch(el("note-status").textContent, /可在记忆观察台查看/);
+});

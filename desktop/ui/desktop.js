@@ -185,7 +185,7 @@ function renderRecentNotes() {
     tag.textContent = item.privacy === "private" ? "私密" : "普通";
     const snippet = document.createElement("span");
     snippet.className = "recent-snippet";
-    snippet.textContent = item.label;
+    snippet.textContent = "回执 " + item.id.slice(0, 8);
     const at = document.createElement("span");
     at.className = "recent-time";
     at.textContent = item.at;
@@ -195,14 +195,11 @@ function renderRecentNotes() {
   list.replaceChildren(frag);
 }
 
-function recordSessionNote(saved, text, privacy) {
-  const compact = " ".concat(text).trim().replace(/\s+/g, " ");
-  const label = privacy === "private"
-    ? "私密手记已入账 · 回执 " + String(saved.id || "").slice(0, 8)
-    : (compact.length > 44 ? compact.slice(0, 44) + "…" : compact);
+function recordSessionNote(saved, privacy) {
+  // A replay can acknowledge a note that has since been hidden.
   const at = new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
-  if (!sessionNotes.some(item => item.id && item.id === saved.id)) {
-    sessionNotes.unshift({ id: saved.id, privacy, label, at });
+  if (!sessionNotes.some(item => item.id === saved.id)) {
+    sessionNotes.unshift({ id: saved.id, privacy, at });
     if (sessionNotes.length > 5) sessionNotes.pop();
     renderRecentNotes();
   }
@@ -224,11 +221,11 @@ $("compose").addEventListener("submit", event => {
       feedback("note-status", "正在保存…");
       const saved = await invoke(pending);
       pending = null;
-      recordSessionNote(saved, text, privacy);
+      recordSessionNote(saved, privacy);
       $("text").value = "";
       edit();
-      feedback("note-status", (saved.created ? "已保存" : "已核对，手记已存在") +
-        (privacy === "private" ? "。私密手记不会出现在观察台。" : "。可在记忆观察台查看原话。"), "good");
+      feedback("note-status", (saved.created ? "已保存。" : "已核对原回执，未重复写入。") +
+        (privacy === "private" ? "私密手记不会出现在观察台。" : ""), "good");
       $("text").focus();
     } finally {
       $("text").readOnly = false;

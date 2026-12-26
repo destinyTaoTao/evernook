@@ -36,7 +36,7 @@ const memoryGraph = (() => {
 
   let raw = null;
   let readCheckpoint;
-  let activeRequest;
+  let activeRequest, requestedAt;
   let layoutMode = "chain"; // "chain" | "constellation"
   let showEvidence = true;
   let showTopics = false;
@@ -178,8 +178,8 @@ const memoryGraph = (() => {
       connected.add(e.source);
       connected.add(e.target);
     }
-    // Hide orphan evidence nodes when basis edges are hidden
-    visNodes = keptNodes.filter(n => n.type !== "evidence" || connected.has(n.id));
+    // A focused original may not have been used by any memory yet.
+    visNodes = keptNodes.filter(n => n.type !== "evidence" || n.id === raw.focus || connected.has(n.id));
     const finalIds = new Set(visNodes.map(n => n.id));
     visEdges = keptEdges.filter(e => finalIds.has(e.source) && finalIds.has(e.target));
     nodeMap = new Map(visNodes.map(n => [n.id, n]));
@@ -655,15 +655,16 @@ const memoryGraph = (() => {
   function renderSvg(refit = true) {
     const svg = lookup("graph-svg");
     const empty = lookup("graph-empty");
-    if (!svg) return;
+    if (!svg || !raw) return;
     computeVisibleGraph();
+    lookup("graph-export").disabled = !visNodes.length;
 
     const stats = lookup("graph-stats");
     if (stats && raw) {
       const mCount = visNodes.filter(n => n.type === "memory").length;
       const eCount = visNodes.filter(n => n.type === "evidence").length;
       stats.textContent = `${mCount} 记忆 · ${eCount} 原话 · ${visEdges.length} 关联` +
-        (raw.truncated ? `（展示近期 ${raw.shown_memories} / ${raw.total_memories}）` : "");
+        (raw.truncated ? "（仅展示部分关联）" : "");
     }
 
     if (!visNodes.length) {
@@ -877,7 +878,12 @@ const memoryGraph = (() => {
       lookup("graph-toggle-evidence").setAttribute("aria-pressed", "true");
     }
     syncFocusUI();
-    load(true);
+    if (lookup("graph-view").hidden) {
+      // Open the requested subgraph directly, without a speculative global query.
+      discardGraph();
+      return showView("graph");
+    }
+    return load(true);
   }
 
   function clearEgoFocus() {
@@ -888,7 +894,19 @@ const memoryGraph = (() => {
     load(true);
   }
 
-  function exportSvg() {
+  async function exportSvg() {
+    if (!raw || !visNodes.length || activeRequest || document.hidden || lookup("graph-view").hidden) return;
+    // Verify the latest ledger checkpoint before making an independent copy.
+    const page = raw;
+    const button = lookup("graph-export");
+    button.disabled = true;
+    const current = await refresh();
+    button.disabled = !raw || !visNodes.length || Boolean(activeRequest);
+    if (!current || button.disabled || document.hidden || lookup("graph-view").hidden) return;
+    if (raw !== page || page.checkpoint !== data.checkpoint) {
+      lookup("graph-stats").textContent = "图谱已更新，请核对后重新导出。";
+      return;
+    }
     const svg = lookup("graph-svg");
     const world = lookup("graph-world");
     if (!svg || !world || !visNodes.length) return;
@@ -971,13 +989,36 @@ const memoryGraph = (() => {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  async function load(force = false, overviewCheckpoint) {
-    if (lookup("graph-view").hidden || document.hidden) return;
-    if (!force && activeRequest) return;
-    if (!force && overviewCheckpoint && readCheckpoint === overviewCheckpoint) return;
+  function discardGraph() {
     activeRequest?.abort();
+    activeRequest = undefined;
+    raw = null;
+    readCheckpoint = undefined;
+    hoveredId = null;
+    dragState = null;
+    clearTimeout(filterTimer);
+    computeVisibleGraph();
+    positions.clear();
+    nodeElements.clear();
+    edgeElements = [];
+    lookup("graph-export").disabled = true;
+    lookup("graph-svg").replaceChildren();
+    lookup("graph-inspector").hidden = true;
+    lookup("graph-inspector-body").replaceChildren();
+    lookup("graph-empty").hidden = true;
+    lookup("graph-stats").textContent = "";
+  }
+
+  async function load(force = false, overviewCheckpoint = data?.checkpoint) {
+    if (!force && activeRequest && requestedAt === overviewCheckpoint) return;
+    if (!force && overviewCheckpoint && readCheckpoint === overviewCheckpoint) return;
+    const firstLoad = raw === null;
+    if (activeRequest || raw) discardGraph();
+    if (lookup("graph-view").hidden || document.hidden || !data) return;
     const controller = new AbortController();
     activeRequest = controller;
+    requestedAt = overviewCheckpoint;
+    lookup("graph-stats").textContent = "正在读取图谱…";
     syncFocusUI();
 
     const args = { resource: "graph", limit: 80 };
@@ -998,26 +1039,23 @@ const memoryGraph = (() => {
         body: JSON.stringify(args),
         signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)])
       });
-      if (!response.ok) {
-        if (egoFocusId && response.status === 400) {
-          egoFocusId = null;
-          pendingFocusId = null;
-          syncFocusUI();
-          activeRequest = undefined;
-          return load(true);
-        }
-        throw new Error("unavailable");
+      if (controller !== activeRequest) return;
+      if (egoFocusId && response.status === 400) {
+        readCheckpoint = overviewCheckpoint;
+        lookup("graph-stats").textContent = "无法读取此节点，请返回全局。";
+        return;
       }
+      if (!response.ok) throw new Error("unavailable");
       const payload = await response.json();
       if (controller !== activeRequest) return;
       readCheckpoint = payload.checkpoint;
-      const firstLoad = raw === null;
       raw = payload;
       syncTopicOptions();
       renderSvg(firstLoad || force || Boolean(pendingFocusId));
     } catch {
-      if (controller === activeRequest && !raw) {
-        lookup("graph-empty").hidden = false;
+      if (controller === activeRequest) {
+        discardGraph();
+        lookup("graph-stats").textContent = "图谱暂时无法读取，稍后自动重试。";
       }
     } finally {
       if (activeRequest === controller) activeRequest = undefined;
@@ -1025,33 +1063,17 @@ const memoryGraph = (() => {
   }
 
   function openNode(nodeId) {
-    pendingFocusId = nodeId || null;
-    if (nodeId && nodeId.startsWith("e:") && !showEvidence) {
-      showEvidence = true;
-      lookup("graph-toggle-evidence").setAttribute("aria-pressed", "true");
-    }
+    if (!raw || readCheckpoint !== data?.checkpoint || !nodeMap.has(nodeId)) return focusEgo(nodeId);
     showView("graph");
-    if (raw && nodeId && nodeMap.has(nodeId)) {
-      pendingFocusId = null;
-      selectNode(nodeId);
-    } else if (nodeId && (nodeId.startsWith("m:") || nodeId.startsWith("e:"))) {
-      focusEgo(nodeId);
-    } else {
-      load(true);
-    }
+    selectNode(nodeId);
   }
 
   function clear() {
-    activeRequest?.abort();
-    activeRequest = undefined;
-    raw = null;
-    readCheckpoint = undefined;
+    discardGraph();
     selectedId = null;
-    hoveredId = null;
+    pendingFocusId = null;
     egoFocusId = null;
     syncFocusUI();
-    lookup("graph-svg")?.replaceChildren();
-    lookup("graph-inspector").hidden = true;
   }
 
   // Wire up interactive canvas controls & toolbar

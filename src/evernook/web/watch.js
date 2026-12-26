@@ -421,6 +421,21 @@ function clearData(message, { banner = "", retryable = false } = {}) {
 
 lookup("offline-retry")?.addEventListener("click", refresh);
 
+function applyOverview(next) {
+  const previous = data;
+  data = next;
+  lookup("pending-count").textContent = String(next.pending_total);
+  lookup("pending-open").disabled = false;
+  lookup("pending-open").classList.toggle("has-pending", next.pending_total > 0);
+  if (JSON.stringify(previous?.distribution) !== JSON.stringify(next.distribution)) drawDistribution(next.distribution);
+  if (JSON.stringify(previous?.activity) !== JSON.stringify(next.activity)) drawActivity(next.activity);
+  if (previous?.entry_total !== next.entry_total || JSON.stringify(previous?.entries) !== JSON.stringify(next.entries))
+    drawEntries(next.entries, next.entry_total, next.local_mode, next.desktop);
+  if (JSON.stringify(previous?.reviews) !== JSON.stringify(next.reviews)) drawReviews(next.reviews);
+  if (!previous || previous.dream_at !== next.dream_at || JSON.stringify(previous.diagnostics) !== JSON.stringify(next.diagnostics))
+    drawJobs(next.diagnostics, next.dream_at, next.local_mode, next.desktop);
+}
+
 async function refresh() {
   const request = ++generation;
   clearTimeout(timer);
@@ -439,35 +454,19 @@ async function refresh() {
       });
       return;
     }
-    if (response.status === 304 && data) {
-      if (lookup("offline-bar")) lookup("offline-bar").hidden = true;
-      lookup("signal").textContent = "观察台已连接";
-      lookup("signal").classList.add("live");
-      lookup("sync").textContent = "同步于 " + new Date().toLocaleTimeString("zh-CN", {hour12:false});
-      timer = setTimeout(refresh, 3000);
-      return;
+    if (response.status !== 304 || !data) {
+      if (!response.ok) throw new Error();
+      const next = await response.json();
+      if (request !== generation) return;
+      overviewEtag = response.headers.get("ETag");
+      applyOverview(next);
     }
-    if (!response.ok) throw new Error();
-    const etag = response.headers.get("ETag");
-    const next = await response.json();
+    // A 304 validates only the overview. Queries can be behind or awaiting a retry.
+    await memoryGraph.refresh(data.checkpoint);
     if (request !== generation) return;
-    overviewEtag = etag;
+    if (!lookup("records").hidden) await explorer.refresh(data.checkpoint);
+    if (request !== generation) return;
     if (lookup("offline-bar")) lookup("offline-bar").hidden = true;
-    const previous = data;
-    data = next;
-    lookup("pending-count").textContent = String(next.pending_total);
-    lookup("pending-open").disabled = false;
-    lookup("pending-open").classList.toggle("has-pending", next.pending_total > 0);
-    if (JSON.stringify(previous?.distribution) !== JSON.stringify(next.distribution)) drawDistribution(next.distribution);
-    if (JSON.stringify(previous?.activity) !== JSON.stringify(next.activity)) drawActivity(next.activity);
-    if (previous?.entry_total !== next.entry_total || JSON.stringify(previous?.entries) !== JSON.stringify(next.entries))
-      drawEntries(next.entries, next.entry_total, next.local_mode, next.desktop);
-    if (JSON.stringify(previous?.reviews) !== JSON.stringify(next.reviews)) drawReviews(next.reviews);
-    if (!previous || previous.dream_at !== next.dream_at || JSON.stringify(previous.diagnostics) !== JSON.stringify(next.diagnostics))
-      drawJobs(next.diagnostics, next.dream_at, next.local_mode, next.desktop);
-    if (!lookup("records").hidden) await explorer.refresh(next.checkpoint);
-    if (!lookup("graph-view").hidden) await memoryGraph.refresh(next.checkpoint);
-    if (request !== generation) return;
     lookup("signal").textContent = "观察台已连接";
     lookup("signal").classList.add("live");
     lookup("sync").textContent = "同步于 " + new Date().toLocaleTimeString("zh-CN", {hour12:false});
@@ -478,6 +477,7 @@ async function refresh() {
     });
   }
   if (request === generation) timer = setTimeout(refresh, 3000);
+  return request === generation && Boolean(data);
 }
 
 document.addEventListener("visibilitychange", refresh);

@@ -10,7 +10,7 @@ const explorer = (() => {
     retry:"失败待重试", stale:"任务已被替代", model_unconfigured:"未配置模型", no_evidence:"缺少证据"};
   const results = lookup("catalog-results"), info = lookup("catalog-info");
   let route = {resource:"memories"}, stack = [], next = null, active, previous = "", readCheckpoint;
-  let overviewOrigin, highlight;
+  let overviewOrigin, highlight, requestedAt;
 
   function position() {
     const el = document.activeElement;
@@ -279,12 +279,15 @@ const explorer = (() => {
     return layout;
   }
 
-  async function refresh(overviewCheckpoint) {
-    if (lookup("records").hidden || document.hidden) return;
+  async function refresh(overviewCheckpoint = data?.checkpoint) {
+    if (lookup("records").hidden || document.hidden || !data) return;
+    // A changed ledger can invalidate visible text and even an in-flight response.
+    if ((active && requestedAt !== overviewCheckpoint) ||
+        (readCheckpoint && readCheckpoint !== overviewCheckpoint)) clear();
     if (active || (route.resource !== "runs" && overviewCheckpoint && readCheckpoint === overviewCheckpoint)) return;
     const request = new AbortController();
     active = request;
-    const startCheckpoint = overviewCheckpoint || data?.checkpoint;
+    requestedAt = overviewCheckpoint;
     let retryAfterChange = false;
     if (!previous) {
       info.textContent = "正在查询…";
@@ -350,7 +353,7 @@ const explorer = (() => {
       clear();
       // A withdrawn item or invalid filter will not heal every three seconds.
       // Retry on navigation or a changed ledger. Network failures still retry.
-      if (retryAfterChange) readCheckpoint = startCheckpoint;
+      if (retryAfterChange) readCheckpoint = overviewCheckpoint;
       if (["invalid_time_range","invalid_identifier","invalid_timestamp"].includes(error.message))
         lookup("extra-filters").open = true;
       info.textContent = error.message === "item_unavailable" ? "这条记录已不可见。可返回继续浏览。" :
