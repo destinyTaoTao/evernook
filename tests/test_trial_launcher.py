@@ -7,6 +7,7 @@ import runpy
 from shutil import which
 import socket
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
@@ -65,6 +66,53 @@ class TrialLauncherTests(TestCase):
             with patch("subprocess.call", side_effect=while_running), contextlib.redirect_stdout(StringIO()):
                 self.launcher["chat"](self.root, port, Path(__file__), no_open=True, processing=mode)
             self.assertEqual(status(self.root, port), "idle")
+
+    def test_new_launcher_uses_only_its_own_code_with_an_existing_trial(self):
+        script = Path(__file__).resolve().parents[1] / "examples/trial_daily.py"
+        daily = runpy.run_path(str(script))
+        home = self.root / "原日用 data"
+        home.mkdir()
+        self.launcher["setup"](home)
+        for name in ("trial_daily.py", "dsh_trial.py"):
+            (home / name).write_text("raise SystemExit(83)", encoding="utf-8")
+        with patch("subprocess.Popen") as popen:
+            daily["launch"](home, "capture")
+        args = popen.call_args.args[0]
+        self.assertEqual(args[:6], [sys.executable, "-I", "-B", "-X", "utf8", str(script)])
+        self.assertEqual(popen.call_args.kwargs["cwd"], script.parent)
+        self.assertEqual(args[6:], ["--trial-root", str(home), "--console", "capture"])
+        self.assertEqual(daily["command_for"](home, "chat")[5:8],
+                         [str(script.with_name("dsh_trial.py")), "chat", str(home)])
+        result = subprocess.run(args, input=b"\n", capture_output=True, cwd=script.parent, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("暂无日志", result.stdout.decode("utf-8"))
+        self.assertFalse((home / "trial-checks").exists())
+
+    def test_open_existing_trial_requires_the_correct_two_credentials_and_does_not_repair(self):
+        daily = runpy.run_path(str(Path(__file__).resolve().parents[1] / "examples/trial_daily.py"))
+        open_trial = daily["open_trial"]
+        memory = self.root / "memory"
+        writer = memory / "trial-web-capture.token"
+        token = writer.read_bytes()
+        self.assertEqual(open_trial(self.root).identity, Ledger(memory).identity)
+        other = self.root / "other"
+        other.mkdir()
+        for path in (Path("relative"), other, self.root / "memory" / ".."):
+            with self.assertRaises(MemoryFailure):
+                open_trial(path)
+        self.assertFalse(list(other.iterdir()))
+        self.launcher["setup"](other)
+        for wrong in (b"", (memory / "trial-web-recall.token").read_bytes(),
+                      (other / "memory/trial-web-capture.token").read_bytes()):
+            writer.write_bytes(wrong)
+            with self.assertRaises(MemoryFailure):
+                open_trial(self.root)
+            self.assertEqual(writer.read_bytes(), wrong)
+        writer.write_bytes(token)
+        expanded = Ledger(memory).pair("trial-web-capture", {"capture", "recall"})
+        writer.write_text(expanded, encoding="ascii")
+        with self.assertRaises(MemoryFailure):
+            open_trial(self.root)
 
     @skipUnless(which("node"), "the dsh trial guard requires Node.js")
     def test_guard_limits_tools_and_repairs_only_an_exhausted_current_turn(self):

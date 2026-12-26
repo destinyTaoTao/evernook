@@ -81,6 +81,17 @@ Windows 终端包提供独立的 dsh Web 入口。需要 Python 3.14（包含 Tk
 
 [首晚和日用工单](https://github.com/destinyTaoTao/evernook/issues/286)只记录数量、问题类型和另写的合成例子。不要上传真实对话、截图、账本或凭证。[64 个合成会话的真实模型对照](https://github.com/destinyTaoTao/evernook/issues/329#issuecomment-8091143524)只检验预置事实的读取。
 
+### 在新安装的程序中继续 0.5.1 日用
+
+在新版终端程序的安装目录打开 PowerShell。将下方路径换成自己已初始化的专用试用目录。该目录需保留原账本、独立的采集和只读配对、专用会话及核对表。无需运行 `setup`，也无需搬移数据或覆盖运行中的程序。
+
+~~~powershell
+$trial = Join-Path $env:LOCALAPPDATA 'EverNook-Local/Trial-0.5.1-14d'
+& '.\venv\Scripts\python.exe' -I -B -X utf8 '.\examples\trial_daily.py' --trial-root $trial
+~~~
+
+核对窗口与子进程使用同一套新版程序，读取原目录的账本、核对记录和配置。旧版 Web 运行时仍可查看统计，窗口会提示端口被占用，无法核实旧服务的整理模式。需要切换 Web 时，先停止原采集，再退出原 Web。在新版窗口重新选择整理选项，启动 Web 后再按需选择采集。不会自动沿用上次的云端授权或代选会话。
+
 ### 在新目录准备日用环境
 
 在校验并完整解压后的新版终端包根目录运行。安装器会拒绝已有目录。

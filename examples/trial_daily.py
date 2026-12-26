@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 from evernook import Ledger, MemoryFailure, Privacy
 from evernook.models import timestamp
-from evernook.platform.paths import provision_private_directory, verify_private_directory
+from evernook.platform.paths import external, provision_private_directory, verify_private_directory
 from evernook.platform.trial import web_mode
 from evernook.providers import ModelRouter
 from evernook.service import Client
@@ -24,6 +24,7 @@ from evernook.service import Client
 
 DAYS = 14
 PORT = 18766
+SCRIPTS = Path(__file__).resolve().parent
 WEB_LABELS = {
     "idle": "Web 尚未启动",
     "starting": "正在启动 Web，等待服务确认",
@@ -237,10 +238,32 @@ def web_status(root, port):
         return "unknown"
 
 
+def open_trial(root):
+    """An explicitly selected directory supplies data and pairings, never executable code."""
+    if not root.is_absolute() or len(root.drive) != 2 or root != external(root):
+        raise MemoryFailure("unsafe_trial_path")
+    verify_private_directory(root / "trial-host")
+    memory = root / "memory"
+    if memory.is_symlink() or memory.is_junction():
+        raise MemoryFailure("unsafe_trial_path")
+    tokens = {scope: memory / f"trial-web-{scope}.token" for scope in ("capture", "recall")}
+    if any(path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= 128
+           for path in tokens.values()):
+        raise MemoryFailure("invalid_trial_pairing")
+    verify_private_directory(memory, extra_files=tuple(tokens.values()))
+    ledger = Ledger(memory)
+    with ledger.transaction() as db:
+        for scope, path in tokens.items():
+            entry, scopes = ledger.authorize(db, path.read_text(encoding="ascii").strip(), scope)
+            if entry != f"trial-web-{scope}" or scopes != {scope}:
+                raise MemoryFailure("invalid_trial_pairing")
+    return ledger
+
+
 def command_for(root, action, *, normal=False):
     python = [sys.executable, "-I", "-B", "-X", "utf8"]
     if action in ("chat", "capture"):
-        command = [*python, str(root / "dsh_trial.py"), action, str(root), "--port", str(PORT)]
+        command = [*python, str(SCRIPTS / "dsh_trial.py"), action, str(root), "--port", str(PORT)]
         if action == "chat":
             command.extend(["--processing", "normal" if normal else "off"])
     elif action in ("watch", "inbox"):
@@ -254,10 +277,11 @@ def command_for(root, action, *, normal=False):
 
 def launch(root, action, *, normal=False):
     # A separate real console keeps approval interactive and errors readable.
-    args = [sys.executable, "-I", "-B", "-X", "utf8", str(root / "trial_daily.py"), "--console", action]
+    args = [sys.executable, "-I", "-B", "-X", "utf8", str(SCRIPTS / "trial_daily.py"),
+            "--trial-root", str(root), "--console", action]
     if action == "chat" and normal:
         args.append("--normal")
-    subprocess.Popen(args, cwd=root, creationflags=subprocess.CREATE_NEW_CONSOLE)
+    subprocess.Popen(args, cwd=SCRIPTS, creationflags=subprocess.CREATE_NEW_CONSOLE)
 
 
 def console(root, action, normal):
@@ -265,7 +289,7 @@ def console(root, action, normal):
     # A process-wide setting for another host must not opt this trial into display.
     env.pop("EVERNOOK_MANEKI_TOKEN_FILE", None)
     try:
-        result = subprocess.call(command_for(root, action, normal=normal), cwd=root, env=env)
+        result = subprocess.call(command_for(root, action, normal=normal), cwd=SCRIPTS, env=env)
         if result or action in ("capture", "inbox"):
             if result:
                 print("启动或运行失败。请检查上方提示、Web 服务和端口 18766。")
@@ -543,10 +567,15 @@ class Panel:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--trial-root", type=Path, help="继续使用已初始化的本机专用试用目录，需绝对路径")
     parser.add_argument("--console", choices=("chat", "capture", "watch", "inbox"))
     parser.add_argument("--normal", action="store_true")
     args = parser.parse_args()
-    root = Path(__file__).resolve().parent
+    root = args.trial_root or SCRIPTS
+    try:
+        existing = open_trial(root) if args.trial_root else None
+    except (OSError, MemoryFailure, ValueError, sqlite3.Error):
+        parser.error("无法继续该试用。请检查专用目录的绝对路径、账本权限及两项配对。")
     if args.console:
         sys.exit(console(root, args.console, args.normal))
 
@@ -555,7 +584,7 @@ if __name__ == "__main__":
 
     window = tk.Tk()
     try:
-        Panel(window, Ledger(root / "memory"))
+        Panel(window, existing or Ledger(root / "memory"))
         window.mainloop()
     except (OSError, MemoryFailure, ValueError, sqlite3.Error):
         window.withdraw()
