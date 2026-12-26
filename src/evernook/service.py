@@ -248,8 +248,12 @@ def server_for(application: Application, port: int) -> ThreadingHTTPServer:
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                # A capture may already be committed. Only the client can retry by source.
+                self.close_connection = True
 
         def do_POST(self) -> None:
             bound = cast(tuple[str, int], self.server.server_address)

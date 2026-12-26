@@ -11,7 +11,7 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from evernook import consolidation
 from evernook import Event, EvidenceRef, Ledger, MemoryFailure, Privacy
@@ -1528,6 +1528,46 @@ class WorkflowTests(TestCase):
         result = worker.status()["recent"][0]
         self.assertEqual((result["state"], result["partitions"]), ("retry", {"normal": "retry"}))
         self.assertEqual(worker.run_due(), "idle")
+
+    def test_capture_window_exit_during_headers_preserves_the_original_receipt(self):
+        payload = dict(session="fixture", source="first", role="user", text="synthetic note")
+        with server_for(Application(self.ledger), 0) as server:
+            client = Client(server.server_port, self.capture)
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with patch.object(server, "handle_error") as unhandled:
+                    with patch.object(server.RequestHandlerClass, "end_headers", side_effect=ConnectionResetError):
+                        with self.assertRaisesRegex(MemoryFailure, "service_unavailable"):
+                            client.call("capture", **payload)
+                    original = client.call("capture.receipt", session="fixture", source="first")
+                    retry = client.call("capture", receipt_details=True, **payload)
+                    self.assertFalse(retry["created"])
+                    self.assertEqual(retry["id"], original["id"])
+                    reader = Client(server.server_port, self.reader)
+                    self.assertEqual(reader.call("evidence", evidence=retry["id"])["text"], payload["text"])
+                    unhandled.assert_not_called()
+            finally:
+                server.shutdown()
+                thread.join(5)
+
+    def test_only_peer_disconnects_are_expected_during_rpc_body_write(self):
+        with server_for(Application(self.ledger), 0) as server:
+            for error in (BrokenPipeError, ConnectionAbortedError, OSError):
+                with self.subTest(error=error):
+                    handler = object.__new__(server.RequestHandlerClass)
+                    handler.request_version = "HTTP/1.0"
+                    handler.requestline = "POST /rpc HTTP/1.0"
+                    handler.close_connection = False
+                    handler.wfile = Mock()
+                    handler.wfile.write.side_effect = [None, error]
+                    if error is OSError:
+                        with self.assertRaises(OSError):
+                            handler._reply(200, b"fixture")
+                    else:
+                        handler._reply(200, b"fixture")
+                        self.assertTrue(handler.close_connection)
+                    self.assertEqual(handler.wfile.write.call_count, 2)
 
     def test_cross_process_host_service_auth_and_payload(self):
         app = Application(self.ledger)
