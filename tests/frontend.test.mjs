@@ -152,7 +152,7 @@ test("an evidence anchor with no memory edges remains visible", async () => {
 });
 
 test("desktop icons do not shadow action buttons", () => {
-  const html = readFileSync(new URL("../desktop/ui/index.html", import.meta.url), "utf8");
+  const html = readFileSync(new URL("../apps/desktop/ui/index.html", import.meta.url), "utf8");
   const ids = Array.from(html.matchAll(/\sid="([^"]+)"/g), match => match[1]);
   assert.deepEqual([...new Set(ids)], ids);
   for (const [, name] of html.matchAll(/<use href="#([^"]+)"/g)) assert.ok(ids.includes(name));
@@ -171,7 +171,7 @@ async function desktop(invoke) {
     if (action.op === "start") return {root:"test", port:1, version:"test"};
     return invoke(JSON.parse(JSON.stringify(action)));
   }}};
-  for (const script of ["models", "review", "desktop"]) load("desktop/ui/" + script + ".js");
+  for (const script of ["models", "review", "desktop"]) load("apps/desktop/ui/" + script + ".js");
   await settled();
   return {el, run, ctx};
 }
