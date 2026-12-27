@@ -5,6 +5,37 @@ use evernook_storage::{Ledger, now};
 use serde_json::json;
 
 #[test]
+fn hidden_proposals_do_not_consume_the_review_page() {
+    let f = Fixture::create();
+    let reviewer = f.ledger.pair("confirm", &["confirm"]).unwrap();
+    let list = || rpc(&f.ledger, &reviewer, "proposal.list", &json!({})).unwrap();
+    let proposals: Vec<_> = (0..32)
+        .map(|i| {
+            f.draft(
+                "fact",
+                &format!("paper{i}"),
+                &format!("样纸 {i}"),
+                json!({}),
+            )
+            .unwrap()
+        })
+        .collect();
+    let first = list();
+    let entries = first.as_array().unwrap();
+    assert_eq!(entries.len(), 30);
+    for (row, expected) in entries.iter().zip(&proposals) {
+        assert_eq!(row["id"], *expected);
+        f.ledger
+            .hide(row["sources"][0]["id"].as_str().unwrap(), false)
+            .unwrap();
+    }
+    let after = list();
+    assert_eq!(after.as_array().unwrap().len(), 2);
+    assert_eq!(after[0]["id"], proposals[30]);
+    assert_eq!(after[1]["id"], proposals[31]);
+}
+
+#[test]
 fn note_retries_recover_the_same_citation_and_never_resurrect_it() {
     let f = Fixture::create();
     let note = json!({"id":"fixture-note","text":"📌A-37 窗口","privacy":"normal"});

@@ -44,12 +44,16 @@ pub(crate) fn list(db: &Connection, token: &str) -> Result<Value> {
     let mut out = Vec::new();
     let mut stmt = db.prepare(
         "SELECT m.*,t.topic FROM memories m JOIN memory_topics t ON t.memory=m.id
-        WHERE m.state='pending' AND m.privacy<=? ORDER BY m.seq LIMIT 30",
+        WHERE m.state='pending' AND m.privacy<=? ORDER BY m.seq",
     )?;
     for row in stmt.query_map([tier], Record::from_row)? {
         let m = row?;
         if scope.visible(&m, true)? {
             out.push(m.item(db)?);
+            // Hidden sources and obsolete dependencies do not fill a review page.
+            if out.len() == 30 {
+                break;
+            }
         }
     }
     Ok(Value::Array(out))
