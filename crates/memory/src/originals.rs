@@ -22,6 +22,8 @@ use rusqlite::{OptionalExtension, Row};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
+mod situated;
+
 struct Source {
     id: String,
     role: String,

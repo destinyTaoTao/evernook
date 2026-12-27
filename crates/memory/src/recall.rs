@@ -236,6 +236,9 @@ impl<'a> Request<'a> {
             };
             originals.add(&mut bundle, &hits, false, budget, budget);
         }
+        if !exact && !self.deep && matching.records.is_empty() && vectors.is_empty() {
+            originals.situated(scope, &mut bundle)?;
+        }
         originals.filter(scope, &mut bundle)?;
         // Navigation never steals space from current facts or their sources.
         bundle["topic_index"] = json!([]);

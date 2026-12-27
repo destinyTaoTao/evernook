@@ -225,37 +225,69 @@ fn linked_selector_sees_only_current_summaries_and_can_supply_one_authorized_ori
 fn failed_or_invalid_selector_preserves_current_input_and_keeps_credentials_out_of_rows()
 -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let probe = &super::probes()[1];
-    for (index, (choice, reason)) in [
-        ("0", None),
-        ("1,2", Some("invalid_choice")),
-        ("password=synthetic-demo", Some("unsafe_model_input")),
-        ("", Some("dsh_turn_failed")),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let generate = |prompt: &str| {
-            if prompt.starts_with("Select ") {
-                if choice.is_empty() {
-                    return Err("dsh_turn_failed".into());
-                }
-                return Ok(reply(choice));
-            }
-            Ok(reply("password=synthetic-demo"))
-        };
-        let rows = super::prepare(
-            &temp.path().join(index.to_string()),
-            1,
-            probe,
-            Some(&generate),
-            true,
+    let probes = super::probes();
+    for (scene, expected) in [("demo", true), ("venue", false)] {
+        let probe = probes
+            .iter()
+            .find(|p| p.scene == scene && p.kind == "situated")
+            .unwrap();
+        let ledger = super::Ledger::create(temp.path().join(scene))?;
+        let (_, quote) = super::fixtures::seed(&ledger, probe.source)?;
+        let reader = ledger.pair("synthetic-host", &["recall"])?;
+        let current = super::rpc(
+            &ledger,
+            &reader,
+            "context",
+            &json!({"query":probe.question,"budget":super::BUDGET,"egress":true}),
         )?;
-        let row = &rows[0];
-        assert_eq!(row["exact_original"], false);
-        assert_eq!(row["selector_error"].as_str(), reason);
-        assert_eq!(row["answer_error"], "unsafe_model_input");
-        assert!(!row.to_string().contains("synthetic-demo"));
+        assert_eq!(super::has_quote(&current, quote), expected);
+        for (index, (choice, reason)) in [
+            ("0", None),
+            ("1,2", Some("invalid_choice")),
+            ("password=synthetic-demo", Some("unsafe_model_input")),
+            ("", Some("dsh_turn_failed")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let generate = |prompt: &str| {
+                if prompt.starts_with("Select ") {
+                    if choice.is_empty() {
+                        return Err("dsh_turn_failed".into());
+                    }
+                    return Ok(reply(choice));
+                }
+                Ok(reply("password=synthetic-demo"))
+            };
+            // Compare the complete packet, including IDs and timestamps, on the
+            // same ledger. A failed selection must neither add nor drop a quote.
+            let mut details = json!({});
+            let fallback = super::linked::select(
+                &ledger,
+                &reader,
+                probe.question,
+                current.clone(),
+                &generate,
+                &mut details,
+            )?;
+            assert_eq!(fallback, current);
+            assert_eq!(details["selector_error"].as_str(), reason);
+            assert!(!details.to_string().contains("synthetic-demo"));
+            let rows = super::prepare(
+                &temp.path().join(format!("{scene}-{index}")),
+                1,
+                probe,
+                Some(&generate),
+                true,
+            )?;
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            assert_eq!(row["arm"], "linked");
+            assert_eq!(row["exact_original"], expected);
+            assert_eq!(row["selector_error"].as_str(), reason);
+            assert_eq!(row["answer_error"], "unsafe_model_input");
+            assert!(!row.to_string().contains("synthetic-demo"));
+        }
     }
     Ok(())
 }
