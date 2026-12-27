@@ -7,6 +7,10 @@ conversations/
 exports/
 backups/
 models/
+!crates/models/
+/target/
+/crates/*/target/
+/apps/*/target/
 *.db
 *.db-*
 *.sqlite
