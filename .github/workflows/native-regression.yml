@@ -39,5 +39,10 @@ jobs:
       - run: cargo fmt --all --check
       - run: node --test tests/frontend.test.mjs apps/desktop/tests/capture.test.mjs tests/dsh/*.test.mjs tests/current-lookups.test.mjs
       - run: cargo build --locked -p evernook --bins
+      - name: Smoke test the actual CLI, desktop pipe and MCP
+        env:
+          CORE: ${{ github.workspace }}/target/debug/evernook${{ runner.os == 'Windows' && '.exe' || '' }}
+        shell: bash
+        run: cargo run --locked -p evernook-benchmarks --bin evernook-installed -- "$CORE"
       - run: cargo test --workspace --locked --no-fail-fast
       - run: cargo clippy --workspace --locked --all-targets --no-deps -- -D warnings
