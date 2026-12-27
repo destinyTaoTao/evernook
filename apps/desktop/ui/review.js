@@ -13,14 +13,49 @@ function setupReview() {
   const state = $("review-state"), search = $("review-search");
   const quote = $("revise-quote"), fact = $("revise-text");
   let item, cursor, next, generation = 0;
-  let factEdited = false, selectedQuote = "";
+  let factEdited = false, selectedQuote = "", initial = "", pauseId = 0;
+
+  function dirty() {
+    return Boolean(item && (fact.value !== initial || literalQuote() ||
+      (item.state === "current" && $("revise-action").value !== "change")));
+  }
+  const mark = () => markDraft("review", dirty());
+
+  // Leave edits in memory. Never show a cached passage until the core
+  // confirms that this exact source (including its partner) is still visible.
+  function pause() {
+    pauseId++;
+    $("review").dataset.paused = "true";
+    $("review-resume").hidden = false;
+  }
+
+  async function resume() {
+    const at = pauseId;
+    try {
+      if (item) {
+        const latest = await invoke({op:"inspect", id:item.id});
+        if (JSON.stringify(latest) !== JSON.stringify(item)) throw "item_unavailable";
+      } else {
+        await list(cursor);
+      }
+    } catch (error) {
+      if (!["item_unavailable", "proposal_unavailable"].includes(error)) throw error;
+      clear();
+      feedback("review-status", message(error), "bad");
+    }
+    if (at === pauseId) {
+      $("review").dataset.paused = "false";
+      $("review-resume").hidden = true;
+    }
+  }
 
   function closeDetail() {
     item = null;
     $("review-detail").hidden = true;
     $("review-reading").replaceChildren();
-    selectedQuote = quote.value = fact.value = "";
+    initial = selectedQuote = quote.value = fact.value = "";
     factEdited = false;
+    mark();
     $("quote-status").textContent = "";
     $("revise-submit").textContent = "提交待确认";
     $("partner-reading").replaceChildren();
@@ -131,6 +166,7 @@ function setupReview() {
     $("revise-action").value = "change";
     if (!$("revise").hidden) {
       fact.value = encoder.encode(row.text).length <= 4096 ? row.text : "";
+      initial = fact.value;
       guide();
       if (evidence) previewQuote();
     }
@@ -190,6 +226,7 @@ function setupReview() {
 
   fact.oninput = () => {
     factEdited = true;
+    mark();
     if (item?.state === "evidence") previewQuote();
   };
   function updateFact() {
@@ -198,6 +235,7 @@ function setupReview() {
       fact.value = encoder.encode(value).length <= 4096 ? value : "";
     }
     previewQuote();
+    mark();
   }
   quote.oninput = () => {
     selectedQuote = "";
@@ -225,10 +263,18 @@ function setupReview() {
     return perform(() => list());
   };
   state.onchange = $("review-first").onclick = () => perform(() => list());
-  search.oninput = () => { $("review-first").hidden = $("review-next").hidden = true; };
+  search.oninput = () => {
+    cursor = next = null;
+    $("review-first").hidden = $("review-next").hidden = true;
+  };
   $("review-next").onclick = () => perform(() => list(next));
-  $("review-back").onclick = () => perform(() => list(cursor));
-  $("revise-action").onchange = guide;
+  $("review-resume").onclick = () => perform(resume);
+  $("review-back").onclick = () => {
+    const back = () => perform(() => list(cursor));
+    if (!dirty()) return back();
+    confirmDiscard("返回列表会放弃这条未提交的修订。", "放弃修订", back);
+  };
+  $("revise-action").onchange = () => { guide(); mark(); };
 
   $("revise").onsubmit = event => {
     event.preventDefault();
@@ -267,6 +313,7 @@ function setupReview() {
 
   $("withdraw-preview").onclick = () => {
     if (item?.state !== "evidence") return;
+    $("withdraw-draft").hidden = !dirty();
     $("revise").hidden = true;
     $("withdraw-confirm").hidden = false;
     $("withdraw-turn").hidden = !item.partner;
@@ -293,5 +340,5 @@ function setupReview() {
       if (ticket === generation) await list(null, result.hidden === 2 ? "已撤回整轮问答。" : "已撤回这一条原话。");
     });
   };
-  return {clear, list};
+  return {list, pause, resume, dirty};
 }

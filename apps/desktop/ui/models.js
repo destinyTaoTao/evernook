@@ -20,6 +20,8 @@ function setupModels() {
     const unavailable = !online || busy || !saved;
     $("model-settings").disabled = unavailable;
     $("model-save").disabled = unavailable || !dirty || (mode.value === "remote" && !consent.checked);
+    $("model-restore").hidden = !dirty;
+    $("model-restore").disabled = unavailable;
     $("organize").disabled = unavailable || running || dirty || saved.mode === "off";
     $("organize").textContent = running ? "整理中…" : "立即整理";
   }
@@ -35,6 +37,7 @@ function setupModels() {
     $("schedule").hidden = at.disabled = !dream.checked;
     $("model-hint").textContent = dirty ? "设置尚未保存" : remote ? "已授权上述远端任务" : "";
     sync();
+    markDraft("models", dirty);
   }
 
   function fill(config) {
@@ -49,12 +52,18 @@ function setupModels() {
     fields();
   }
 
-  function reset() {
+  function pause() {
+    consent.checked = false;
+    sync();
+  }
+
+  function offline() {
     generation++;
     saved = undefined;
     running = false;
-    fill({mode:"off", base_url:"", model:"", key_env:"", at:"21:00", micro:false, dream:false});
-    $("model-summary").textContent = online ? "正在读取设置…" : "服务未连接";
+    pause();
+    if (!dirty) fill({mode:"off", base_url:"", model:"", key_env:"", at:"21:00", micro:false, dream:false});
+    $("model-summary").textContent = "服务未连接";
     $("model-jobs").textContent = "";
     $("model-recent").replaceChildren();
     feedback("model-error", "");
@@ -66,7 +75,7 @@ function setupModels() {
     const status = await invoke(action);
     if (ticket !== generation) return;
     const {config, jobs, recent} = status;
-    const reload = action.op === "configure" || !saved || (!dirty && JSON.stringify(saved) !== JSON.stringify(config));
+    const reload = action.op === "configure" || (!dirty && JSON.stringify(saved) !== JSON.stringify(config));
     saved = config;
     running = status.running;
     if (reload) fill(config);
@@ -121,6 +130,13 @@ function setupModels() {
     }, "model-status");
   };
   const refresh = () => request({op:"model_status"});
+  $("model-restore").onclick = () => {
+    if (!dirty || !saved || busy) return;
+    confirmDiscard("将恢复已保存的模型设置。", "放弃修改", () => {
+      if (saved) fill(saved);
+      feedback("model-status", "");
+    });
+  };
   $("model-refresh").onclick = () => run(refresh, "model-status");
   $("organize").onclick = () => {
     if ($("organize").disabled) return;
@@ -129,5 +145,5 @@ function setupModels() {
       feedback("model-status", "已请求整理。运行结果见下方记录。");
     }, "model-status");
   };
-  return {sync, reset, refresh};
+  return {sync, offline, pause, refresh, dirty:() => dirty};
 }

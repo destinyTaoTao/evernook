@@ -158,23 +158,102 @@ test("desktop icons do not shadow action buttons", () => {
   for (const [, name] of html.matchAll(/<use href="#([^"]+)"/g)) assert.ok(ids.includes(name));
 });
 
-async function desktop(invoke) {
+async function desktop(invoke, captureStatus = () => ({running:false})) {
   const {ctx, el, run, load} = page();
   el("compose").elements = {privacy:Object.assign([], {value:"normal"})};
-  el("pair").elements = {capture:[]};
-  el("models").hidden = el("review").hidden = el("agents").hidden = true;
+  el("pair").elements = {capture:Object.assign([], {value:"off"})};
+  const sections = ["write", "review", "models", "agents", "device"].map(id => Object.assign(el(id), {id, hidden:id !== "write"}));
+  ctx.document.querySelectorAll = selector => selector === "main section" ? sections : [];
+  el("discard").showModal = function () { this.open = true; };
+  el("discard").close = function () { this.open = false; this.onclose?.(); };
+  el("review-state").value = "pending";
   let nonce = 0;
   ctx.URL = URL;
   ctx.crypto = {getRandomValues:array=>array.fill(++nonce)};
   ctx.window.__TAURI__ = {core:{async invoke(command, {action}) {
     assert.equal(command, "manage");
     if (action.op === "start") return {root:"test", port:1, version:"test"};
+    if (action.op === "capture_status") return captureStatus();
     return invoke(JSON.parse(JSON.stringify(action)));
   }}};
   for (const script of ["models", "review", "desktop"]) load("apps/desktop/ui/" + script + ".js");
   await settled();
   return {el, run, ctx};
 }
+
+test("a delayed capture heartbeat cannot supersede the receipt for saving model settings", async () => {
+  const calls = [];
+  let follow, finish, config = {mode:"off", model:"", base_url:"", key_env:"", at:"21:00"};
+  const {el, run} = await desktop(async ({op, consent, ...args}) => {
+    calls.push(op);
+    if (op === "configure") {
+      await new Promise(resolve => { finish = resolve; });
+      config = args;
+    }
+    return {config, jobs:{}, recent:[], running:false};
+  }, () => follow || {running:true});
+  run('page("models")');
+  await settled();
+  el("model-mode").value = "remote";
+  el("model-name").value = "test";
+  el("model-micro").checked = true;
+  el("model-url").value = "https://example.invalid/v1";
+  el("model-form").oninput({target:el("model-name")});
+  el("model-consent").checked = true;
+  el("model-form").oninput({target:el("model-consent")});
+  let release;
+  follow = new Promise(resolve => { release = resolve; });
+  const pending = run("heartbeat()");
+  const saving = el("model-form").onsubmit(submit);
+  release({running:true});
+  await pending;
+  finish();
+  await saving;
+  assert.deepEqual(calls, ["model_status", "configure"]);
+  assert.equal(el("model-consent").checked, false);
+  assert.equal(el("model-restore").hidden, true);
+  assert.match(el("model-status").textContent, /已保存/);
+});
+
+test("the owner preserves private drafts and dirty settings but drops remote consent across pauses", async () => {
+  const calls = [];
+  const {el, run} = await desktop(action => {
+    calls.push(action.op);
+    if (action.op === "quit") return {};
+    return {config:{mode:"off", model:"", base_url:"", key_env:"", at:"21:00"}, jobs:{}, recent:[]};
+  });
+  el("compose").elements.privacy.value = "private";
+  el("text").value = "不应写盘";
+  run('page("models")');
+  await settled();
+  el("model-mode").value = "remote";
+  el("model-name").value = "example-unsaved";
+  el("model-form").oninput({target:el("model-name")});
+  el("model-consent").checked = true;
+  el("model-form").oninput({target:el("model-consent")});
+  run('page("write"); page("models")');
+  await settled();
+  assert.equal(el("model-name").value, "example-unsaved");
+  assert.equal(el("model-consent").checked, false);
+  assert.equal(el("model-save").disabled, true);
+  run('offline("core_stopped")');
+  await el("retry").onclick();
+  assert.equal(el("model-name").value, "example-unsaved");
+  run("requestQuit()");
+  assert.equal(el("discard").open, true);
+  assert.match(el("discard-reason").textContent, /手记.*模型/);
+  el("back").onclick();
+  assert.equal(el("models").hidden, false);
+  assert.equal(el("text").value, "不应写盘");
+  assert.equal(el("compose").elements.privacy.value, "private");
+  el("model-restore").onclick();
+  await el("leave").onclick();
+  assert.equal(el("model-name").value, "");
+  assert.equal(el("model-mode").value, "off");
+  run("requestQuit()");
+  await el("leave").onclick();
+  assert.deepEqual(calls.filter(op => op !== "model_status"), ["quit"]);
+});
 
 test("desktop replay keeps the source key but no snippet or visibility promise", async () => {
   const ids = [];
@@ -268,6 +347,77 @@ async function reviewFixture(state, text = "<b>sample</b>") {
   assert.equal(el("review-reading").children[0].children[1].textContent, row.text);
   return {el, calls, run, ctx};
 }
+
+test("a review draft survives page changes and reconnect, back and quit ask before discarding", async () => {
+  const {el, run, calls} = await reviewFixture("evidence", "原句甲。原句乙。");
+  el("review-search").value = "原句";
+  el("revise-quote").value = "原句乙。";
+  el("revise-quote").oninput();
+  el("revise-text").value = "更正后的内容";
+  el("revise-text").oninput();
+  run('page("device"); page("review")');
+  await settled();
+  assert.equal(el("review-search").value, "原句");
+  assert.equal(el("revise-text").value, "更正后的内容");
+  assert.equal(calls.at(-1).op, "inspect");
+  run('offline("core_stopped")');
+  await el("retry").onclick();
+  assert.equal(el("revise-quote").value, "原句乙。");
+  run("requestQuit()");
+  assert.equal(el("discard").open, true);
+  assert.match(el("discard-reason").textContent, /修订/);
+  el("back").onclick();
+  assert.equal(el("review").hidden, false);
+  await el("review-back").onclick();
+  assert.equal(el("discard").open, true);
+  el("back").onclick();
+  assert.equal(el("revise-text").value, "更正后的内容");
+  await el("review-back").onclick();
+  await el("leave").onclick();
+  assert.equal(el("review-detail").hidden, true);
+  assert.equal(el("revise-text").value, "");
+  assert.ok(calls.every(action => ["review", "inspect"].includes(action.op)));
+});
+
+test("returning to a withdrawn source does not resurface its content or quote", async () => {
+  let gone = false;
+  const {el, run} = await desktop(action => {
+    if (action.op === "review") return {items:[{id:"a",text:"原始内容"}], total:1};
+    if (gone) throw "item_unavailable";
+    return {id:"a", kind:"evidence", state:"evidence", text:"原始内容"};
+  });
+  run('page("review")');
+  await settled();
+  await el("review-list").children[0].onclick();
+  el("revise-quote").value = "原始";
+  el("revise-quote").oninput();
+  run('page("write")');
+  gone = true;
+  run('page("review")');
+  await settled();
+  assert.equal(el("review-detail").hidden, true);
+  assert.equal(el("revise-quote").value, "");
+  assert.equal(el("review-reading").children.length, 0);
+  assert.match(el("review-status").textContent, /不可用/);
+});
+
+test("a changed search cannot inherit the previous page's cursor on restore", async () => {
+  const calls = [];
+  const {el, run} = await desktop(action => {
+    calls.push(action);
+    return {items:[], total:3, next_cursor:"previous-page"};
+  });
+  run('page("review")');
+  await settled();
+  await el("review-next").onclick();
+  assert.equal(calls.at(-1).cursor, "previous-page");
+  el("review-search").value = "新查询";
+  el("review-search").oninput();
+  run('page("write"); page("review")');
+  await settled();
+  assert.equal(calls.at(-1).search, "新查询");
+  assert.equal(calls.at(-1).cursor, null);
+});
 
 for (const action of ["assert", "change", "correct"]) {
   test("draft action " + action + " requires a separate explicit decision", async () => {

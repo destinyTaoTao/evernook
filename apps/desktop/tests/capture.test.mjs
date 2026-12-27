@@ -76,6 +76,19 @@ async function owner(mode = "off") {
   return {calls, mock, el, run, select, consent, listeners, timers};
 }
 
+test("a fresh owner and a reconnected owner only inspect an existing follower", async () => {
+  const {calls, mock, el, run} = await owner("normal");
+  assert.deepEqual(calls.slice(0,2), [{op:"start"}, {op:"capture_status"}]);
+  run('page("write"); offline("core_stopped")');
+  mock.result = {...idle, running:true, completed_text_turns:2, captured_messages:4};
+  const previous = calls.length;
+  await el("retry").click();
+  assert.deepEqual(calls.slice(previous), [{op:"start"}, {op:"capture_status"}]);
+  assert.equal(el("capture-link").hidden, false);
+  assert.match(el("capture-count").textContent, /2.*4/);
+  assert.equal(el("capture-consent").checked, false);
+});
+
 test("the tray pauses UI polling even when the document stays visible and refreshes on return", async () => {
   const {calls, mock, el, run, consent, listeners, timers} = await owner("normal");
   consent();

@@ -72,6 +72,7 @@ const errors = {
 const captureLabels = { off: "仅读取", normal: "普通问答", private: "私密问答" };
 
 let online = false, busy = false, checking = false, pending = null, quitPending = false;
+let resumePending = false;
 let selected = "codex", profiles = [], checked = false;
 const sessionNotes = [];
 const currentTheme = () => document.documentElement.dataset.theme === "light" ? "light" : "dark";
@@ -114,6 +115,12 @@ function feedback(id, text, kind = "") {
   $(id).className = "feedback" + (kind ? " " + kind : "");
 }
 
+function markDraft(page, unsaved) {
+  for (const tab of tabs) {
+    if (tab.dataset.tab === page) tab.dataset.draft = String(unsaved);
+  }
+}
+
 function rowHealthy(row) {
   return Boolean(row && !row.error && row.recall === "ok" && ["ok", "off"].includes(row.writer));
 }
@@ -150,9 +157,9 @@ function offline(code) {
   $("health").textContent = "服务未启动";
   $("port-badge").hidden = true;
   $("address").textContent = "当前无法连接本机服务。";
-  models.reset();
+  models.offline();
   follower.reset();
-  review.clear();
+  review.pause();
   syncHostDots();
   sync();
 }
@@ -178,10 +185,21 @@ async function run(job, target = "message") {
   } finally {
     busy = false;
     sync();
-    if (quitPending) {
-      quitPending = false;
-      requestQuit();
+    afterWork();
+  }
+}
+
+function afterWork() {
+  if (busy || checking) return;
+  if (resumePending) {
+    resumePending = false;
+    if (online && !$("review").hidden && !document.hidden && poll !== null) {
+      return run(review.resume, "review-status");
     }
+  }
+  if (quitPending) {
+    quitPending = false;
+    requestQuit();
   }
 }
 
@@ -203,15 +221,18 @@ function start() {
       offline(error);
       return;
     }
-    if (!$("agents").hidden) await inspect(false);
+    // A newly created owner may attach to an already running follower.
+    await follower.refresh();
+    if (!$("agents").hidden) await inspect(false, false);
     if (!$("models").hidden) await models.refresh();
-    if (!$("review").hidden) await review.list();
+    if (!$("review").hidden) await review.resume();
   });
 }
 
 function edit() {
   const secret = mode() === "private";
   const size = byteLength();
+  markDraft("write", size > 0 || Boolean(pending));
   const ratio = Math.min(100, (size / 4096) * 100);
   const state = size > 4096 ? "bad" : size >= 3480 ? "warn" : "";
   $("compose").dataset.privacy = secret ? "private" : "normal";
@@ -443,14 +464,14 @@ function selectHost(host) {
   sync();
 }
 
-async function inspect(flush) {
+async function inspect(flush, checkFollower = true) {
   checked = false;
   selectHost(selected);
   const result = await invoke({ op: flush ? "flush" : "profiles" });
   profiles = result.profiles;
   checked = true;
   selectHost(selected);
-  if (follower.running() || profiles.some(row => row.entry === "dsh")) await follower.refresh();
+  if (checkFollower && (follower.running() || profiles.some(row => row.entry === "dsh"))) await follower.refresh();
   if (flush) {
     const total = key => profiles.reduce((sum, row) => sum + (row[key] || 0), 0);
     const failed = profiles.some(row => !rowHealthy(row));
@@ -483,15 +504,15 @@ $("pair").onsubmit = event => {
 };
 
 function page(id) {
-  if (busy) return;
-  if (id !== "review") review.clear();
-  if (id !== "models") models.reset();
+  if (busy || $("discard").open) return;
+  if (id !== "review") review.pause();
+  if (id !== "models") models.pause();
+  if (id !== "agents") $("capture-consent").checked = false;
   for (const tab of tabs) {
     if (tab.dataset.tab === id) tab.setAttribute("aria-current", "page");
     else tab.removeAttribute("aria-current");
   }
   for (const section of bodies) section.hidden = section.id !== id;
-  $("discard").hidden = true;
   feedback("message", "");
   $(id + "-heading").focus();
   if (id === "agents") {
@@ -500,7 +521,7 @@ function page(id) {
     else selectHost(selected);
   }
   if (id === "models" && online) run(models.refresh, "model-status");
-  if (id === "review" && online) run(() => review.list(), "review-status");
+  if (id === "review" && online) run(review.resume, "review-status");
 }
 
 const openViewer = () => run(() => invoke({ op: "viewer", theme: currentTheme() }));
@@ -511,7 +532,6 @@ $("recent-viewer").onclick = openViewer;
 $("folder").onclick = () => run(() => invoke({ op: "open" }));
 $("profile-folder").onclick = () => run(() => invoke({ op: "open", host: selected }));
 $("retry").onclick = start;
-$("leave").onclick = () => run(() => invoke({ op: "quit" }));
 
 $("copy-location").onclick = async () => {
   const path = $("location").textContent.trim();
@@ -524,30 +544,40 @@ $("copy-location").onclick = async () => {
   }
 };
 
+function confirmDiscard(reason, label, action) {
+  const dialog = $("discard");
+  if (dialog.open) return;
+  $("discard-reason").textContent = reason;
+  $("leave").textContent = label;
+  $("leave").onclick = () => {
+    if (!dialog.open || busy) return;
+    dialog.close();
+    return action();
+  };
+  dialog.showModal();
+  $("back").focus();
+}
+
 function requestQuit() {
-  if (busy) {
+  if ($("discard").open) return;
+  if (busy || checking) {
     quitPending = true;
     return;
   }
-  if (!$("text").value.trim()) {
-    $("leave").click();
-    return;
-  }
-  page("device");
-  $("discard").hidden = false;
-  $("back").focus();
+  const drafts = [];
+  if ($("text").value || pending) drafts.push("手记");
+  if (review.dirty()) drafts.push("修订");
+  if (models.dirty()) drafts.push("模型设置");
+  const quit = () => run(() => invoke({ op:"quit" }));
+  if (!drafts.length) return quit();
+  confirmDiscard("退出会停止本机服务，并放弃未保存的" + drafts.join("、") + "。", "放弃并退出", quit);
 }
 $("quit").onclick = requestQuit;
 window.__TAURI__?.event?.listen("request-quit", requestQuit);
-$("back").onclick = () => { page("write"); $("text").focus(); };
+$("back").onclick = () => $("discard").close();
 
 document.addEventListener("keydown", event => {
-  if (event.isComposing) return;
-  if (event.key === "Escape" && !$("discard").hidden) {
-    $("discard").hidden = true;
-    $("quit").focus();
-    return;
-  }
+  if (event.isComposing || $("discard").open) return;
   if (event.altKey && !event.ctrlKey && !event.metaKey) {
     const order = { "1": "write", "2": "agents", "3": "device" };
     if (order[event.key]) {
@@ -569,25 +599,36 @@ start();
 async function heartbeat() {
   if (poll === null || document.hidden) return;
   date();
-  if (!online || checking || busy) return;
+  if (!online || checking || busy || $("discard").open) return;
   checking = true;
   try {
     const watching = follower.running() || (!$("agents").hidden && selected === "dsh");
-    if (watching) await follower.refresh();
+    if (watching) {
+      await follower.refresh();
+      // Saving settings may have started since this background check began.
+      if (busy || !online || document.hidden || poll === null || $("discard").open) return;
+    }
     if (!$("models").hidden) await models.refresh();
     else if (!watching) await invoke({ op: "ping" });
   } catch (error) {
     if (["response_lost", "core_stopped"].includes(error)) offline(error);
     else feedback("message", message(error), "bad");
   }
-  finally { checking = false; }
+  finally { checking = false; afterWork(); }
 }
 
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden) review.clear();
-  else if (!$("review").hidden && online && !busy) run(() => review.list(), "review-status");
-  else heartbeat();
-});
+function visibility() {
+  if (document.hidden || poll === null) {
+    models.pause();
+    $("capture-consent").checked = false;
+    follower.sync();
+    review.pause();
+  } else if (!$("review").hidden && online) {
+    resumePending = true;
+    afterWork();
+  } else heartbeat();
+}
+document.addEventListener("visibilitychange", visibility);
 // Hiding the native parent can leave WebView2's document marked visible.
 // Only stop the UI timer. The native service continues following its log.
 let poll = setInterval(heartbeat, 5000);
@@ -595,8 +636,9 @@ window.__TAURI__?.event?.listen("tray-state", ({payload}) => {
   if (payload === true && poll !== null) {
     clearInterval(poll);
     poll = null;
+    visibility();
   } else if (payload === false && poll === null) {
     poll = setInterval(heartbeat, 5000);
-    heartbeat();
+    visibility();
   }
 });

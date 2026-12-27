@@ -107,6 +107,7 @@
         <span class="version-pill">仅普通记忆</span>
       </header>
       <p id="review-status" class="feedback" role="status"></p>
+      <button type="button" id="review-resume" class="secondary" data-service hidden>重新核对记录</button>
       <div id="review-browser">
         <form id="review-filter" autocomplete="off">
           <select id="review-state" aria-label="查看范围" data-service>
@@ -162,6 +163,7 @@
           </div>
         </form>
         <div id="withdraw-confirm" hidden>
+          <p class="lead" id="withdraw-draft" hidden>撤回后，这条原话和未提交的修订将从编辑区清除。</p>
           <h2 tabindex="-1" id="withdraw-heading">核对撤回范围</h2>
           <p class="lead">撤回后，这条原话及依赖它的记忆会隐藏，原始记录保留。其他复述与已发送的副本仍可能存在。</p>
           <div id="withdraw-turn" hidden>
@@ -222,6 +224,7 @@
           </fieldset>
           <div class="panel-actions">
             <button type="submit" class="primary" id="model-save">保存设置</button>
+            <button type="button" class="secondary" id="model-restore" hidden>放弃修改</button>
             <span class="lead" id="model-hint"></span>
           </div>
         </fieldset>
@@ -317,16 +320,9 @@
             <span class="mode-chip">本机 RPC</span>
           </div>
           <p id="address" class="endpoint"></p>
-          <p class="card-note">关闭窗口后，助手仍可通过环回端口连接。通过系统托盘或菜单栏重新打开忆栖。退出会停止本机服务，未保存的手记将丢失。</p>
+          <p class="card-note">关闭窗口后，本机服务继续运行，未保存的编辑保留在内存中。可从托盘或菜单栏打开。退出忆栖会停止服务。</p>
           <div class="card-actions">
             <button type="button" id="quit" class="danger-outline">退出忆栖</button>
-          </div>
-          <div id="discard" class="discard-box" hidden>
-            <p>还有手记未保存，确定放弃并退出吗？</p>
-            <div class="discard-actions">
-              <button type="button" id="back" class="secondary">返回编辑</button>
-              <button type="button" id="leave" class="danger-solid">放弃并退出</button>
-            </div>
           </div>
         </div>
       </div>
@@ -334,5 +330,13 @@
 
     <p id="message" class="feedback" role="alert"></p>
   </main>
+  <dialog id="discard" class="discard-box" aria-labelledby="discard-title" aria-describedby="discard-reason">
+    <h2 id="discard-title">还有未保存的修改</h2>
+    <p id="discard-reason"></p>
+    <div class="discard-actions">
+      <button type="button" id="back" class="secondary" autofocus>返回编辑</button>
+      <button type="button" id="leave" class="danger-solid">放弃并退出</button>
+    </div>
+  </dialog>
 </body>
 </html>
