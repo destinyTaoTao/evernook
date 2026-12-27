@@ -19,6 +19,7 @@ subtle = "2"
 hex = "0.4"
 httparse = "1"
 socket2 = { version = "0.6.7", features = ["all"] }
-
-[dev-dependencies]
+ruzstd = "0.9.1"
+same-file = "1"
 tempfile = "3"
+base64 = "0.22"

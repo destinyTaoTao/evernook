@@ -10,6 +10,10 @@ fn bad_options_cannot_enable_writes_or_bypass_the_token_file() {
         vec!["agent-hook", "folder", "--port", "8764"],
         vec!["agent-submit", "a", "b"],
         vec!["connect", "root", "codex", "--capture", "secret"],
+        vec!["agent-sync", "wrong", "log", "--privacy", "normal"],
+        vec!["dsh-sync", "log"],
+        vec!["dsh-sync", "log", "--privacy", "secret"],
+        vec!["dsh-turn", "session", "turn"],
     ] {
         let command = args.into_iter().map(String::from).collect::<Vec<_>>();
         let error = run_cli(&command).unwrap_err();
@@ -18,4 +22,17 @@ fn bad_options_cannot_enable_writes_or_bypass_the_token_file() {
             "invalid_arguments" | "invalid_port" | "invalid_privacy"
         ));
     }
+}
+
+#[test]
+fn only_listener_options_allow_an_ephemeral_port() {
+    let args = ["--port=0".to_string(), "root".into(), "--jobs".into()];
+    let options = evernook_host::Options::parse(&args, 1, &["--port"], &["--jobs"]).unwrap();
+    assert_eq!(options.positional, ["root"]);
+    assert_eq!(options.get("--jobs"), Some(""));
+    assert!(options.port().is_err());
+    assert_eq!(options.port_or(18765, true).unwrap(), 0);
+    let absent = evernook_host::Options::parse(&[], 0, &[], &[]).unwrap();
+    assert_eq!(absent.port_or(18765, true).unwrap(), 18765);
+    assert_eq!(absent.port().unwrap(), 8764);
 }

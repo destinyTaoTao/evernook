@@ -195,6 +195,17 @@ impl Agent {
         })
     }
 
+    pub(crate) fn into_dsh_writer(self, port: Option<u16>) -> Result<(Client, bool)> {
+        if self.host != "dsh" {
+            return Err("unsupported_hook".into());
+        }
+        if port.is_some_and(|port| port != self.port) {
+            return Err("port_mismatch".into());
+        }
+        let writer = self.writer.ok_or(DISABLED)?;
+        Ok((writer.client, writer.private))
+    }
+
     fn queue(&self) -> Result<Connection> {
         self.writer.as_ref().ok_or(DISABLED)?;
         verify_private_directory(&self.folder)?;

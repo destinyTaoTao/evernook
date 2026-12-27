@@ -111,10 +111,14 @@ impl<'a> Reader<'a> {
     }
 
     fn body(&mut self, headers: &[httparse::Header<'_>]) -> Result<Vec<u8>> {
+        self.fixed_body(headers, MAX_REQUEST)
+    }
+
+    fn fixed_body(&mut self, headers: &[httparse::Header<'_>], limit: usize) -> Result<Vec<u8>> {
         let length: usize = header(headers, "Content-Length")
             .and_then(|s| s.parse().ok())
             .ok_or("invalid_response")?;
-        if !(1..=MAX_REQUEST).contains(&length) || has_header(headers, "Transfer-Encoding") {
+        if !(1..=limit).contains(&length) || has_header(headers, "Transfer-Encoding") {
             return Err("invalid_response".into());
         }
         let mut body = Vec::with_capacity(length);
@@ -126,6 +130,66 @@ impl<'a> Reader<'a> {
         }
         Ok(body)
     }
+
+    fn chunks(&mut self, limit: usize) -> Result<Vec<u8>> {
+        let mut body = Vec::new();
+        loop {
+            let mut line = String::new();
+            self.input.by_ref().take(20).read_line(&mut line)?;
+            let size = line
+                .strip_suffix("\r\n")
+                .and_then(|s| usize::from_str_radix(s, 16).ok())
+                .filter(|n| *n <= limit - body.len())
+                .ok_or("invalid_response")?;
+            let at = body.len();
+            body.resize(at + size, 0);
+            self.input.read_exact(&mut body[at..])?;
+            let mut ending = [0u8; 2];
+            self.input.read_exact(&mut ending)?;
+            if ending != *b"\r\n" {
+                return Err("invalid_response".into());
+            }
+            if size == 0 {
+                return Ok(body);
+            }
+        }
+    }
+}
+
+/// Bounded JSON responses for an already connected local presentation runtime.
+/// Framing accepted here does not relax the stricter encrypted RPC format.
+pub(crate) fn local_json(
+    stream: &TcpStream,
+    timeout: Duration,
+    code: u16,
+    limit: usize,
+) -> Result<Value> {
+    let mut reader = Reader::new(stream, timeout, None);
+    let head = reader.head()?;
+    let mut fields = [httparse::EMPTY_HEADER; 64];
+    let mut response = httparse::Response::new(&mut fields);
+    if !response
+        .parse(&head)
+        .is_ok_and(|status| status.is_complete())
+        || response.code != Some(code)
+        || (code == 200
+            && (response.version != Some(1)
+                || response.headers.iter().any(|field| {
+                    field.name.eq_ignore_ascii_case("Connection")
+                        && !field.value.eq_ignore_ascii_case(b"keep-alive")
+                })))
+    {
+        return Err("invalid_response".into());
+    }
+    let body = if !has_header(response.headers, "Content-Length")
+        && header(response.headers, "Transfer-Encoding")
+            .is_some_and(|value| value.eq_ignore_ascii_case("chunked"))
+    {
+        reader.chunks(limit)?
+    } else {
+        reader.fixed_body(response.headers, limit)?
+    };
+    Ok(serde_json::from_slice(&body)?)
 }
 
 fn header<'a>(headers: &'a [httparse::Header<'_>], name: &str) -> Option<&'a str> {

@@ -1,5 +1,8 @@
 //! CLI host commands. Secrets and user-provided payloads never become arguments.
-use crate::{Agent, Client, connect, connections::read_private, rpc::MAX_REQUEST, serve_stdio};
+use crate::{
+    Agent, Client, connect, connections::read_private, rpc::MAX_REQUEST, run_headless, run_turn,
+    serve_stdio, sync_session,
+};
 use evernook_storage::{Ledger, Result, verify_private_directory};
 use serde_json::{Value, json};
 use std::{
@@ -7,15 +10,21 @@ use std::{
     env,
     io::{self, Read, Write},
     path::{Path, absolute},
+    time::Duration,
 };
 
-struct Options<'a> {
-    positional: Vec<&'a str>,
+pub struct Options<'a> {
+    pub positional: Vec<&'a str>,
     values: HashMap<&'a str, &'a str>,
 }
 
 impl<'a> Options<'a> {
-    fn parse(args: &'a [String], count: usize, values: &[&str], flags: &[&str]) -> Result<Self> {
+    pub fn parse(
+        args: &'a [String],
+        count: usize,
+        values: &[&str],
+        flags: &[&str],
+    ) -> Result<Self> {
         let mut words = args.iter().map(String::as_str);
         let mut positional = Vec::new();
         let mut options = HashMap::new();
@@ -53,17 +62,25 @@ impl<'a> Options<'a> {
         })
     }
 
-    fn get(&self, name: &str) -> Option<&'a str> {
+    pub fn get(&self, name: &str) -> Option<&'a str> {
         self.values.get(name).copied()
     }
 
-    fn port(&self) -> Result<u16> {
-        self.get("--port")
-            .unwrap_or("8764")
-            .parse::<u16>()
-            .ok()
-            .filter(|n| *n > 0)
-            .ok_or_else(|| "invalid_port".into())
+    pub fn port(&self) -> Result<u16> {
+        self.port_or(8764, false)
+    }
+
+    pub fn port_or(&self, default: u16, allow_zero: bool) -> Result<u16> {
+        let port = self
+            .get("--port")
+            .map(str::parse::<u16>)
+            .transpose()
+            .map_err(|_| "invalid_port")?
+            .unwrap_or(default);
+        if port == 0 && !allow_zero {
+            return Err("invalid_port".into());
+        }
+        Ok(port)
     }
 
     fn client(&self) -> Result<Client> {
@@ -143,6 +160,61 @@ pub fn run_cli(args: &[String]) -> Result<()> {
                 options.get("--name"),
                 port,
                 capture,
+            )?
+        }
+        "agent-sync" => {
+            let options = Options::parse(words, 2, &[], &["--follow"])?;
+            let (client, private) =
+                Agent::open(Path::new(options.positional[0]))?.into_dsh_writer(None)?;
+            sync_session(
+                &client,
+                Path::new(options.positional[1]),
+                private,
+                options.get("--follow").is_some(),
+                None,
+            )?
+        }
+        "dsh-sync" => {
+            let options = Options::parse(
+                words,
+                1,
+                &["--port", "--privacy", "--maneki-token-file"],
+                &["--follow"],
+            )?;
+            let private = match options.get("--privacy") {
+                Some("normal") => false,
+                Some("private") => true,
+                _ => return Err("invalid_privacy".into()),
+            };
+            sync_session(
+                &options.client()?,
+                Path::new(options.positional[0]),
+                private,
+                options.get("--follow").is_some(),
+                options.get("--maneki-token-file").map(Path::new),
+            )?
+        }
+        "dsh-turn" => {
+            let options = Options::parse(
+                words,
+                2,
+                &["--port", "--dsh-entry", "--maneki-token-file"],
+                &["--no-recall"],
+            )?;
+            let entry = absolute(options.get("--dsh-entry").ok_or("invalid_arguments")?)?;
+            let client = options.client()?;
+            let mut question = Vec::new();
+            io::stdin().lock().take(4097).read_to_end(&mut question)?;
+            run_turn(
+                &client,
+                options.positional[0],
+                options.positional[1],
+                std::str::from_utf8(&question).map_err(|_| "invalid_text")?,
+                |prompt| {
+                    run_headless(&entry, prompt, Duration::from_secs(90)).map(|reply| reply.text)
+                },
+                options.get("--no-recall").is_none(),
+                options.get("--maneki-token-file").map(Path::new),
             )?
         }
         "agent-hook" | "agent-submit" | "agent-status" | "agent-flush" => {
