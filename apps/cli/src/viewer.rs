@@ -27,30 +27,22 @@ const POLICY: &str = concat!(
     "base-uri 'none'; form-action 'none'\r\nConnection: close\r\n"
 );
 const ASSETS: [(&str, &str, &[u8]); 5] = [
-    (
-        "/",
-        "text/html",
-        include_bytes!("../../../src/evernook/web/index.html"),
-    ),
+    ("/", "text/html", include_bytes!("../web/index.html")),
     (
         "/watch.js",
         "text/javascript",
-        include_bytes!("../../../src/evernook/web/watch.js"),
+        include_bytes!("../web/watch.js"),
     ),
-    (
-        "/watch.css",
-        "text/css",
-        include_bytes!("../../../src/evernook/web/watch.css"),
-    ),
+    ("/watch.css", "text/css", include_bytes!("../web/watch.css")),
     (
         "/explorer.js",
         "text/javascript",
-        include_bytes!("../../../src/evernook/web/explorer.js"),
+        include_bytes!("../web/explorer.js"),
     ),
     (
         "/graph.js",
         "text/javascript",
-        include_bytes!("../../../src/evernook/web/graph.js"),
+        include_bytes!("../web/graph.js"),
     ),
 ];
 

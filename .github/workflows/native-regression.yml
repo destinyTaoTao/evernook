@@ -31,6 +31,14 @@ jobs:
       - name: Confirm Apple Silicon
         if: runner.os == 'macOS'
         run: test "$(uname -m)" = arm64
+      - name: Check the Rust-only product tree
+        shell: bash
+        run: |
+          legacy=$(git ls-files -- '*.py' '*.pyw' '*.spec' 'pyproject.toml' 'desktop/*' 'examples/*.cmd')
+          if [[ -n "$legacy" ]]; then
+            printf 'Unexpected legacy files\n%s\n' "$legacy"
+            exit 1
+          fi
       - name: Prepare Rust
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt,clippy
@@ -45,4 +53,11 @@ jobs:
         shell: bash
         run: cargo run --locked -p evernook-benchmarks --bin evernook-installed -- "$CORE"
       - run: cargo test --workspace --locked --no-fail-fast
+      - name: Exercise memory scenarios on isolated ledgers
+        shell: bash
+        run: |
+          cargo run --locked --bin evernook-scenarios -- all --offline
+          cargo run --locked --bin evernook-scenarios -- scenes --controls --plan-first --offline
+          cargo run --locked --bin evernook-eval -- situated --summary
+          cargo run --locked --bin evernook-eval -- profile
       - run: cargo clippy --workspace --locked --all-targets --no-deps -- -D warnings

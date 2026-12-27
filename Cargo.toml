@@ -12,7 +12,6 @@ members = [
     "apps/transfer",
     "benchmarks",
 ]
-exclude = ["desktop"]
 
 [workspace.package]
 version = "0.6.0"

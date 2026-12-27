@@ -16,7 +16,6 @@ const INPUTS: &[&str] = &[
     "benchmarks",
     "examples/dsh_trial_guard.mjs",
     "scripts/dsh_profile_observer.mjs",
-    "src/evernook/web",
 ];
 
 pub fn digest(file: &Path) -> Result<String> {
@@ -75,7 +74,9 @@ pub fn source(root: &Path, dest: &Path) -> Result<()> {
         copy_one(&root, dest, name)?;
     }
     ensure(
-        dest.join("apps/desktop/ui/index.html").is_file() && dest.join("Cargo.lock").is_file(),
+        dest.join("apps/desktop/ui/index.html").is_file()
+            && dest.join("apps/cli/web/index.html").is_file()
+            && dest.join("Cargo.lock").is_file(),
         "incomplete source tree",
     )?;
     Ok(())

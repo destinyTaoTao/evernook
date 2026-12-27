@@ -61,7 +61,7 @@ function viewer() {
     server.posts++;
     return server.query(JSON.parse(options.body));
   };
-  for (const script of ["watch", "explorer", "graph"]) load("src/evernook/web/" + script + ".js");
+  for (const script of ["watch", "explorer", "graph"]) load("apps/cli/web/" + script + ".js");
   run('data = {checkpoint:"A"}; overviewEtag = "A"');
   return {el, run, server, tick:()=>run("refresh()")};
 }
