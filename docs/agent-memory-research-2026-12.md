@@ -34,9 +34,9 @@ GitHub 活跃度为 12-05 查询快照。各项日期为默认分支最近提交
 
 ## 复测与下一步
 
-在 `8636e0d` 的源码环境，用 Python 3.14 运行 `./.venv/Scripts/python.exe scripts/eval_situated.py`。脚本用独立临时合成账本，逐行输出 `arm` 和 `exact_original`。无模型基线中，普通召回有 3/9 条目标原话进入最终输入，人工补入目标原话的 oracle 为 9/9。九例中包含应该克制的提问和本轮明确改要求的提问，这两个场景都可能适合省略旧记忆。命中计数用于定位输入缺口，产品指标应看回答是否适时采用记忆。 [评测脚本](../scripts/eval_situated.py) · [试用记录](trial.md#自然对话怎样使用记忆2026-12-02-源码实验)
+在 `8636e0d` 的源码环境，用 Python 3.14 运行 `./.venv/Scripts/python.exe scripts/eval_situated.py`。脚本用独立临时合成账本，逐行输出 `arm` 和 `exact_original`。无模型基线中，普通召回有 3/9 条目标原话进入最终输入，人工补入目标原话的 oracle 为 9/9。九例中包含应该克制的提问和本轮明确改要求的提问，这两个场景都可能适合省略旧记忆。命中计数用于定位输入缺口，产品指标应看回答是否适时采用记忆。 [评测脚本](https://github.com/destinyTaoTao/evernook/blob/78aa8fd8736c2c14cd8387e18850d49a87cc3d60/scripts/eval_situated.py) · [试用记录](https://github.com/destinyTaoTao/evernook/blob/78aa8fd8736c2c14cd8387e18850d49a87cc3d60/docs/trial.md#自然对话怎样使用记忆2026-12-02-源码实验)
 
-2026-12-05 已用真实 dsh 在隔离账本上完成跨宿主对照。自然排列、转题广播和本轮改口分别核对了模型收到的内容、实际工具调用和最终答案。原生宿主有一次读到了偏好并排对顺序，仍自行添加核对流程。扩大检索范围不能单独解决这个交付问题。真实长期使用的收益仍待验证。[三种场景的结果与复测命令](trial.md#真实-dsh-怎样使用已确认的偏好)
+2026-12-05 已用真实 dsh 在隔离账本上完成跨宿主对照。自然排列、转题广播和本轮改口分别核对了模型收到的内容、实际工具调用和最终答案。原生宿主有一次读到了偏好并排对顺序，仍自行添加核对流程。扩大检索范围不能单独解决这个交付问题。真实长期使用的收益仍待验证。[三种场景的结果与复测命令](https://github.com/destinyTaoTao/evernook/blob/78aa8fd8736c2c14cd8387e18850d49a87cc3d60/docs/trial.md#真实-dsh-怎样使用已确认的偏好)
 
 ## 对标报告核验（2026-12-13）
 
@@ -57,7 +57,7 @@ LongMemEval 的知识更新、跨会话推理和无据克制可用于设计留�
 | 建议 | 核验与取舍 |
 | --- | --- |
 | 写入前查旧事实 | [原版本选择](https://github.com/destinyTaoTao/evernook/blob/ca07a88f632984a532373f1feffc15ee8896a322/src/evernook/meditation.py#L299-L331)在各分区按最近决定选至多 12 项，其中争议版本只提供 ID、槽位或其别名、争议状态和空正文。[后续修复](https://github.com/destinyTaoTao/evernook/blob/c1296b40773f1f61ed49da757e10d70e81a3fc2e/src/evernook/consolidation.py#L74-L81)先选生效版本再分区，争议版本须仍可修订才能入选。其他现值可以作为背景，进入修订目标还需通过[写入资格检查](https://github.com/destinyTaoTao/evernook/blob/c1296b40773f1f61ed49da757e10d70e81a3fc2e/src/evernook/meditation.py#L324-L335)。漏掉旧项会让模型无法指向该版本，不能断言必然写出重复事实。优先在原来的 12 项内按用户本轮原话补选，保留近期多数位置。用实际请求、待审提案和批准后的版本链验证。[#332](https://github.com/destinyTaoTao/evernook/issues/332) |
-| 扩大自动接纳和观察页审批 | [自动采纳画像](../src/evernook/memory.py)仅限少量整句偏好。后台也可自动保存情景、洞见及符合条件的事项和关怀。事实与经验须确认。可信交互端可用独立的 `confirm` 或 `private_confirm` 凭据，通过 [`proposal.decide`](hosts.md#用户确认) 提交绑定提案的用户确认回执。先统计积压、误采纳与撤回成本。保持 [现行确认要求](requirements.md)，观察页及 MCP 继续只读。宽松匹配可以用于发现候选，不能据此判定用户已同意。 |
-| 本机向量成为标准配置 | [ANN](../src/evernook/vector.py)覆盖四种派生记忆，每分区最多取 12 个标识，不传相似度。画像和原话未纳入。[候选融合](../src/evernook/memory.py)会合并词法与向量重合的 ID，并按时效和热度调整排序，尚无相似度门槛或语义去重。保留可选模型，先用固定样本比较同义提问、精确编号、无关查询和隐私过滤后的收益。 |
-| 回复关联与冻结前缀 | [dsh 同步](../src/evernook/dsh_sync.py)把用户消息和随后完成的助手答复归为一轮。助手追问后的用户短答通常落在下一轮。只靠同轮编号或相邻次序无法区分回复与转题。按需 MCP 返回的资料也未必位于系统前缀。先测实际漏召和缓存读量，再决定是否改捕获契约。 |
+| 扩大自动接纳和观察页审批 | [自动采纳画像](https://github.com/destinyTaoTao/evernook/blob/78aa8fd8736c2c14cd8387e18850d49a87cc3d60/src/evernook/memory.py)仅限少量整句偏好。后台也可自动保存情景、洞见及符合条件的事项和关怀。事实与经验须确认。可信交互端可用独立的 `confirm` 或 `private_confirm` 凭据，通过 [`proposal.decide`](hosts.md#用户确认) 提交绑定提案的用户确认回执。先统计积压、误采纳与撤回成本。保持 [现行确认要求](requirements.md)，观察页及 MCP 继续只读。宽松匹配可以用于发现候选，不能据此判定用户已同意。 |
+| 本机向量成为标准配置 | [ANN](https://github.com/destinyTaoTao/evernook/blob/78aa8fd8736c2c14cd8387e18850d49a87cc3d60/src/evernook/vector.py)覆盖四种派生记忆，每分区最多取 12 个标识，不传相似度。画像和原话未纳入。[候选融合](https://github.com/destinyTaoTao/evernook/blob/78aa8fd8736c2c14cd8387e18850d49a87cc3d60/src/evernook/memory.py)会合并词法与向量重合的 ID，并按时效和热度调整排序，尚无相似度门槛或语义去重。保留可选模型，先用固定样本比较同义提问、精确编号、无关查询和隐私过滤后的收益。 |
+| 回复关联与冻结前缀 | [dsh 同步](https://github.com/destinyTaoTao/evernook/blob/78aa8fd8736c2c14cd8387e18850d49a87cc3d60/src/evernook/dsh_sync.py)把用户消息和随后完成的助手答复归为一轮。助手追问后的用户短答通常落在下一轮。只靠同轮编号或相邻次序无法区分回复与转题。按需 MCP 返回的资料也未必位于系统前缀。先测实际漏召和缓存读量，再决定是否改捕获契约。 |
 | 优先扩展宿主 | 先以 [#329](https://github.com/destinyTaoTao/evernook/issues/329) 的实际回执验证读侧，另测后台更新。大批修订下的成本由 [#331](https://github.com/destinyTaoTao/evernook/issues/331) 单独测量。桌宠展示不代表已授权主动打扰。宿主写入、主动关怀和更宽审批都需要独立的权限与误用评估。 |
