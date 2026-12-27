@@ -22,7 +22,7 @@ fn reply(value: &Value) -> Result<()> {
 struct Owner<'a> {
     book: &'a Ledger,
     models: Arc<Models>,
-    port: u16,
+    service: &'a Service,
     follower: Option<DshFollower>,
 }
 impl Drop for Owner<'_> {
@@ -48,7 +48,7 @@ impl Owner<'_> {
             "model_status" | "configure" | "organize" => self.models.command(op, &msg),
             "review" | "inspect" | "decide" | "revise" | "withdraw" => owner(self.book, op, &msg),
             "profiles" | "flush" if empty => {
-                Ok(json!({"profiles":profiles(self.book,self.port,op=="flush",false)?}))
+                Ok(json!({"profiles":self.service.profiles(op=="flush")?}))
             }
             "connect" if count == 2 => {
                 let host = field("host")?;
@@ -66,7 +66,7 @@ impl Owner<'_> {
                 {
                     return Err("capture_running".into());
                 }
-                connect(self.book, host, None, self.port, capture)
+                connect(self.book, host, None, self.service.port(), capture)
             }
             "note" if count == 3 && matches!(field("privacy")?, "normal" | "private") => {
                 identifier(field("id")?)?;
@@ -86,7 +86,7 @@ impl Owner<'_> {
                 if !path.is_absolute() {
                     return Err("absolute_runtime_path_required".into());
                 }
-                let job = follow_dsh(&self.book.root.join("agent-dsh"), path, self.port)?;
+                let job = follow_dsh(&self.book.root.join("agent-dsh"), path, self.service.port())?;
                 let status = job.status();
                 self.follower = Some(job);
                 Ok(status)
@@ -129,13 +129,13 @@ fn next_frame(input: &mut impl BufRead) -> Result<Option<Value>> {
 
 pub fn run(book: Ledger, port: u16) -> Result<()> {
     let models = Arc::new(Models::desktop(&book)?);
-    let service = Service::start(&book, port, models.clone())?;
+    let service = Service::desktop(&book, port, models.clone())?;
     let viewer = Viewer::start(&book, true, true, false)?;
     let port = service.port();
     let mut owner = Owner {
         book: &book,
         models,
-        port,
+        service: &service,
         follower: None,
     };
     reply(&json!({"root":book.root,"port":port,"viewer":viewer.url}))?;

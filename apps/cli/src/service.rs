@@ -1,17 +1,79 @@
 //! One ledger service. Only explicitly listed operations cross the paired boundary.
-use evernook_host::{Server, serve};
+use evernook_host::{Server, profiles, serve};
 use evernook_memory::{self as memory, checkpoint};
 use evernook_models::{Models, job_status, query_runs};
-use evernook_storage::{Ledger, Result, authorize};
-use serde_json::Value;
+use evernook_storage::{Ledger, Result, authorize, now, token_hash};
+use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     sync::{
-        Arc,
+        Arc, Mutex,
         mpsc::{self, Sender},
     },
     thread::{self, JoinHandle},
     time::Duration,
 };
+
+type Digest = [u8; 32];
+
+#[derive(Default)]
+struct Counter {
+    count: u64,
+    last: Option<String>,
+}
+
+#[derive(Default)]
+struct Counts {
+    reads: Counter,
+    writes: Counter,
+}
+
+// Desktop only. Keep the most recently active pairings, never request data.
+#[derive(Default)]
+struct Activity(Mutex<VecDeque<(Digest, Counts)>>);
+
+impl Activity {
+    fn record(&self, token: &str, op: &str, reply: &Value) {
+        // Pairing probes (memory_map, capture.receipt) and replays stay invisible.
+        let read = match op {
+            "context" | "read_topic" | "read_fact" => true,
+            "capture.turn" if reply["created"] == true => false,
+            _ => return,
+        };
+        let id = token_hash(token);
+        let mut rows = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut counts = rows
+            .iter()
+            .position(|(key, _)| *key == id)
+            .and_then(|index| rows.remove(index))
+            .map(|(_, counts)| counts)
+            .unwrap_or_default();
+        let counter = if read {
+            &mut counts.reads
+        } else {
+            &mut counts.writes
+        };
+        counter.count = counter.count.saturating_add(1);
+        counter.last = Some(now());
+        if rows.len() == 512 {
+            rows.pop_back();
+        }
+        rows.push_front((id, counts));
+    }
+
+    fn summary(&self, reader: Option<Digest>, writer: Option<Digest>) -> Value {
+        let rows = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let empty = Counts::default();
+        let lookup = |id| {
+            rows.iter()
+                .find(|(key, _)| Some(*key) == id)
+                .map_or(&empty, |(_, counts)| counts)
+        };
+        let read = &lookup(reader).reads;
+        let write = &lookup(writer).writes;
+        json!({"reads":read.count,"last_read":read.last,"writes":write.count,"last_write":write.last})
+    }
+}
 
 fn dispatch(book: &Ledger, models: &Models, token: &str, op: &str, args: &Value) -> Result<Value> {
     if !args.is_object() {
@@ -54,16 +116,33 @@ fn refresh_local_views(book: &Ledger) {
 pub struct Service {
     book: Ledger,
     models: Arc<Models>,
+    activity: Option<Arc<Activity>>,
     listener: Option<Server>,
     stop: Sender<()>,
     worker: Option<JoinHandle<()>>,
 }
 impl Service {
     pub fn start(book: &Ledger, port: u16, models: Arc<Models>) -> Result<Self> {
+        Self::launch(book, port, models, None)
+    }
+    pub fn desktop(book: &Ledger, port: u16, models: Arc<Models>) -> Result<Self> {
+        Self::launch(book, port, models, Some(Arc::default()))
+    }
+    fn launch(
+        book: &Ledger,
+        port: u16,
+        models: Arc<Models>,
+        activity: Option<Arc<Activity>>,
+    ) -> Result<Self> {
         let ledger = book.clone();
         let rpc = models.clone();
+        let observer = activity.clone();
         let listener = serve(book, port, move |token, op, args| {
-            dispatch(&ledger, &rpc, token, op, args)
+            let reply = dispatch(&ledger, &rpc, token, op, args)?;
+            if let Some(observer) = &observer {
+                observer.record(token, op, &reply);
+            }
+            Ok(reply)
         })?;
         let ledger = book.clone();
         let (stop, stopped) = mpsc::channel();
@@ -90,6 +169,7 @@ impl Service {
         Ok(Self {
             book: book.clone(),
             models,
+            activity,
             listener: Some(listener),
             stop,
             worker: Some(worker),
@@ -97,6 +177,28 @@ impl Service {
     }
     pub fn port(&self) -> u16 {
         self.listener.as_ref().expect("running listener").port()
+    }
+    pub fn profiles(&self, flush: bool) -> Result<Value> {
+        let mut rows = profiles(&self.book, self.port(), flush, false)?;
+        if let Some(activity) = &self.activity {
+            self.book.read(|db| {
+                // Resolve current reader and writer on the owner's refresh only.
+                // Rotating either pairing detaches its old counts independently.
+                let mut keys = db.prepare(
+                    "SELECT
+                    (SELECT token_hash FROM clients WHERE entry = ?1 || '.recall'),
+                    (SELECT token_hash FROM clients WHERE entry = ?1)",
+                )?;
+                for row in rows.as_array_mut().ok_or("invalid_agent_profile")? {
+                    let entry = row["entry"].as_str().ok_or("invalid_agent_profile")?;
+                    let (reader, writer) =
+                        keys.query_row([entry], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                    row["activity"] = activity.summary(reader, writer);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(rows)
     }
 }
 impl Drop for Service {

@@ -889,6 +889,26 @@ kbd {
   font-variant-numeric: tabular-nums;
 }
 
+.agent-activity {
+  margin: 0 0 18px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 13px;
+}
+.agent-activity .pair-head { margin-bottom: 6px; }
+.activity-values {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 22px;
+  font-variant-numeric: tabular-nums;
+}
+#activity-hint {
+  margin: 6px 0 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--ink-secondary);
+}
+
 #permission {
   margin: 12px 0 20px;
   line-height: 1.6;

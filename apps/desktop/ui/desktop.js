@@ -160,6 +160,7 @@ function offline(code) {
   $("port-badge").hidden = true;
   $("address").textContent = "当前无法连接本机服务。";
   models.offline();
+  showActivity(null);
   follower.reset();
   review.pause();
   syncHostDots();
@@ -427,6 +428,25 @@ function permission() {
   $("generate").textContent = existing && existing.capture === capture() ? "核对配置" : "生成配置";
 }
 
+function activityLine(title, count, stamp) {
+  const last = stamp && new Date(stamp);
+  const time = last && Number.isFinite(last.getTime()) ? last.toLocaleString("zh-CN", {
+    month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit", second:"2-digit", hour12:false
+  }) : "";
+  return title + " " + count + " 次" + (time ? " · 最近 " + time : "");
+}
+
+function showActivity(row) {
+  const data = row?.activity;
+  const writable = row && row.capture !== "off";
+  $("agent-activity").hidden = !data;
+  $("activity-read").textContent = data ? activityLine("查询", data.reads, data.last_read) : "";
+  $("activity-write").hidden = !writable;
+  $("activity-write").textContent = data && writable ? activityLine("整轮写入", data.writes, data.last_write) : "";
+  $("activity-hint").textContent = data ? "仅统计当前配对的成功请求。查空也计数，配对检查和重复投递不计。" +
+    (row.entry === "dsh" && writable ? "日志采集进度另见下方。" : "") : "";
+}
+
 function selectHost(host) {
   $("capture-consent").checked = false;
   feedback("capture-status", "");
@@ -439,6 +459,7 @@ function selectHost(host) {
   $("agent-file").textContent = hosts[host][1];
   $("pair").elements.capture.value = row?.capture || "off";
   $("profile-folder").hidden = !row;
+  showActivity(checked && row && rowHealthy(row) ? row : null);
 
   if (!checked) {
     badge.textContent = online ? "检查中" : "离线";
@@ -532,6 +553,20 @@ function page(id) {
 
 const openViewer = () => run(() => invoke({ op: "viewer", theme: currentTheme() }));
 for (const tab of tabs) tab.onclick = () => page(tab.dataset.tab);
+$("activity-refresh").onclick = () => run(async () => {
+  const mode = capture();
+  const prior = profiles.find(row => row.entry === selected)?.capture;
+  const consent = $("capture-consent").checked;
+  feedback("agent-status", "");
+  await inspect(false);
+  const current = profiles.find(row => row.entry === selected);
+  if (current && rowHealthy(current) && current.capture === prior) {
+    $("pair").elements.capture.value = mode;
+    permission();
+    if (selected === "dsh" && !follower.running()) $("capture-consent").checked = consent;
+    feedback("agent-status", "已刷新调用记录。", "good");
+  }
+}, "agent-status");
 $("refresh").onclick = () => run(() => inspect(true), "agent-status");
 $("viewer").onclick = openViewer;
 $("recent-viewer").onclick = openViewer;

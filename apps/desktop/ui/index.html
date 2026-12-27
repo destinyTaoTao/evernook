@@ -255,6 +255,17 @@
           <div class="metric-tile"><span>采集范围</span><strong id="metric-capture">—</strong></div>
           <div class="metric-tile"><span>待发队列</span><strong id="metric-queue">—</strong></div>
         </div>
+        <div class="agent-activity" id="agent-activity" hidden>
+          <div class="pair-head">
+            <strong>本次服务启动后</strong>
+            <button type="button" id="activity-refresh" data-service class="secondary"><svg><use href="#icon-refresh"/></svg>刷新调用记录</button>
+          </div>
+          <div class="activity-values" aria-live="polite">
+            <span id="activity-read"></span>
+            <span id="activity-write"></span>
+          </div>
+          <p id="activity-hint"></p>
+        </div>
         <div class="choice" aria-label="接入权限" role="group">
           <label><input type="radio" name="capture" value="off" checked><span>仅读取</span></label>
           <label><input type="radio" name="capture" value="normal"><span>采集普通问答</span></label>

@@ -46,7 +46,7 @@ async function owner(mode = "off", view = null, onReady = null) {
       case "release": return {released:false};
       case "start": return {root:"synthetic", port:1, version:"test"};
       case "profiles": return {profiles:[{entry:"dsh", host:"dsh", recall:"ok",
-        writer:mock.mode === "off" ? "off" : "ok", capture:mock.mode, pending:0, ready:0}]};
+        writer:mock.mode === "off" ? "off" : "ok", capture:mock.mode, pending:0, ready:0, activity:mock.activity}]};
       case "connect": mock.mode = action.capture; return {files:["dsh.json"]};
       case "capture_start":
         if (typeof mock.choose.running === "boolean") mock.result = mock.choose;
@@ -83,6 +83,47 @@ async function owner(mode = "off", view = null, onReady = null) {
   };
   return {calls, mock, el, run, select, consent, listeners, timers, timeouts};
 }
+
+test("paired activity is per host, refreshes without flushing and clears offline", async () => {
+  const {mock, calls, el, select, run, consent} = await owner("normal");
+  assert.equal(el("agent-activity").hidden, true);
+  mock.activity = {reads:3, writes:1, last_read:"2026-12-24T00:00:00Z", last_write:null};
+  consent();
+  await el("activity-refresh").click();
+  assert.equal(el("agent-activity").hidden, false);
+  assert.match(el("activity-read").textContent, /查询 3 次 · 最近 /);
+  assert.equal(el("activity-write").textContent, "整轮写入 1 次");
+  assert.match(el("activity-hint").textContent, /日志采集/);
+  assert.equal(el("capture-consent").checked, true);
+  assert.equal(calls.some(row => row.op === "flush"), false);
+  select("codex");
+  assert.equal(el("agent-activity").hidden, true);
+  assert.equal(el("activity-read").textContent, "");
+  select("dsh");
+  mock.mode = "private";
+  consent();
+  await el("activity-refresh").click();
+  assert.equal(el("capture-consent").checked, false);
+  assert.equal(el("pair").elements.capture.value, "private");
+  run('offline("core_stopped")');
+  assert.equal(el("agent-activity").hidden, true);
+  assert.equal(el("activity-write").textContent, "");
+});
+
+test("read-only activity shows zero separately from an unpaired or old core", async () => {
+  const {mock, el, run} = await owner();
+  mock.activity = {reads:0, writes:0, last_read:null, last_write:null};
+  await run("inspect(false)");
+  assert.equal(el("activity-read").textContent, "查询 0 次");
+  assert.equal(el("activity-write").hidden, true);
+  el("pair").elements.capture.value = "private";
+  await el("activity-refresh").click();
+  assert.equal(el("pair").elements.capture.value, "private");
+  mock.activity = undefined;
+  await el("activity-refresh").click();
+  assert.equal(el("agent-activity").hidden, true);
+  assert.equal(el("activity-read").textContent, "");
+});
 
 test("a lost readiness response leaves the editor inert and retries the private view before editing", async () => {
   let attempts = 0;

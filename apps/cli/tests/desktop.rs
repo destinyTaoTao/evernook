@@ -22,10 +22,17 @@ impl Drop for Session {
 }
 impl Session {
     fn start(d: &TempDir, port: u16) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_evernook"))
-            .arg("desktop")
-            .arg(d.path().join("book"))
-            .args(["--port", &port.to_string()])
+        let mut s = Self::spawn(
+            Command::new(env!("CARGO_BIN_EXE_evernook"))
+                .arg("desktop")
+                .arg(d.path().join("book"))
+                .args(["--port", &port.to_string()]),
+        );
+        s.ready = s.receive();
+        s
+    }
+    fn spawn(command: &mut Command) -> Self {
+        let mut child = command
             .env_remove("EVERNOOK_TOKEN")
             .env_remove("DEEPSEEK_API_KEY")
             .stdin(Stdio::piped())
@@ -41,13 +48,11 @@ impl Session {
                 }
             }
         });
-        let mut s = Self {
+        Self {
             child,
             rx,
             ready: Value::Null,
-        };
-        s.ready = s.receive();
-        s
+        }
     }
     fn receive(&self) -> Value {
         serde_json::from_str(&self.rx.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap()
@@ -87,7 +92,7 @@ impl Session {
         stream.read_to_string(&mut s).unwrap();
         s
     }
-    fn stop(mut self) {
+    fn finish(&mut self) {
         drop(self.child.stdin.take());
         let start = Instant::now();
         while self.child.try_wait().unwrap().is_none() {
@@ -95,11 +100,201 @@ impl Session {
             sleep(Duration::from_millis(20));
         }
         assert!(self.child.wait().unwrap().success());
+    }
+    fn stop(mut self) {
+        self.finish();
         assert!(TcpStream::connect(self.url().0).is_err());
         assert!(
             TcpStream::connect(("127.0.0.1", self.ready["port"].as_u64().unwrap() as u16)).is_err()
         );
     }
+}
+
+fn activity(app: &mut Session, op: &str, entry: &str) -> Value {
+    let rows = app.send(json!({"op":op}));
+    let row = rows["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["entry"] == entry)
+        .unwrap();
+    row["activity"].clone()
+}
+
+fn check_activity(data: &Value, reads: u64, writes: u64) {
+    assert_eq!(data.as_object().map(|o| o.len()), Some(4));
+    assert_eq!(data["reads"], reads);
+    assert_eq!(data["writes"], writes);
+    for (name, count) in [("last_read", reads), ("last_write", writes)] {
+        if count == 0 {
+            assert_eq!(data.get(name), Some(&Value::Null));
+        } else {
+            assert!(chrono::DateTime::parse_from_rfc3339(data[name].as_str().unwrap()).is_ok());
+        }
+    }
+}
+
+fn client(dir: &TempDir, port: u16, host: &str, scope: &str) -> evernook_host::Client {
+    let path = dir.path().join(format!("book/agent-{host}/{scope}.token"));
+    evernook_host::Client::new(port, &std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn turn(id: &str) -> Value {
+    json!({"session":"synthetic","turn":id,"user":"fixture question","assistant":"fixture answer"})
+}
+
+#[test]
+fn desktop_activity_counts_one_new_turn_and_rejects_other_scopes_and_replays() {
+    let dir = TempDir::new().unwrap();
+    let mut app = Session::start(&dir, 0);
+    let port = app.ready["port"].as_u64().unwrap() as u16;
+    for host in ["codex", "generic"] {
+        assert_eq!(
+            app.send(json!({"op":"connect","host":host,"capture":"normal"}))["host"],
+            host
+        );
+    }
+    let reader = client(&dir, port, "generic", "recall");
+    let writer = client(&dir, port, "generic", "capture");
+    assert!(reader.call("profiles", &json!({})).is_err());
+    assert!(writer.call("flush", &json!({})).is_err());
+    assert!(reader.call("capture.turn", &turn("first")).is_err());
+    assert!(
+        writer
+            .call("context", &json!({"query":"synthetic-query"}))
+            .is_err()
+    );
+    let event = json!({"session":"synthetic","role":"user","source":"individual",
+        "text":"single message","receipt_details":true});
+    assert_eq!(writer.call("capture", &event).unwrap()["created"], true);
+    check_activity(&activity(&mut app, "profiles", "generic"), 0, 0);
+    assert_eq!(
+        writer.call("capture.turn", &turn("first")).unwrap()["created"],
+        true
+    );
+    let first = activity(&mut app, "flush", "generic");
+    check_activity(&first, 0, 1);
+    assert_eq!(
+        writer.call("capture.turn", &turn("first")).unwrap()["created"],
+        false
+    );
+    let mut conflict = turn("first");
+    conflict["assistant"] = json!("changed reply");
+    assert_eq!(
+        writer.call("capture.turn", &conflict).unwrap_err().0,
+        "source_conflict"
+    );
+    assert_eq!(activity(&mut app, "profiles", "generic"), first);
+    check_activity(&activity(&mut app, "profiles", "codex"), 0, 0);
+    app.stop();
+}
+
+#[test]
+fn desktop_activity_counts_successful_mcp_reads_per_entry_and_ignores_probes() {
+    let dir = TempDir::new().unwrap();
+    let mut app = Session::start(&dir, 0);
+    for host in ["codex", "generic"] {
+        assert_eq!(
+            app.send(json!({"op":"connect","host":host,"capture":"off"}))["host"],
+            host
+        );
+    }
+    check_activity(&activity(&mut app, "profiles", "codex"), 0, 0);
+    let mut mcp = Session::spawn(
+        Command::new(env!("CARGO_BIN_EXE_evernook-mcp"))
+            .args([
+                "mcp",
+                "--port",
+                &app.ready["port"].to_string(),
+                "--token-file",
+            ])
+            .arg(dir.path().join("book/agent-codex/recall.token")),
+    );
+    for (id, (name, arguments, reads, failed)) in [
+        ("memory_map", json!({}), 0, false),
+        ("read_topic", json!({"topic":"未知主题"}), 0, true),
+        ("recall", json!({"query":"synthetic-query"}), 1, false),
+        ("read_topic", json!({"topic":"软件开发"}), 2, false),
+        ("read_fact", json!({"slot":"unassigned"}), 3, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let call = mcp.send(json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":name,"arguments":arguments}}));
+        assert!(call["result"]["content"].is_array());
+        assert_eq!(call["result"]["isError"] == true, failed);
+        check_activity(&activity(&mut app, "profiles", "codex"), reads, 0);
+    }
+    mcp.finish();
+    check_activity(&activity(&mut app, "flush", "generic"), 0, 0);
+    check_activity(&activity(&mut app, "flush", "codex"), 3, 0);
+    app.stop();
+}
+
+#[test]
+fn desktop_activity_follows_independent_pair_rotations_and_ends_with_the_service() {
+    use evernook_storage::{Ledger, write_private};
+    let dir = TempDir::new().unwrap();
+    let mut app = Session::start(&dir, 0);
+    let port = app.ready["port"].as_u64().unwrap() as u16;
+    assert_eq!(
+        app.send(json!({"op":"connect","host":"generic","capture":"private"}))["capture"],
+        "private"
+    );
+    let book = Ledger::open(dir.path().join("book")).unwrap();
+    let folder = book.root.join("agent-generic");
+    let read =
+        |client: &evernook_host::Client| client.call("read_fact", &json!({"slot":"fixture"}));
+    let reader = client(&dir, port, "generic", "recall");
+    let writer = client(&dir, port, "generic", "capture");
+    read(&reader).unwrap();
+    read(&reader).unwrap();
+    let mut payload = turn("first");
+    payload["privacy"] = json!(1);
+    writer.call("capture.turn", &payload).unwrap();
+    let initial = activity(&mut app, "profiles", "generic");
+    check_activity(&initial, 2, 1);
+
+    // Rotate in the ledger before distributing the replacement. Stale files
+    // must not make a previous credential's activity look current.
+    let token = book.pair("generic.recall", &["recall"]).unwrap();
+    assert!(read(&reader).is_err());
+    let rotated = activity(&mut app, "profiles", "generic");
+    check_activity(&rotated, 0, 1);
+    assert_eq!(rotated["last_write"], initial["last_write"]);
+    write_private(&folder.join("recall.token"), token.as_bytes()).unwrap();
+    let new_reader = client(&dir, port, "generic", "recall");
+    read(&new_reader).unwrap();
+    let active = activity(&mut app, "profiles", "generic");
+    check_activity(&active, 1, 1);
+
+    let token = book.pair("generic", &["capture"]).unwrap();
+    assert!(writer.call("capture.turn", &turn("second")).is_err());
+    let rotated = activity(&mut app, "profiles", "generic");
+    check_activity(&rotated, 1, 0);
+    assert_eq!(rotated["last_read"], active["last_read"]);
+    write_private(&folder.join("capture.token"), token.as_bytes()).unwrap();
+    let new_writer = client(&dir, port, "generic", "capture");
+    assert_eq!(
+        new_writer.call("capture.turn", &payload).unwrap()["created"],
+        false
+    );
+    check_activity(&activity(&mut app, "flush", "generic"), 1, 0);
+    payload["turn"] = json!("second");
+    new_writer.call("capture.turn", &payload).unwrap();
+    check_activity(&activity(&mut app, "profiles", "generic"), 1, 1);
+    app.stop();
+
+    let mut next = Session::start(&dir, port);
+    check_activity(&activity(&mut next, "profiles", "generic"), 0, 0);
+    assert_eq!(
+        new_writer.call("capture.turn", &payload).unwrap()["created"],
+        false
+    );
+    read(&new_reader).unwrap();
+    check_activity(&activity(&mut next, "profiles", "generic"), 1, 0);
+    next.stop();
 }
 
 #[test]
