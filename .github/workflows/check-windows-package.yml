@@ -47,6 +47,23 @@ jobs:
             $name = Split-Path -Leaf $exe
             if ((Get-FileHash -LiteralPath $exe).Hash -ne (Get-FileHash -LiteralPath "$build\desktop\core\$name").Hash) { throw 'Unexpected installed binary' }
           }
+          $zip = @(Get-ChildItem -LiteralPath $packages -File -Filter '*-x64-Terminal.zip')
+          if ($zip.Count -ne 1) { throw 'Expected one terminal archive' }
+          Expand-Archive -LiteralPath $zip[0].FullName -DestinationPath "$build\extracted"
+          $terminal = "$build\extracted\terminal"
+          foreach ($name in 'evernook.exe', 'evernook-mcp.exe', 'evernook-trial.exe') {
+            if ((Get-FileHash -LiteralPath "$terminal\$name").Hash -ne (Get-FileHash -LiteralPath "$build\terminal\$name").Hash) { throw "Mismatch in ZIP for $name" }
+          }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $dumpbin = & $vswhere -latest -products '*' -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -Last 1
+          if (!$dumpbin) { throw 'Missing x64 dumpbin' }
+          foreach ($exe in @($core, $mcp, "$install\evernook-desktop.exe", "$terminal\evernook.exe", "$terminal\evernook-mcp.exe", "$terminal\evernook-trial.exe")) {
+            $imports = & $dumpbin /nologo /dependents $exe
+            if ($LASTEXITCODE -or !($imports -match '^\s*kernel32\.dll\s*$')) { throw "Cannot read imports for $exe" }
+            $unexpected = $imports -match '^\s*(?:msvcp\d[\w.]*|vcruntime\d[\w.]*|concrt\d[\w.]*|python[\w.]*|node)\.dll\s*$'
+            if ($unexpected) { throw "Unexpected runtime dependency in $exe $unexpected" }
+          }
+          Write-Output 'PASS no direct MSVC redistributable, Python or Node imports'
           & "$build\target\release\evernook-installed.exe" $core
           if ($LASTEXITCODE) { throw 'Installed smoke test failed' }
           & "$build\target\release\evernook-bench.exe" --enforce --mcp $mcp $core

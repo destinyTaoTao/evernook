@@ -49,6 +49,8 @@ Get-Content -LiteralPath "$out\packages\SHA256SUMS"
 
 去掉 `--with-webview2` 只生成常规安装包和终端包。加上它会额外生成含 WebView2 离线运行库的安装包，核查微软签名。打包同时运行 release 桌面测试和实际程序的隔离黑盒。交付文件在 `packages`，可直接验证的目录为 `desktop` 和 `terminal`，无需分发构建缓存、测试程序或源码副本。Windows 安装和卸载另由[隔离工作流](.github/workflows/check-windows-package.yml)验证。不要在仍有配对宿主运行的个人环境做覆盖安装测试。
 
+Windows 打包器对内核、MCP 和试用工具固定使用 `x86_64-pc-windows-msvc` 和静态 CRT。该次构建覆盖外部 Rust 编译标志，宿主工具和 Tauri 分开构建。Windows CI 用 `dumpbin /dependents` 核对安装后的桌面、内核、MCP 与解压后的三个终端程序，拒绝直接依赖 MSVC 可再发行运行库、Python 或 Node DLL 的程序。Windows 系统组件和桌面所需的 WebView2 仍需可用。
+
 ### 在 Apple Silicon 上构建
 
 ~~~sh

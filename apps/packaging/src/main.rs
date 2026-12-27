@@ -17,6 +17,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CLI: &str = "@tauri-apps/cli@2.13.1";
 const USAGE: &str = "evernook-package <new absolute output outside the checkout> [--with-webview2]";
 const WINDOWS: bool = cfg!(all(windows, target_arch = "x86_64"));
+const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
 const MAC: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
 
 fn ensure(value: bool, reason: &'static str) -> Result<()> {
@@ -96,11 +97,22 @@ impl Build {
     fn release(&self, name: &str) -> PathBuf {
         self.target.join("release").join(exe(name))
     }
+    fn product(&self, name: &str) -> PathBuf {
+        if WINDOWS {
+            self.target
+                .join(WINDOWS_TARGET)
+                .join("release")
+                .join(exe(name))
+        } else {
+            self.release(name)
+        }
+    }
     fn smoke(&self, core: &Path) -> Result<()> {
         run(self.command(self.release("evernook-installed")).arg(core))
     }
     fn binaries(&self) -> Result<PathBuf> {
-        run(self.command("cargo").args([
+        let mut products = self.command("cargo");
+        products.args([
             "build",
             "--locked",
             "--release",
@@ -109,7 +121,16 @@ impl Build {
             "-p",
             "evernook-trial",
             "--bins",
-        ]))?;
+        ]);
+        if WINDOWS {
+            // Apply the same CRT choice to Rust and native dependencies, but not
+            // to host tools or proc macros. Tauri sets its own linking flags.
+            products
+                .args(["--target", WINDOWS_TARGET])
+                .env_remove("CARGO_ENCODED_RUSTFLAGS")
+                .env("RUSTFLAGS", "-Ctarget-feature=+crt-static");
+        }
+        run(&mut products)?;
         let mut checks = self.command("cargo");
         checks.args([
             "build",
@@ -131,9 +152,9 @@ impl Build {
         let core_dir = self.out.join("desktop/core");
         fs::create_dir_all(&core_dir)?;
         let core = core_dir.join(exe("EverNookCore"));
-        fs::copy(self.release("evernook"), &core)?;
+        fs::copy(self.product("evernook"), &core)?;
         let mcp = core_dir.join(exe("evernook-mcp"));
-        fs::copy(self.release("evernook-mcp"), &mcp)?;
+        fs::copy(self.product("evernook-mcp"), &mcp)?;
         if MAC {
             for file in [&core, &mcp] {
                 run(Command::new("/usr/bin/codesign")
@@ -224,7 +245,7 @@ impl Build {
         let folder = self.out.join("terminal");
         fs::create_dir(&folder)?;
         for name in ["evernook", "evernook-mcp", "evernook-trial"] {
-            fs::copy(self.release(name), folder.join(exe(name)))?;
+            fs::copy(self.product(name), folder.join(exe(name)))?;
         }
         self.smoke(&folder.join(exe("evernook")))?;
         let target = if WINDOWS {
