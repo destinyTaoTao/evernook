@@ -1347,6 +1347,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "evernook-transfer"
+version = "0.6.0"
+dependencies = [
+ "crypto_box",
+ "curve25519-dalek",
+ "evernook-storage",
+ "hex",
+ "sha2",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
 name = "evernook-trial"
 version = "0.6.0"
 dependencies = [
