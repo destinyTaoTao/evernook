@@ -35,10 +35,7 @@ fn dispatch(book: &Ledger, models: &Models, token: &str, op: &str, args: &Value)
             page["checkpoint"] = Value::String(checkpoint(db, ceiling)?);
             Ok(page)
         }),
-        "context" => {
-            let ids = models.vector_ids(token, args)?;
-            memory::context(book, token, args, &ids)
-        }
+        "context" => models.context(token, args),
         "fact" | "read_fact" | "read_topic" | "memory_map" | "browse" | "proposal.list"
         | "proposal.decide" => memory::rpc(book, token, op, args),
         _ => Err("unknown_operation".into()),

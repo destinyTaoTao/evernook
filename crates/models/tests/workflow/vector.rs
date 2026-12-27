@@ -341,3 +341,29 @@ fn warm_index_does_not_outlive_its_published_snapshot() -> Result<()> {
     assert_eq!(server.calls(), 2);
     Ok(())
 }
+
+#[test]
+fn lexical_only_context_checks_access_and_filters_the_same_way_as_combined_recall() -> Result<()> {
+    let book = Book::new()?;
+    record(&book, "ordinary", "合成小桥编号 BR-641", 0)?;
+    record(&book, "private", "合成小桥编号 PR-817", 1)?;
+    let token = book.ledger.pair("lexical-only", &["recall"])?;
+    let providers = evernook_models::Models::new(&book.ledger, None)?;
+    let query = json!({"query":"合成小桥编号","deep":true});
+    let packet = providers.context(&token, &query)?;
+    assert!(packet.to_string().contains("BR-641"));
+    assert!(!packet.to_string().contains("PR-817"));
+    assert_eq!(
+        providers
+            .context(&token, &json!({"query":"password=sample"}))
+            .unwrap_err()
+            .0,
+        "unsafe_query"
+    );
+    book.ledger.pair("lexical-only", &["recall"])?;
+    assert_eq!(
+        providers.context(&token, &query).unwrap_err().0,
+        "permission_denied"
+    );
+    Ok(())
+}

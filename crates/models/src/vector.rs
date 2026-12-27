@@ -237,6 +237,22 @@ impl Models {
         result
     }
 
+    /// A lexical lookup authorizes and reads in one snapshot. Only a possible
+    /// outbound embedding request needs a separate preflight authorization.
+    pub fn context(&self, token: &str, args: &Value) -> Result<Value> {
+        let enabled = self
+            .state()?
+            .router
+            .selected("embedding", 0, args["remote_embedding"] != true)
+            .is_some();
+        let ids = if enabled {
+            self.vector_ids(token, args)?
+        } else {
+            Vec::new()
+        };
+        evernook_memory::context(&self.ledger, token, args, &ids)
+    }
+
     pub fn vector_ids(&self, token: &str, args: &Value) -> Result<Vec<String>> {
         let ceiling = validate_context(&self.ledger, token, args)?;
         let query = args["query"].as_str().ok_or("invalid_arguments")?;
