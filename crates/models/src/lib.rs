@@ -3,6 +3,7 @@
 mod calendar;
 mod clues;
 mod drafts;
+mod embeddings;
 mod jobs;
 mod page;
 mod prompt;
@@ -11,6 +12,7 @@ mod runs;
 mod schedule;
 mod selection;
 mod transport;
+mod vector;
 
 use evernook_storage::{Ledger, Result, authorize, identifier, now, schedule_micro};
 use providers::{Router, Settings};
@@ -37,6 +39,7 @@ struct State {
 pub struct Models {
     ledger: Ledger,
     state: Mutex<State>,
+    vectors: vector::Vectors,
 }
 
 impl Models {
@@ -52,6 +55,7 @@ impl Models {
             .unwrap_or_else(|| schedule::DEFAULT_AT.into());
         Ok(Self {
             ledger: ledger.clone(),
+            vectors: vector::Vectors::new(ledger, &router)?,
             state: Mutex::new(State {
                 router: Arc::new(router),
                 settings: Settings::off(at),
@@ -91,6 +95,7 @@ impl Models {
         let args = &Value::Object(data);
         match op {
             "run-dream" | "run-jobs" => self.manual(op, args),
+            "ann-rebuild" => self.rebuild(args),
             "dream-schedule" => schedule::command(&self.ledger, args),
             "status" => self.ledger.read(job_status),
             "backfill-long" => self.backfill(args["id"].as_str().ok_or("invalid_identifier")?),
@@ -101,7 +106,8 @@ impl Models {
 
     /// Called by the service's worker, never on its request thread.
     pub fn tick(&self) -> Result<()> {
-        self.tick_jobs()
+        let jobs = self.tick_jobs();
+        jobs.and(self.tick_vectors())
     }
 
     fn desktop_command(&self, op: &str, args: &Value) -> Result<Value> {

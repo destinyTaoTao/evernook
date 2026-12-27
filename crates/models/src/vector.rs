@@ -1,0 +1,299 @@
+//! The ANN contributes IDs only. Authorization, budgets, exclusions and
+//! visibility are rechecked by the ledger before returning any memory.
+mod index;
+
+use crate::{
+    Models,
+    embeddings::BATCH,
+    providers::{Provider, Router},
+};
+use evernook_memory::{projection, validate_context};
+use evernook_storage::{Ledger, Result, authorize, credential_signal, now};
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    path::PathBuf,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+const LOG: &str = "CREATE TABLE IF NOT EXISTS ann_embeddings(
+    space TEXT NOT NULL, seq INTEGER NOT NULL REFERENCES memories(seq) ON DELETE CASCADE,
+    vector BLOB NOT NULL, PRIMARY KEY(space,seq));
+    CREATE TABLE IF NOT EXISTS ann_snapshots(
+    space TEXT PRIMARY KEY, epoch INTEGER NOT NULL, digest BLOB NOT NULL);";
+const KINDS: &str = "('episode','fact','experience','insight')";
+const LIMIT: usize = 10_000;
+
+#[derive(Default)]
+pub(crate) struct Vectors {
+    last: Mutex<Option<Instant>>,
+    building: Mutex<()>,
+    cache: index::Cache,
+}
+
+struct Space<'a> {
+    key: String,
+    path: PathBuf,
+    privacy: i64,
+    provider: &'a Provider,
+}
+
+impl<'a> Space<'a> {
+    fn new(ledger: &Ledger, provider: &'a Provider, privacy: i64) -> Self {
+        let identity = json!([
+            provider.base_url,
+            provider.model,
+            provider.remote,
+            ledger.identity,
+            privacy
+        ]);
+        let key = format!("ann-{:x}", Sha256::digest(identity.to_string().as_bytes()));
+        let path = ledger.root.join(format!("{key}.usearch"));
+        Self {
+            key,
+            path,
+            privacy,
+            provider,
+        }
+    }
+
+    fn eligible(&self, db: &Connection) -> Result<(Vec<i64>, Vec<i64>)> {
+        let sql = format!(
+            "{} SELECT v.seq,e.seq IS NULL FROM visible v
+            LEFT JOIN ann_embeddings e ON e.space=?4 AND e.seq=v.seq
+            WHERE v.privacy=?1 AND v.kind IN {KINDS} ORDER BY v.seq DESC LIMIT {LIMIT}",
+            projection(db)?
+        );
+        let mut query = db.prepare(&sql)?;
+        let mut rows = query.query(params![self.privacy, now(), None::<&str>, self.key])?;
+        let (mut keys, mut missing) = (Vec::new(), Vec::new());
+        while let Some(row) = rows.next()? {
+            let key = row.get(0)?;
+            keys.push(key);
+            if row.get::<_, bool>(1)? {
+                missing.push(key);
+            }
+        }
+        Ok((keys, missing))
+    }
+
+    // Recheck the page in a fresh snapshot immediately before dispatch.
+    fn page(&self, db: &Connection, keys: &[i64]) -> Result<Vec<(i64, String)>> {
+        let sql = format!(
+            "{} SELECT seq,body FROM visible
+            WHERE seq IN (SELECT value FROM json_each(?4)) AND privacy=?1 AND kind IN {KINDS}
+            ORDER BY seq DESC",
+            projection(db)?
+        );
+        Ok(db
+            .prepare(&sql)?
+            .query_map(
+                params![self.privacy, now(), None::<&str>, json!(keys).to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn add_page(&self, ledger: &Ledger, router: &Router, epoch: i64, keys: &[i64]) -> Result<()> {
+        let page = ledger.read(|db| {
+            check_epoch(db, epoch)?;
+            self.page(db, keys)
+        })?;
+        if page.is_empty() {
+            return Ok(());
+        }
+        let inputs = page
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>();
+        let vectors = router.embed(self.provider, &inputs, false)?;
+        ledger.write(|db| {
+            check_epoch(db, epoch)?;
+            let visible = self.page(db, keys)?;
+            // A temporary provider change must not poison the cache. The next
+            // retry can complete the missing page using the original model.
+            let bytes_per_row = vectors[0].len() as i64 * 4;
+            if db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM ann_embeddings WHERE space=? AND length(vector)<>?)",
+                params![self.key, bytes_per_row],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Err("embedding_space_changed".into());
+            }
+            let mut insert =
+                db.prepare("INSERT OR IGNORE INTO ann_embeddings(space,seq,vector) VALUES(?,?,?)")?;
+            for (row, vector) in page.iter().zip(vectors) {
+                if visible.contains(row) {
+                    let bytes = vector
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<_>>();
+                    insert.execute(params![self.key, row.0, bytes])?;
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+fn purge_epoch(db: &Connection) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT coalesce(max(rowid),0) FROM controls WHERE kind='purge'",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+fn check_epoch(db: &Connection, expected: i64) -> Result<()> {
+    if purge_epoch(db)? != expected {
+        return Err("ann_rebuild_interrupted_by_purge".into());
+    }
+    Ok(())
+}
+
+impl Vectors {
+    pub fn new(ledger: &Ledger, router: &Router) -> Result<Self> {
+        if router.selected("embedding", 0, false).is_some() {
+            ledger.write(|db| Ok(db.execute_batch(LOG)?))?;
+        }
+        Ok(Self::default())
+    }
+
+    fn rebuild(
+        &self,
+        ledger: &Ledger,
+        router: &Router,
+        privacy: i64,
+        max_new: usize,
+    ) -> Result<usize> {
+        let provider = router
+            .selected("embedding", privacy, false)
+            .ok_or("embedding_unconfigured")?;
+        let _guard = self
+            .building
+            .try_lock()
+            .map_err(|_| "ann_rebuild_in_progress")?;
+        let space = Space::new(ledger, provider, privacy);
+        let (epoch, cached, mut missing) = ledger.read(|db| {
+            let (keys, missing) = space.eligible(db)?;
+            let epoch = purge_epoch(db)?;
+            let unchanged = missing.is_empty() && self.cache.unchanged(db, &space, epoch, &keys)?;
+            Ok((epoch, unchanged.then_some(keys.len()), missing))
+        })?;
+        if let Some(count) = cached {
+            return Ok(count);
+        }
+        missing.truncate(max_new);
+        for batch in missing.chunks(BATCH) {
+            space.add_page(ledger, router, epoch, batch)?;
+        }
+        self.cache.publish(ledger, &space, epoch)
+    }
+}
+
+impl Models {
+    pub(crate) fn rebuild(&self, args: &Value) -> Result<Value> {
+        if args
+            .as_object()
+            .is_none_or(|a| a.keys().any(|k| k != "private"))
+        {
+            return Err("invalid_arguments".into());
+        }
+        let private = args
+            .get("private")
+            .map_or(Some(false), Value::as_bool)
+            .ok_or("invalid_arguments")?;
+        let router = self.state()?.router.clone();
+        let count = self
+            .vectors
+            .rebuild(&self.ledger, &router, i64::from(private), LIMIT)?;
+        Ok(json!({"indexed":count}))
+    }
+
+    pub(crate) fn tick_vectors(&self) -> Result<()> {
+        let router = self.state()?.router.clone();
+        if router.selected("embedding", 0, false).is_none() {
+            return Ok(());
+        }
+        {
+            let mut last = self.vectors.last.lock().map_err(|_| "ann_unavailable")?;
+            if last.is_some_and(|at| at.elapsed() < Duration::from_secs(30)) {
+                return Ok(());
+            }
+            *last = Some(Instant::now());
+        }
+        let mut result = Ok(());
+        for privacy in [0, 1] {
+            if router.selected("embedding", privacy, false).is_some() {
+                result = result.and(
+                    self.vectors
+                        .rebuild(&self.ledger, &router, privacy, 32)
+                        .map(|_| ()),
+                );
+            }
+        }
+        result
+    }
+
+    pub fn vector_ids(&self, token: &str, args: &Value) -> Result<Vec<String>> {
+        let ceiling = validate_context(&self.ledger, token, args)?;
+        let query = args["query"].as_str().ok_or("invalid_arguments")?;
+        if query.trim().is_empty() || credential_signal(query) || !args["topic"].is_null() {
+            return Ok(vec![]);
+        }
+        let local_only = ceiling > 0 || args["remote_embedding"] != true;
+        let router = self.state()?.router.clone();
+        let mut results = vec![];
+        for privacy in 0..=ceiling {
+            let Some(provider) = router.selected("embedding", privacy, local_only) else {
+                continue;
+            };
+            let space = Space::new(&self.ledger, provider, privacy);
+            // A missing, corrupt or stale index must not trigger model calls.
+            let Ok(index) = self.vectors.cache.load(&self.ledger, &space) else {
+                continue;
+            };
+            let authorize_tier = |db: &Connection| {
+                let owner = authorize(db, token, "recall")?;
+                if privacy > 0 && !owner.scopes.contains("private") {
+                    return Err("permission_denied".into());
+                }
+                Ok(())
+            };
+            self.ledger.read(authorize_tier)?;
+            // An unavailable model or a mismatched vector falls back to lexical search.
+            let keys = router
+                .embed(provider, &[query], true)
+                .and_then(|vectors| index.search(&vectors[0]))
+                .unwrap_or_default();
+            let ids = self.ledger.read(|db| {
+                authorize_tier(db)?;
+                if keys.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let sql = format!(
+                    "{} SELECT v.id FROM json_each(?4) k JOIN visible v ON v.seq=k.value
+                    WHERE v.privacy=?5 AND v.kind IN {KINDS} ORDER BY k.key",
+                    projection(db)?
+                );
+                Ok(db
+                    .prepare(&sql)?
+                    .query_map(
+                        params![
+                            ceiling,
+                            now(),
+                            args["exclude_evidence"].as_str(),
+                            json!(keys).to_string(),
+                            privacy
+                        ],
+                        |r| r.get::<_, String>(0),
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })?;
+            results.extend(ids);
+        }
+        Ok(results)
+    }
+}

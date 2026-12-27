@@ -6,3 +6,6 @@ mod evidence;
 mod fixture;
 #[path = "workflow/jobs.rs"]
 mod jobs;
+
+#[path = "workflow/vector.rs"]
+mod vector;
