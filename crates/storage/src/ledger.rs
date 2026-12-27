@@ -37,15 +37,14 @@ pub(crate) fn random_key() -> Result<[u8; 32]> {
 }
 
 fn check_sidecar(path: &Path) -> Result<()> {
-    // Windows can briefly deny metadata access to a WAL/SHM file being
-    // unlinked by SQLite's last connection. Recheck the entire path and ACL.
-    // Only an absent sidecar or a successful check allows the open to proceed.
-    // Pending deletes can outlive a scheduler tick. Bound extra wait to 255 ms.
+    // A pending delete on Windows or a zero-link snapshot on Unix cannot
+    // establish access. Recheck the entire path and ACL after an I/O failure,
+    // never a permission verdict. Bound extra wait to 255 ms per sidecar.
     let mut delays = [1, 2, 4, 8, 16, 32, 64, 128].into_iter();
     loop {
         match paths::check(path, false) {
             Err(e) if e.0 == "not_found" => return Ok(()),
-            Err(e) if cfg!(windows) && e.0 == "local_operation_failed" => {
+            Err(e) if e.0 == "local_operation_failed" => {
                 let Some(ms) = delays.next() else {
                     return Err(e);
                 };

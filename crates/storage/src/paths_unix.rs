@@ -35,6 +35,7 @@ pub fn local(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+
 #[cfg(not(target_os = "macos"))]
 pub fn local(_: &Path) -> Result<()> {
     Ok(())
@@ -66,13 +67,50 @@ fn no_acl(path: &Path) -> Result<bool> {
 pub fn verify(_path: &Path, dir: bool, meta: &fs::Metadata) -> Result<()> {
     if meta.uid() != unsafe { libc::geteuid() }
         || (meta.mode() & 0o7777) != (if dir { 0o700 } else { 0o600 })
-        || (!dir && meta.nlink() != 1)
+        || (!dir && meta.nlink() > 1)
     {
         return Err(UNSAFE.into());
+    }
+    // The last SQLite connection can unlink a sidecar during lstat.
+    // A detached snapshot cannot establish access to the current name.
+    if !dir && meta.nlink() == 0 {
+        return Err("local_operation_failed".into());
     }
     #[cfg(target_os = "macos")]
     if !no_acl(_path)? {
         return Err(UNSAFE.into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    #[test]
+    fn detached_metadata_is_never_a_grant_or_a_second_hard_link() -> Result<()> {
+        let temp = tempfile::TempDir::new()?;
+        let path = temp.path().join("sidecar");
+        // Use an unrelated fixture. Closing a second descriptor for a live
+        // SQLite file can release process-scoped POSIX locks.
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        let alias = temp.path().join("alias");
+        fs::hard_link(&path, &alias)?;
+        assert_eq!(verify(&path, false, &file.metadata()?), Err(UNSAFE.into()));
+        fs::remove_file(alias)?;
+        verify(&path, false, &file.metadata()?)?;
+        fs::remove_file(&path)?;
+        let detached = file.metadata()?;
+        assert_eq!(detached.nlink(), 0);
+        assert_eq!(
+            verify(&path, false, &detached),
+            Err("local_operation_failed".into())
+        );
+        Ok(())
+    }
 }

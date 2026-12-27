@@ -66,7 +66,9 @@ fn readers_can_reopen_a_wal_ledger_as_other_connections_close() -> Result<()> {
         for reader in [&book, &other, &book, &other] {
             readers.push(scope.spawn(|| -> Result<()> {
                 start.wait();
-                for _ in 0..32 {
+                // The detach race on APFS needs more hand-offs to surface.
+                let rounds = if cfg!(target_os = "macos") { 1024 } else { 32 };
+                for _ in 0..rounds {
                     let turn = next.lock().unwrap();
                     let key: String = reader.read(move |db| {
                         drop(turn);
