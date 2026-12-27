@@ -10,6 +10,93 @@ use evernook_storage::Result;
 use serde_json::json;
 
 #[test]
+fn mailboxes_touching_east_asian_text_are_masked_without_erasing_the_sentence() -> Result<()> {
+    for (body, expected) in [
+        (
+            "发送至 demo@example.invalid再确认",
+            "发送至 [redacted]再确认",
+        ),
+        (
+            "请把清单发给demo@example.invalid再确认",
+            "请把清单发给[redacted]再确认",
+        ),
+        ("連絡先はdemo@example.invalidです", "連絡先は[redacted]です"),
+        ("メールはdemo@example.invalidまで", "メールは[redacted]まで"),
+        (
+            "연락처는demo@example.invalid입니다",
+            "연락처는[redacted]입니다",
+        ),
+    ] {
+        assert_eq!(redact_for_egress(body)?, expected, "{body}");
+        let start = body[..body.find("demo").unwrap()].chars().count();
+        let end = start + "demo@example.invalid".len();
+        for pos in [start, start + 4, end - 2] {
+            assert_eq!(source_span(body, pos, pos + 2, true)?, "[redacted]");
+        }
+        assert_eq!(
+            source_span(body, start, end, false)?,
+            "demo@example.invalid"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn mailbox_aliases_and_consecutive_addresses_do_not_leave_partial_addresses() -> Result<()> {
+    for (body, expected) in [
+        (
+            "通知first.last+ops@team.example.invalid再抄送sales.ops@sub.example.org完成",
+            "通知[redacted]再抄送[redacted]完成",
+        ),
+        (
+            "联系人：lab&ops@example.org已收到",
+            "联系人：[redacted]已收到",
+        ),
+        (
+            "合成名单：试用.团队@example.org已确认",
+            "合成名单：[redacted]已确认",
+        ),
+        ("请保留@notes和普通文本", "请保留@notes和普通文本"),
+        (
+            "引用 https://example.org/u@team.example.org",
+            "引用 [redacted]",
+        ),
+    ] {
+        assert_eq!(redact_for_egress(body)?, expected, "{body}");
+    }
+    Ok(())
+}
+
+#[test]
+fn mail_quote_cut_in_the_middle_of_a_model_window_stays_redacted() -> Result<()> {
+    let f = Fixture::create();
+    let body = format!("{}发给desk+test@example.invalid之后", "🍀".repeat(552));
+    assert_eq!(source_span(&body, 550, 560, true)?, "🍀🍀发给[redacted]");
+    assert_eq!(
+        source_span(&body, 560, body.chars().count(), true)?,
+        "[redacted]之后"
+    );
+    let id = f.capture(&body);
+    let draft = json!({"kind":"fact","slot":"contact","text":"合成地址已确认。",
+        "refs":[{"id":id,"start":559,"end":562,"quote":"tes"}]});
+    let fact = f.ledger.write(|db| propose(db, &draft))?;
+    f.owner("owner_decide", json!({"id":fact,"accept":true}))?;
+    for (egress, expected) in [(true, "[redacted]"), (false, "tes")] {
+        let packet = f.recall(
+            "read_topic",
+            json!({"topic":"事实资料","memory_id":fact,"egress":egress,"budget":512}),
+        )?;
+        assert!(packet.to_string().len() <= 512);
+        let quote = &packet["quotes"][0];
+        assert_eq!(quote["id"], id);
+        assert_eq!(quote["start"], 559);
+        assert_eq!(quote["end"], 562);
+        assert_eq!(quote["text"], expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn adjacent_business_codes_do_not_hide_a_phone_from_egress_checks() -> Result<()> {
     for (body, masked) in [
         ("批号K9 202 555 0148", "批号K9 [redacted]"),

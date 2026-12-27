@@ -82,8 +82,10 @@ pub(crate) fn masked_spans(text: &str) -> Vec<Range<usize>> {
     // Split around identifiers before matching phones. Discarding an entire
     // greedy match after the fact skips the phone in "K9 202 555 0148 2B".
     // All offsets stay relative to the original, unmodified UTF-8 text.
+    // Prefer an ASCII domain so intervening CJK prose and a second dotted
+    // mailbox cannot become part of the first domain. Keep Unicode fallback.
     let tokens = re!(
-        r#"(?i)\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b|https?://[^\s<>"']+|[a-z]:[\\/][^\s<>"']+|[0-9]{4}-[0-9]{2}-[0-9]{2}|\d+"#
+        r#"(?i)[\w.!#$%&'*+/=?^\x60{|}~-]+@(?:[a-z0-9_.-]+|[\w.-]+)\.[a-z]{2,}(?-u:\b)|https?://[^\s<>"']+|[a-z]:[\\/][^\s<>"']+|[0-9]{4}-[0-9]{2}-[0-9]{2}|\d+"#
     );
     let mut out = Vec::new();
     let mut start = 0;
@@ -100,9 +102,19 @@ pub(crate) fn masked_spans(text: &str) -> Vec<Range<usize>> {
         if !contact && !identifier_or_time(text, token.range()) {
             continue;
         }
-        phones(start, token.start(), &mut out);
+        let mut range = token.range();
+        // A Unicode word boundary would miss the end of "a@b.org再确认".
+        // Keep a leading run of prose only when a separate local part follows.
+        if let Some((local, _)) = token.as_str().split_once('@')
+            && let Some(prefix) =
+                re!(r"^[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}ーｰ]+").find(local)
+            && local[prefix.end()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        {
+            range.start += prefix.end();
+        }
+        phones(start, range.start, &mut out);
         if contact {
-            out.push(token.range());
+            out.push(range);
         }
         start = token.end();
     }
