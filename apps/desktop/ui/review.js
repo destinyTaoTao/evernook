@@ -34,6 +34,16 @@ function setupReview() {
     try {
       if (item) {
         const latest = await invoke({op:"inspect", id:item.id});
+        // The paired reply can be withdrawn independently. Only keep the
+        // user's draft if every field of the underlying evidence still matches.
+        if (item.state === "evidence" && item.partner && latest.partner === null) {
+          item = {...item, partner:null};
+          $("withdraw-confirm").hidden = true;
+          $("withdraw-partner").checked = false;
+          $("partner-reading").replaceChildren();
+          $("revise").hidden = false;
+          feedback("review-status", "同轮答复已不可见，原话仍可修订。");
+        }
         if (JSON.stringify(latest) !== JSON.stringify(item)) throw "item_unavailable";
       } else {
         await list(cursor);

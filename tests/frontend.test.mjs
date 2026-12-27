@@ -419,6 +419,35 @@ test("a changed search cannot inherit the previous page's cursor on restore", as
   assert.equal(calls.at(-1).cursor, null);
 });
 
+test("a withdrawn reply clears the paired preview but not a draft supported by the visible user text", async () => {
+  let partner = {id:"reply", role:"assistant", text:"先前的答复"};
+  const row = {id:"letter", kind:"evidence", state:"evidence", text:"原话仍然可用"};
+  const {el, run} = await desktop(action => action.op === "review"
+    ? {items:[row], total:1} : {...row, partner});
+  run('page("review")');
+  await settled();
+  await el("review-list").children[0].onclick();
+  el("revise-quote").value = "原话";
+  el("revise-quote").oninput();
+  el("revise-text").value = "我的草稿";
+  el("revise-text").oninput();
+  el("withdraw-preview").onclick();
+  el("withdraw-partner").checked = true;
+  assert.match(JSON.stringify(el("partner-reading")), /先前的答复/);
+  run('page("write")');
+  partner = null;
+  run('page("review")');
+  await settled();
+  assert.equal(el("revise-text").value, "我的草稿");
+  assert.equal(el("revise-quote").value, "原话");
+  assert.equal(el("withdraw-confirm").hidden, true);
+  assert.equal(el("withdraw-partner").checked, false);
+  assert.equal(el("partner-reading").children.length, 0);
+  el("withdraw-preview").onclick();
+  assert.equal(el("withdraw-turn").hidden, true);
+  assert.match(el("withdraw-submit").textContent, /这一条/);
+});
+
 for (const action of ["assert", "change", "correct"]) {
   test("draft action " + action + " requires a separate explicit decision", async () => {
     const {el, calls} = await reviewFixture(action === "assert" ? "evidence" : "current");
