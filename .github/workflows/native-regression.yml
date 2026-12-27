@@ -37,7 +37,7 @@ jobs:
           rustup default stable
           rustc -vV
       - run: cargo fmt --all --check
-      - run: node --test tests/frontend.test.mjs apps/desktop/tests/capture.test.mjs
+      - run: node --test tests/frontend.test.mjs apps/desktop/tests/capture.test.mjs tests/dsh/*.test.mjs
       - run: cargo build --locked -p evernook --bins
       - run: cargo test --workspace --locked --no-fail-fast
       - run: cargo clippy --workspace --locked --all-targets --no-deps -- -D warnings
