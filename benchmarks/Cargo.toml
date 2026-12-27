@@ -16,7 +16,8 @@ evernook-memory = { path = "../crates/memory" }
 evernook-models = { path = "../crates/models" }
 regex = "1"
 sha2 = "0.10"
-serde_json = "1"
+# Preserve recorded process durations when auditing a failed turn.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]

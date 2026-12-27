@@ -100,7 +100,8 @@ function currentLookup(text) {
   const operand = command[1].replace(/^我(?:给|为)/u, "").replace(present, " ");
   const parts = operand.split(/(?:确认|有效|使用|选|定)?的|\s+/u).filter(Boolean);
   if (parts.length && parts.every(part => part.length >= 2)) {
-    return { question: text, parts, formatting: tail.filter(part => !followup.test(part)) };
+    const qualifier = /(确认|有效|使用)的/u.exec(command[1])?.[1];
+    return { question: text, parts, qualifier, formatting: tail.filter(part => !followup.test(part)) };
   }
 }
 
@@ -189,11 +190,21 @@ function recallArguments(call) {
 
 // Only a complete, current, unscoped operand qualifies. The first call
 // retains the provider's exact query, depth, budget and response format.
-function currentScope(call, [subject, field]) {
+function currentScope(call, [subject, field], qualifier) {
   const args = recallArguments(call);
   if (!args || args.topic != null) return;
   const target = args.query.replace(/\s+/gu, "");
-  if (target !== subject + field && target !== subject + "的" + field) return;
+  if (!target.startsWith(subject)) return;
+  const rest = target.slice(subject.length);
+  // Compare whole operands, not stems. A second call may repeat the present
+  // qualifier between the two operands or after them. Only the user can
+  // supply a restriction such as "confirmed" or "effective".
+  if (rest !== field && rest !== "的" + field) {
+    const modifier = rest.endsWith(field) ? rest.slice(0, -field.length)
+      : rest.startsWith(field) ? rest.slice(field.length) : "";
+    const match = /^(现在|目前|当前|现行|现用|最新)?(确认|有效|使用)?的?$/u.exec(modifier);
+    if (!match || !(match[1] || match[2]) || (match[2] && match[2] !== qualifier)) return;
+  }
   return { key: args.budget ?? 16384, deep: args.deep === true };
 }
 
@@ -272,7 +283,7 @@ function checkPair(batch, name, callId, token, args, receipt) {
   return true;
 }
 
-function firstLookupOnly(frames, types, model, { question, parts }) {
+function firstLookupOnly(frames, types, model, { question, parts, qualifier }) {
   const finish = frames.at(-1);
   if (finish?.type !== "finish" || finish.reason?.kind !== "tool-calls") return;
   // Unscoped deep recall adds original evidence after the memory results.
@@ -291,7 +302,7 @@ function firstLookupOnly(frames, types, model, { question, parts }) {
     const end = frames[i++];
     if (end?.type !== "block-end" || end.index !== index) return;
     const call = end.block;
-    const lookup = parts ? currentScope(call, parts) : historyScope(call, question);
+    const lookup = parts ? currentScope(call, parts, qualifier) : historyScope(call, question);
     if (!lookup || typeof call.id !== "string" || !call.id.trim() || ids.has(call.id)) return;
     if (scope && lookup.key !== scope.key) return;
     if (!parts && scope && lookup.deep !== scope.deep
