@@ -68,15 +68,25 @@ fn decide(db: &Connection, m: &Record, approval: &str, accept: bool, tier: i64) 
     if m.state == state && m.approval.as_deref() == Some(approval) {
         return Ok(());
     }
-    if m.state != "pending" || !Scope::new(db, &at, tier, None).visible(m, true)? {
+    let scope = Scope::new(db, &at, tier, None);
+    if m.state != "pending" || !scope.visible(m, true)? {
         return Err("proposal_unavailable".into());
     }
     if !exists(db,"SELECT 1 FROM evidence e JOIN approval_intents a ON a.evidence=e.id
         WHERE e.id=?1 AND e.role='user' AND e.hidden=0 AND e.privacy<=?2 AND a.proposal=?3
         AND a.accepted=?4 AND e.recorded>=?5 AND NOT EXISTS(SELECT 1 FROM memories WHERE approval=?1)",
         params![approval,m.privacy,m.id,accept,m.known])? {return Err("invalid_confirmation".into());}
-    if accept && head(db, &m.kind, &m.slot)?.map(|r| r.id) != m.base {
-        return Err("proposal_revision_conflict".into());
+    if accept {
+        if head(db, &m.kind, &m.slot)?.map(|r| r.id) != m.base {
+            return Err("proposal_revision_conflict".into());
+        }
+        // Withdrawing a source can invalidate the reviewed target without
+        // changing its version. Apply this check to every confirmation path.
+        if let Some(target) = &m.target
+            && scope.readable(target)?.is_none()
+        {
+            return Err("proposal_revision_conflict".into());
+        }
     }
     db.execute(
         "UPDATE memories SET state=?,approval=?,decided=? WHERE id=?",
@@ -117,16 +127,8 @@ pub(crate) fn local(db: &Connection, data: &Value, tier: i64) -> Result<Value> {
     let m = by_id(db, key)?
         .filter(|m| m.privacy <= tier)
         .ok_or("proposal_unavailable")?;
-    if tier == 0 {
-        if scope.readable(key)?.is_none() {
-            return Err("proposal_unavailable".into());
-        }
-        if accept
-            && let Some(target) = &m.target
-            && scope.readable(target)?.is_none()
-        {
-            return Err("proposal_revision_conflict".into());
-        }
+    if tier == 0 && scope.readable(key)?.is_none() {
+        return Err("proposal_unavailable".into());
     }
     let proof = id();
     let text = format!(

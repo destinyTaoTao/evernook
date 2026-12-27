@@ -506,6 +506,66 @@ fn desktop_revision_binds_the_exact_unicode_span_and_rechecks_the_reviewed_turn(
 }
 
 #[test]
+fn withdrawing_a_target_blocks_confirmation_at_every_entry_but_allows_rejection() {
+    for action in ["correct", "change"] {
+        let f = Fixture::create();
+        let source = f.capture("纸样放在东柜");
+        let fact = f
+            .owner(
+                "revise",
+                json!({"id":source,"action":"assert","text":"纸样放在东柜"}),
+            )
+            .unwrap();
+        f.owner("decide", json!({"id":fact["id"],"accept":true}))
+            .unwrap();
+        let proposal = f
+            .owner(
+                "revise",
+                json!({"id":fact["id"],"action":action,"text":"纸样在西柜"}),
+            )
+            .unwrap();
+        let id = &proposal["id"];
+        let reviewer = f.ledger.pair("reviewer", &["confirm"]).unwrap();
+        let approval = f
+            .ledger
+            .capture(
+                &f.writer,
+                &json!({
+                    "session":"s","source":"consent","role":"user","text":"确认",
+                    "proposal":id,"approve":true
+                }),
+            )
+            .unwrap();
+        f.owner("withdraw", json!({"id":source,"partner":null}))
+            .unwrap();
+        let remote = rpc(
+            &f.ledger,
+            &reviewer,
+            "proposal.decide",
+            &json!({"memory_id":id,"approval_id":approval["id"]}),
+        );
+        assert_eq!(remote.unwrap_err().0, "proposal_revision_conflict");
+        for op in ["owner_decide", "decide"] {
+            assert_eq!(
+                f.owner(op, json!({"id":id,"accept":true})).unwrap_err().0,
+                "proposal_revision_conflict"
+            );
+        }
+        assert!(
+            f.recall(
+                "fact",
+                json!({"slot":format!("desktop.{}",source.as_str().unwrap())})
+            )
+            .unwrap()
+            .is_null()
+        );
+        f.owner("owner_decide", json!({"id":id,"accept":false}))
+            .unwrap();
+        assert_eq!(f.owner("pending_ids", json!({})).unwrap(), json!([]));
+    }
+}
+
+#[test]
 fn hidden_basis_and_review_receipts_cannot_supply_current_evidence() {
     let f = Fixture::create();
     let source = f.capture("样纸");
