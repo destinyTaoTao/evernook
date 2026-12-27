@@ -146,7 +146,7 @@ impl Writer {
 impl Agent {
     pub fn open(folder: &Path) -> Result<Self> {
         let folder = external(&std::path::absolute(folder)?)?;
-        verify_private_directory(&folder)?;
+        Self::checked_outbox(&folder, false)?;
         let profile: Value =
             serde_json::from_str(&read_private(&folder.join("profile.json"), 4096)?)
                 .map_err(|_| INVALID)?;
@@ -206,28 +206,40 @@ impl Agent {
         Ok((writer.client, writer.private))
     }
 
-    fn queue(&self) -> Result<Connection> {
-        self.writer.as_ref().ok_or(DISABLED)?;
-        verify_private_directory(&self.folder)?;
-        let path = self.folder.join("outbox.sqlite3");
-        if !path.try_exists()?
-            && let Err(e) = create_private_file(&path)
-            && e.0 != "already_exists"
-        {
-            return Err(e);
-        }
-        verify_private_file(&path)?;
+    // Loading a profile checks existing files without creating a queue. Check
+    // again at each use, since their permissions can change after startup.
+    fn checked_outbox(folder: &Path, create: bool) -> Result<PathBuf> {
+        verify_private_directory(folder)?;
         for name in [
             "outbox.sqlite3-journal",
             "outbox.sqlite3-wal",
             "outbox.sqlite3-shm",
         ] {
-            if let Err(e) = verify_private_file(&self.folder.join(name))
+            if let Err(e) = verify_private_file(&folder.join(name))
                 && e.0 != "not_found"
             {
                 return Err(e);
             }
         }
+        let path = folder.join("outbox.sqlite3");
+        if create
+            && !path.try_exists()?
+            && let Err(e) = create_private_file(&path)
+            && e.0 != "already_exists"
+        {
+            return Err(e);
+        }
+        if let Err(e) = verify_private_file(&path)
+            && (create || e.0 != "not_found")
+        {
+            return Err(e);
+        }
+        Ok(path)
+    }
+
+    fn queue(&self) -> Result<Connection> {
+        self.writer.as_ref().ok_or(DISABLED)?;
+        let path = Self::checked_outbox(&self.folder, true)?;
         let db = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
