@@ -64,8 +64,44 @@ pub struct Viewer {
 struct Cached {
     stamp: String,
     day: chrono::NaiveDate,
+    content: CachedContent,
+}
+enum CachedContent {
+    Base(Value),
+    Ready(Page),
+}
+impl Cached {
+    fn new(base: Value, day: chrono::NaiveDate, jobs: bool) -> Result<Self> {
+        let stamp = base["checkpoint"]
+            .as_str()
+            .ok_or("viewer_unavailable")?
+            .to_owned();
+        let content = if jobs {
+            CachedContent::Base(base)
+        } else {
+            CachedContent::Ready(Page::encode(&base, true)?)
+        };
+        Ok(Self {
+            stamp,
+            day,
+            content,
+        })
+    }
+}
+#[derive(Clone)]
+struct Page {
     body: Arc<[u8]>,
-    tag: String,
+    tag: Option<String>,
+}
+impl Page {
+    fn encode(page: &Value, overview: bool) -> Result<Self> {
+        let body: Arc<[u8]> = serde_json::to_vec(page)?.into();
+        let tag = overview.then(|| {
+            let hash = format!("{:x}", Sha256::digest(&body));
+            format!("W/\"{}\"", &hash[..24])
+        });
+        Ok(Self { body, tag })
+    }
 }
 struct State {
     book: Ledger,
@@ -76,6 +112,8 @@ struct State {
     jobs: bool,
     stop: AtomicBool,
     cache: Mutex<Option<Cached>>,
+    #[cfg(test)]
+    overview_builds: std::sync::atomic::AtomicUsize,
 }
 
 fn listen() -> Result<TcpListener> {
@@ -120,6 +158,8 @@ impl Viewer {
             jobs,
             stop: AtomicBool::new(false),
             cache: Mutex::new(None),
+            #[cfg(test)]
+            overview_builds: Default::default(),
         });
         let shared = Arc::clone(&state);
         let worker = thread::Builder::new()
@@ -264,15 +304,43 @@ impl State {
         }
         dashboard(&self.book, "query", args, self.jobs)
     }
-    fn data(&self, section: &str) -> Result<Value> {
-        self.book.read(|db| {
-            let mut page = dashboard_in(db, section, &serde_json::json!({}), self.jobs)?;
-            if self.desktop {
-                page["desktop"] = Value::Bool(true);
-            }
-            if self.local {
-                page["local_mode"] = Value::Bool(true);
-            }
+    fn data(&self, section: &str) -> Result<Page> {
+        let overview = section == "overview";
+        // Serialize fills before opening a WAL snapshot. A queued reader must
+        // not replace a newer cache entry with an older transaction's page.
+        let mut guard = overview
+            .then(|| self.cache.lock().map_err(|_| "viewer_unavailable"))
+            .transpose()?;
+        self.book.read(move |db| {
+            let build = || -> Result<Value> {
+                #[cfg(test)]
+                if overview {
+                    self.overview_builds.fetch_add(1, Ordering::Relaxed);
+                }
+                let mut page = dashboard_in(db, section, &serde_json::json!({}), self.jobs)?;
+                if self.desktop {
+                    page["desktop"] = Value::Bool(true);
+                }
+                if self.local {
+                    page["local_mode"] = Value::Bool(true);
+                }
+                Ok(page)
+            };
+            let mut page = if let Some(cache) = guard.as_deref_mut() {
+                let day = chrono::Local::now().date_naive();
+                let cached = match cache {
+                    Some(hit) if hit.day == day && hit.stamp == checkpoint(db, 0)? => hit,
+                    _ => cache.insert(Cached::new(build()?, day, self.jobs)?),
+                };
+                match &cached.content {
+                    CachedContent::Ready(page) => return Ok(page.clone()),
+                    CachedContent::Base(base) => base.clone(),
+                }
+            } else {
+                build()?
+            };
+            drop(guard);
+            // Job leases and schedules change without a Normal catalog event.
             if self.jobs {
                 page["diagnostics"] = job_status(db)?;
                 let at: Option<String> = db.query_row(
@@ -283,39 +351,8 @@ impl State {
                 )?;
                 page["dream_at"] = serde_json::json!(at);
             }
-            Ok(page)
+            Page::encode(&page, overview)
         })
-    }
-    fn overview(&self) -> Result<(Arc<[u8]>, String)> {
-        let day = chrono::Local::now().date_naive();
-        if !self.jobs {
-            let stamp = self.book.read(|db| checkpoint(db, 0))?;
-            if let Some(cached) = self
-                .cache
-                .lock()
-                .map_err(|_| "viewer_unavailable")?
-                .as_ref()
-                && cached.stamp == stamp
-                && cached.day == day
-            {
-                return Ok((cached.body.clone(), cached.tag.clone()));
-            }
-        }
-        let page = self.data("overview")?;
-        let body: Arc<[u8]> = serde_json::to_vec(&page)?.into();
-        let hash = format!("{:x}", Sha256::digest(&body));
-        let tag = format!("W/\"{}\"", &hash[..24]);
-        if !self.jobs
-            && let Some(stamp) = page["checkpoint"].as_str()
-        {
-            *self.cache.lock().map_err(|_| "viewer_unavailable")? = Some(Cached {
-                stamp: stamp.into(),
-                day,
-                body: body.clone(),
-                tag: tag.clone(),
-            });
-        }
-        Ok((body, tag))
     }
 
     fn handle(&self, stream: &TcpStream) -> Result<()> {
@@ -367,26 +404,23 @@ impl State {
             return Ok(());
         }
         match (request.method, path) {
-            (Some("GET"), "/overview") => match self.overview() {
-                Ok((body, tag)) => {
-                    if header(hs, "If-None-Match")
-                        .is_some_and(|value| value.split(',').any(|part| part.trim() == tag))
+            (Some("GET"), "/overview" | "/snapshot") => match self.data(&path[1..]) {
+                Ok(page) => {
+                    if let Some(tag) = page.tag.as_deref()
+                        && header(hs, "If-None-Match")
+                            .is_some_and(|value| value.split(',').any(|part| part.trim() == tag))
                     {
-                        empty_not_modified(stream, &tag)
+                        empty_not_modified(stream, tag)
                     } else {
-                        send(stream, "200 OK", "application/json", &body, Some(&tag))
+                        send(
+                            stream,
+                            "200 OK",
+                            "application/json",
+                            &page.body,
+                            page.tag.as_deref(),
+                        )
                     }
                 }
-                Err(_) => empty(stream, "503 Service Unavailable"),
-            },
-            (Some("GET"), "/snapshot") => match self.data("snapshot") {
-                Ok(value) => send(
-                    stream,
-                    "200 OK",
-                    "application/json",
-                    &serde_json::to_vec(&value)?,
-                    None,
-                ),
                 Err(_) => empty(stream, "503 Service Unavailable"),
             },
             (Some("POST"), "/query") => {
@@ -443,4 +477,139 @@ impl State {
 }
 fn empty_not_modified(out: &TcpStream, tag: &str) -> Result<()> {
     send(out, "304 Not Modified", "text/plain", &[], Some(tag))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evernook_memory::owner;
+    use evernook_models::Models;
+    use serde_json::json;
+
+    fn fetch(viewer: &Viewer, tag: Option<&str>) -> Result<(u16, String, Value)> {
+        let mut stream = TcpStream::connect(viewer.addr)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let conditional = tag
+            .map(|t| format!("If-None-Match: {t}\r\n"))
+            .unwrap_or_default();
+        write!(
+            stream,
+            "GET /overview HTTP/1.1\r\nHost: {}\r\nAuthorization: {}\r\n{conditional}\r\n",
+            viewer.state.host, viewer.state.auth
+        )?;
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply)?;
+        let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
+        let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let tag = headers
+            .lines()
+            .find_map(|h| h.strip_prefix("ETag: "))
+            .unwrap();
+        let page = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(body)?
+        };
+        Ok((status, tag.into(), page))
+    }
+
+    #[test]
+    fn overview_reuses_normal_projection_but_refreshes_schedule_and_jobs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let book = Ledger::create(dir.path().join("book"))?;
+        let viewer = Viewer::start(&book, true, true, true)?;
+        let builds = || viewer.state.overview_builds.load(Ordering::Relaxed);
+        let (status, tag, page) = fetch(&viewer, None)?;
+        assert_eq!(status, 200);
+        assert!(tag.starts_with("W/\""));
+        assert_eq!(page["desktop"], true);
+        assert_eq!(page["local_mode"], true);
+        assert!(page.get("memories").is_none() && page.get("evidence").is_none());
+        assert_eq!(fetch(&viewer, None)?, (200, tag.clone(), page));
+        assert_eq!(builds(), 1);
+        assert_eq!(fetch(&viewer, Some(&tag))?, (304, tag.clone(), Value::Null));
+        assert_eq!(builds(), 1);
+
+        Models::new(&book, None)?.command("dream-schedule", &json!({"at":"03:30"}))?;
+        let (status, schedule_tag, page) = fetch(&viewer, Some(&tag))?;
+        assert_eq!(status, 200);
+        assert_ne!(schedule_tag, tag);
+        assert_eq!(page["dream_at"], "03:30");
+        assert_eq!(builds(), 1);
+
+        owner(&book, "note", &json!({"text":"合成缓存失效样例 JM-901"}))?;
+        let (status, written_tag, page) = fetch(&viewer, Some(&schedule_tag))?;
+        assert_eq!(status, 200);
+        assert_ne!(written_tag, schedule_tag);
+        assert_eq!(page["entry_total"], 1);
+        assert_eq!(page["reviews"].as_array().unwrap().len(), 1);
+        let snapshot = viewer.state.data("snapshot")?;
+        assert!(snapshot.tag.is_none());
+        assert!(serde_json::from_slice::<Value>(&snapshot.body)?["memories"].is_array());
+        assert_eq!(builds(), 2);
+
+        book.write(|db| {
+            db.execute(
+                "INSERT INTO jobs(id,kind,due,cutoff) VALUES('test','dream',?1,?1)",
+                [evernook_storage::now()],
+            )?;
+            Ok(())
+        })?;
+        let (status, jobs_tag, updated) = fetch(&viewer, Some(&written_tag))?;
+        assert_eq!(status, 200);
+        assert_ne!(jobs_tag, written_tag);
+        assert_ne!(updated["diagnostics"]["jobs"], page["diagnostics"]["jobs"]);
+        assert_eq!(updated["checkpoint"], page["checkpoint"]);
+        assert_eq!(builds(), 2);
+
+        // The viewer must see both changes together, including on a cache hit
+        // while a separate connection holds an uncommitted write transaction.
+        book.write(|db| {
+            db.execute("UPDATE memories SET state='archived'", [])?;
+            db.execute("UPDATE dream_schedule SET at='04:45'", [])?;
+            assert_eq!(
+                fetch(&viewer, Some(&jobs_tag))?,
+                (304, jobs_tag.clone(), Value::Null)
+            );
+            Ok(())
+        })?;
+        let (status, _, committed) = fetch(&viewer, Some(&jobs_tag))?;
+        assert_eq!(status, 200);
+        assert_eq!(committed["reviews"], json!([]));
+        assert_eq!(committed["dream_at"], "04:45");
+        assert_eq!(builds(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn plain_overview_refreshes_once_per_local_day_for_concurrent_readers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let book = Ledger::create(dir.path().join("book"))?;
+        let viewer = Viewer::start(&book, false, false, false)?;
+        let first = viewer.state.data("overview")?;
+        let page: Value = serde_json::from_slice(&first.body)?;
+        assert!(page.get("diagnostics").is_none() && page.get("dream_at").is_none());
+        owner(
+            &book,
+            "note",
+            &json!({"text":"合成私密手记","privacy":"private"}),
+        )?;
+        let same = viewer.state.data("overview")?;
+        assert!(Arc::ptr_eq(&first.body, &same.body));
+        assert_eq!(viewer.state.overview_builds.load(Ordering::Relaxed), 1);
+
+        // Force yesterday's key without depending on wall-clock sleeps.
+        viewer.state.cache.lock().unwrap().as_mut().unwrap().day -= chrono::Duration::days(1);
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let fresh = viewer.state.data("overview").unwrap();
+                    assert!(!Arc::ptr_eq(&first.body, &fresh.body));
+                    assert_eq!(fresh.body, first.body);
+                });
+            }
+        });
+        assert_eq!(viewer.state.overview_builds.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
 }

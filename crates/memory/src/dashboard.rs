@@ -3,7 +3,8 @@
 use crate::{
     arguments as args,
     catalog::{DIALOGUE, browse, midnight, query},
-    checkpoint, projection,
+    changes::checkpoint_at,
+    projection,
     record::{Record, rows},
     visibility::Scope,
 };
@@ -140,7 +141,8 @@ fn snapshot(scope: &Scope<'_>, include_previews: bool) -> Result<Value> {
             [0]
         )?);
     } else {
-        result["checkpoint"] = json!(checkpoint(db, 0)?);
+        // An expiry during projection must not mark the old page as current.
+        result["checkpoint"] = json!(checkpoint_at(db, scope.ceiling, Some(scope.at))?);
     }
     Ok(result)
 }
@@ -161,4 +163,33 @@ pub fn dashboard_in(db: &Connection, section: &str, data: &Value, jobs: bool) ->
 
 pub fn dashboard(ledger: &Ledger, section: &str, data: &Value, jobs: bool) -> Result<Value> {
     ledger.read(|db| dashboard_in(db, section, data, jobs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overview_checkpoint_crosses_expiry_with_its_projection() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ledger = Ledger::create(dir.path().join("book"))?;
+        let note = crate::owner(&ledger, "note", &json!({"text":"合成时间边界样例"}))?;
+        let before = "2099-01-07T11:59:59.999999+00:00";
+        let expiry = "2099-01-07T12:00:00.000000+00:00";
+        ledger.write(|db| {
+            db.execute(
+                "UPDATE memories SET expires=? WHERE id=?",
+                (expiry, note["memory"].as_str().unwrap()),
+            )?;
+            Ok(())
+        })?;
+        ledger.read(|db| {
+            let current = snapshot(&Scope::new(db, before, 0, None), false)?;
+            let expired = snapshot(&Scope::new(db, expiry, 0, None), false)?;
+            assert_eq!(current["reviews"][0]["state"], "current");
+            assert_eq!(expired["reviews"][0]["state"], "historical");
+            assert_ne!(current["checkpoint"], expired["checkpoint"]);
+            Ok(())
+        })
+    }
 }

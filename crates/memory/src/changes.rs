@@ -91,9 +91,13 @@ fn generation(db: &Connection) -> Result<Vec<u8>> {
 
 /// Obtain the initial position on the same transaction as the first page.
 pub fn checkpoint(db: &Connection, ceiling: i64) -> Result<String> {
+    checkpoint_at(db, ceiling, None)
+}
+
+pub(crate) fn checkpoint_at(db: &Connection, ceiling: i64, at: Option<&str>) -> Result<String> {
     args::ceiling(ceiling)?;
     let key = generation(db)?;
-    let at = now();
+    let at = at.map_or_else(now, str::to_owned);
     let scope = Scope::new(db, &at, ceiling, None);
     Ok(token(
         &key,
