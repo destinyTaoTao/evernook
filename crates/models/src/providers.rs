@@ -2,11 +2,13 @@
 //! an independent grant for that specific task.
 use crate::schedule;
 use evernook_storage::{
-    Ledger, Result, bounded_text, credential_signal, verify_private_file, write_private,
+    Ledger, Result, bounded_text, credential_signal, id, verify_private_file, write_private,
 };
 use regex::Regex;
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -22,6 +24,63 @@ use std::{
 const TASKS: [&str; 3] = ["micro", "dream", "embedding"];
 const INVALID: &str = "invalid_provider_config";
 const FILE: &str = "desktop-models.json";
+
+// Only this commit marker goes into the ledger. A restored snapshot has
+// neither the private file nor authority to turn a model on.
+struct DesktopGrant {
+    ledger: Ledger,
+    revision: String,
+    digest: [u8; 32],
+}
+
+fn desktop_file(ledger: &Ledger) -> Result<Option<Vec<u8>>> {
+    let path = ledger.root.join(FILE);
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+        Ok(_) => verify_private_file(&path)?,
+    }
+    Ok(Some(read_limited(&path, 8192)?))
+}
+
+impl DesktopGrant {
+    // Commit the legacy baseline before the first replacement, including when
+    // no file exists. Otherwise a failed first save would look like a 0.5 grant.
+    fn initialize(ledger: &Ledger, legacy: Option<[u8; 32]>) -> Result<()> {
+        ledger.write(|db| {
+            if !db.table_exists(None, "desktop_grant")? {
+                db.execute_batch(
+                    "CREATE TABLE desktop_grant(
+                        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                        revision TEXT NOT NULL, digest BLOB NOT NULL)",
+                )?;
+                if let Some(digest) = legacy {
+                    db.execute(
+                        "INSERT INTO desktop_grant VALUES(1,?,?)",
+                        params![id(), digest],
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn current(&self) -> Result<bool> {
+        let Some(raw) = desktop_file(&self.ledger)? else {
+            return Ok(false);
+        };
+        if Sha256::digest(raw).as_slice() != self.digest {
+            return Ok(false);
+        }
+        self.ledger.read(|db| {
+            Ok(db
+                .prepare(
+                    "SELECT 1 FROM desktop_grant WHERE singleton=1 AND revision=? AND digest=?",
+                )?
+                .exists(params![self.revision, self.digest])?)
+        })
+    }
+}
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -109,6 +168,8 @@ pub(crate) struct Router {
     remote_tasks: HashSet<String>,
     #[serde(skip)]
     revoked: AtomicBool,
+    #[serde(skip)]
+    grant: Option<DesktopGrant>,
 }
 
 impl Router {
@@ -153,6 +214,14 @@ impl Router {
         self.revoked.store(true, Ordering::Release);
     }
     pub fn revoked(&self) -> bool {
+        if self.revoked.load(Ordering::Acquire) {
+            return true;
+        }
+        if let Some(grant) = &self.grant
+            && !matches!(grant.current(), Ok(true))
+        {
+            self.revoke();
+        }
         self.revoked.load(Ordering::Acquire)
     }
 }
@@ -240,30 +309,56 @@ impl Settings {
         Ok((settings, router))
     }
     pub fn load(ledger: &Ledger) -> Result<Option<(Self, Router)>> {
-        let path = ledger.root.join(FILE);
-        match path.symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-            Ok(_) => verify_private_file(&path)?,
-        }
-        let raw = read_limited(&path, 8192)?;
-        Self::checked(&serde_json::from_slice(&raw)?).map(Some)
+        let Some(raw) = desktop_file(ledger)? else {
+            return Ok(None);
+        };
+        let (settings, mut router) = Self::checked(&serde_json::from_slice(&raw)?)?;
+        let digest: [u8; 32] = Sha256::digest(&raw).into();
+        DesktopGrant::initialize(ledger, Some(digest))?;
+        let revision = ledger
+            .read(|db| {
+                Ok(db
+                    .query_row(
+                        "SELECT revision FROM desktop_grant WHERE singleton=1 AND digest=?",
+                        [digest],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?)
+            })?
+            .ok_or(INVALID)?;
+        router.grant = (!router.providers.is_empty()).then(|| DesktopGrant {
+            ledger: ledger.clone(),
+            revision,
+            digest,
+        });
+        Ok(Some((settings, router)))
     }
-    pub fn save(&self, ledger: &Ledger) -> Result<()> {
+    pub fn save(&self, ledger: &Ledger, router: &mut Router) -> Result<()> {
         let path = ledger.root.join(FILE);
         if path.symlink_metadata().is_ok() {
             verify_private_file(&path)?;
         }
+        DesktopGrant::initialize(ledger, None)?;
         let raw = serde_json::to_vec(self)?;
-        if self.dream {
-            // If replacing the file fails, do not re-arm a different time.
-            ledger.write(|db| {
+        let grant = DesktopGrant {
+            ledger: ledger.clone(),
+            revision: id(),
+            digest: Sha256::digest(&raw).into(),
+        };
+        // A failed replacement rolls back the schedule. If COMMIT fails after
+        // replacement, the file no longer matches the last committed digest.
+        ledger.write(|db| {
+            if self.dream {
                 schedule::set(db, Some(&self.at), schedule::local_time())?;
-                write_private(&path, &raw)
-            })
-        } else {
+            }
+            db.execute(
+                "INSERT OR REPLACE INTO desktop_grant VALUES(1,?,?)",
+                params![grant.revision, grant.digest],
+            )?;
             write_private(&path, &raw)
-        }
+        })?;
+        router.grant = (!router.providers.is_empty()).then_some(grant);
+        Ok(())
     }
 }
 

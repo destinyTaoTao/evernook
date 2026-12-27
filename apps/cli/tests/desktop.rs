@@ -329,3 +329,101 @@ fn local_menu_can_keep_notes_offline_without_opening_a_browser_or_accepting_pipe
     assert!(records.to_string().contains("public-sample"));
     assert!(!records.to_string().contains("closed-sample"));
 }
+
+#[test]
+fn closing_the_desktop_pipe_cancels_the_unsent_partition_before_waiting_for_io() {
+    use evernook_models::Models;
+    use evernook_storage::Ledger;
+    use std::net::TcpListener;
+    let dir = TempDir::new().unwrap();
+    let ledger = Ledger::create(dir.path().join("book")).unwrap();
+    let token = ledger.pair("synthetic", &["capture"]).unwrap();
+    for (source, privacy) in [("a", 0), ("b", 1)] {
+        ledger
+            .capture(
+                &token,
+                &json!({"session":"one","source":source,"role":"user",
+            "text":"fixture","privacy":privacy}),
+            )
+            .unwrap();
+    }
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let provider = listener.local_addr().unwrap();
+    let models = Models::desktop(&ledger).unwrap();
+    models
+        .command(
+            "configure",
+            &json!({"mode":"local","base_url":format!("http://{provider}/v1"),
+        "model":"fixture","micro":true,"dream":false,"at":"21:00","consent":false,"key_env":""}),
+        )
+        .unwrap();
+    models
+        .end_session(&token, &json!({"session":"one"}))
+        .unwrap();
+    drop(models);
+    listener.set_nonblocking(true).unwrap();
+    let mut app = Session::start(&dir, 0);
+    let rpc = ("127.0.0.1", app.ready["port"].as_u64().unwrap() as u16);
+    let start = Instant::now();
+    let mut request = loop {
+        if let Ok((stream, _)) = listener.accept() {
+            break stream;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "first request not sent"
+        );
+        sleep(Duration::from_millis(20));
+    };
+    request.set_nonblocking(false).unwrap();
+    request
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .unwrap();
+    let mut reader = BufReader::new(&request);
+    let mut bytes = None;
+    for line in reader.by_ref().lines() {
+        let line = line.unwrap();
+        if line.is_empty() {
+            break;
+        }
+        if let Some(size) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            bytes = Some(size.trim().parse::<usize>().unwrap());
+        }
+    }
+    let mut body = vec![0; bytes.unwrap()];
+    reader.read_exact(&mut body).unwrap();
+    drop(app.child.stdin.take());
+    let start = Instant::now();
+    while TcpStream::connect(rpc).is_ok() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "service did not stop accepting connections"
+        );
+        sleep(Duration::from_millis(20));
+    }
+    let result = json!({"choices":[{"message":{"content":"{\"drafts\":[]}"}}]}).to_string();
+    let _ = write!(
+        request,
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        result.len(),
+        result
+    );
+    drop(request);
+    while app.child.try_wait().unwrap().is_none() {
+        assert!(
+            listener.accept().is_err(),
+            "dispatched a second request after desktop exit"
+        );
+        assert!(start.elapsed() < Duration::from_secs(10));
+        sleep(Duration::from_millis(20));
+    }
+    assert!(listener.accept().is_err());
+    assert!(app.child.wait().unwrap().success());
+    assert_eq!(
+        Models::desktop(&ledger)
+            .unwrap()
+            .command("model_status", &json!({}))
+            .unwrap()["config"]["mode"],
+        "local"
+    );
+}

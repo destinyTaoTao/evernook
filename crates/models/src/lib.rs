@@ -31,7 +31,19 @@ struct State {
     settings: Settings,
     manual: bool,
     running: bool,
+    stopped: bool,
     error: Option<String>,
+}
+
+impl State {
+    fn check_grant(&mut self) {
+        if !self.stopped && self.router.revoked() {
+            self.router = Arc::new(Router::default());
+            self.settings = Settings::off(self.settings.at.clone());
+            self.manual = false;
+            self.error = Some("provider_unconfigured".into());
+        }
+    }
 }
 
 /// One controller per process. Each request keeps its route snapshot and
@@ -61,6 +73,7 @@ impl Models {
                 settings: Settings::off(at),
                 manual: false,
                 running: false,
+                stopped: false,
                 error: None,
             }),
         })
@@ -85,6 +98,15 @@ impl Models {
         self.state.lock().map_err(|_| "models_disabled".into())
     }
 
+    /// Stop dispatch for this service, including pages prepared by an in-flight
+    /// job. The owner's saved settings remain available on the next launch.
+    pub fn revoke(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.router.revoke();
+        state.stopped = true;
+        state.manual = false;
+    }
+
     /// Trusted commands. An RPC host must authorize status separately, and
     /// must never route arbitrary client-provided operation names here.
     pub fn command(&self, op: &str, args: &Value) -> Result<Value> {
@@ -106,16 +128,26 @@ impl Models {
 
     /// Called by the service's worker, never on its request thread.
     pub fn tick(&self) -> Result<()> {
+        if self.state()?.stopped {
+            return Ok(());
+        }
         let jobs = self.tick_jobs();
+        if self.state()?.stopped {
+            return Ok(());
+        }
         jobs.and(self.tick_vectors())
     }
 
     fn desktop_command(&self, op: &str, args: &Value) -> Result<Value> {
         let mut state = self.state()?;
+        if state.stopped {
+            return Err("models_disabled".into());
+        }
+        state.check_grant();
         match op {
             "configure" => {
-                let (settings, router) = Settings::checked(args)?;
-                settings.save(&self.ledger)?;
+                let (settings, mut router) = Settings::checked(args)?;
+                settings.save(&self.ledger, &mut router)?;
                 state.router.revoke();
                 state.router = Arc::new(router);
                 state.settings = settings;

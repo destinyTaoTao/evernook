@@ -53,6 +53,7 @@ fn refresh_local_views(book: &Ledger) {
 
 pub struct Service {
     book: Ledger,
+    models: Arc<Models>,
     listener: Option<Server>,
     stop: Sender<()>,
     worker: Option<JoinHandle<()>>,
@@ -66,13 +67,14 @@ impl Service {
         })?;
         let ledger = book.clone();
         let (stop, stopped) = mpsc::channel();
+        let scheduler = Arc::clone(&models);
         let worker = thread::Builder::new()
             .name("organize".into())
             .spawn(move || {
                 let mut tick = 0;
                 loop {
                     // Jobs persist retry state. Never send error payloads or evidence to logs.
-                    if models.tick().is_err() {
+                    if scheduler.tick().is_err() {
                         eprintln!("maintenance_failed");
                     }
                     if tick == 0 {
@@ -87,6 +89,7 @@ impl Service {
             })?;
         Ok(Self {
             book: book.clone(),
+            models,
             listener: Some(listener),
             stop,
             worker: Some(worker),
@@ -98,6 +101,7 @@ impl Service {
 }
 impl Drop for Service {
     fn drop(&mut self) {
+        self.models.revoke();
         let _ = self.stop.send(());
         drop(self.listener.take());
         if let Some(thread) = self.worker.take() {

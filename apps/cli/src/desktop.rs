@@ -25,6 +25,12 @@ struct Owner<'a> {
     port: u16,
     follower: Option<DshFollower>,
 }
+impl Drop for Owner<'_> {
+    fn drop(&mut self) {
+        // Pipe closure revokes dispatch before waiting on the log or viewer.
+        self.models.revoke();
+    }
+}
 impl Owner<'_> {
     fn command(&mut self, mut msg: Value) -> Result<Value> {
         let args = msg.as_object_mut().ok_or("invalid_request")?;

@@ -306,7 +306,9 @@ impl Models {
     pub(crate) fn tick_jobs(&self) -> Result<()> {
         let (router, manual) = {
             let mut state = self.state()?;
-            if state.running
+            state.check_grant();
+            if state.stopped
+                || state.running
                 || !["micro", "dream"]
                     .iter()
                     .any(|task| state.router.selected(task, 0, false).is_some())
