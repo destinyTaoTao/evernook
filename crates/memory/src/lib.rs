@@ -38,10 +38,14 @@ mod admission;
 mod changes;
 pub use changes::checkpoint;
 mod arguments;
+mod catalog;
 mod citations;
 mod codes;
+mod dashboard;
 mod decision;
 mod desktop;
+pub use dashboard::{dashboard, dashboard_in};
+mod graph;
 mod heat;
 mod matching;
 mod merge;
@@ -54,6 +58,7 @@ mod recall;
 mod record;
 mod search;
 mod topics;
+mod views;
 mod visibility;
 pub use heat::flush_heat;
 pub use recall::{context, validate_context};
@@ -68,10 +73,7 @@ use serde_json::Value;
 /// RPC is credential-scoped. No local mutation operations are reachable here.
 pub fn rpc(ledger: &Ledger, token: &str, op: &str, args: &Value) -> Result<Value> {
     match op {
-        "browse" if args["resource"] == "changes" => ledger.read(|db| {
-            let principal = evernook_storage::authorize(db, token, "browse")?;
-            changes::query(db, i64::from(principal.scopes.contains("private")), args)
-        }),
+        "browse" => ledger.read(|db| catalog::remote(db, token, args)),
         "proposal.list" => {
             arguments::fields(args, &[], &[])?;
             ledger.read(|db| decision::list(db, token))
@@ -95,6 +97,11 @@ pub fn owner(ledger: &Ledger, op: &str, args: &Value) -> Result<Value> {
             flush_heat(ledger)?;
             Ok(Value::Null)
         }
+        "originals" | "original" => ledger.read(|db| catalog::local(db, op, args)),
+        "review" => ledger.read(|db| desktop::review(db, args)),
+        "inspect" => ledger.read(|db| desktop::inspect(db, args)),
+        "export" => views::export(ledger, args),
+        "import" => views::import(ledger, args),
         "revise" => ledger.write(|db| desktop::revise(db, args)),
         "withdraw" => ledger.write(|db| desktop::withdraw(db, args)),
         "note" => ledger.write(|db| notes::save(db, args)),

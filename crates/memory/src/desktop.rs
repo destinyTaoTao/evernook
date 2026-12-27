@@ -170,3 +170,75 @@ pub(crate) fn withdraw(db: &Connection, data: &Value) -> Result<Value> {
     suppress(db, key)?;
     Ok(json!({"id":key,"hidden":if partner.is_some(){2}else{1}}))
 }
+
+pub(crate) fn review(db: &Connection, data: &Value) -> Result<Value> {
+    args::fields(data, &["state", "search"], &["limit", "cursor"])
+        .map_err(|_| "invalid_request")?;
+    let text = data["search"].as_str().ok_or("invalid_text")?;
+    bounded_text(text, 480, true)?;
+    let pattern = text.trim();
+    if pattern.chars().count() > 120 {
+        return Err("invalid_text".into());
+    }
+    let mut page =
+        json!({"resource":"memories","state":data["state"],"cursor":data["cursor"],"limit":20});
+    if let Some(limit) = data.get("limit") {
+        page["limit"] = limit.clone();
+    }
+    if !pattern.is_empty() {
+        page["search"] = json!(pattern);
+    }
+    let at = now();
+    let scope = Scope::new(db, &at, 0, None);
+    match data["state"].as_str() {
+        Some("evidence") => return crate::catalog::evidence(&scope, &page, true),
+        Some("current") => page["kind"] = json!("fact"),
+        Some("pending") => (),
+        _ => return Err("invalid_request".into()),
+    }
+    crate::catalog::query(&scope, &page)
+}
+
+pub(crate) fn inspect(db: &Connection, data: &Value) -> Result<Value> {
+    args::fields(data, &["id"], &[]).map_err(|_| "invalid_request")?;
+    let key = args::key(data, "id")?;
+    let at = now();
+    let scope = Scope::new(db, &at, 0, None);
+    let mut item;
+    if scope.readable(key)?.is_some() {
+        item = crate::catalog::detail(&scope, key)?;
+        if item["state"] != "pending" && !(item["state"] == "current" && item["kind"] == "fact") {
+            return Err("item_unavailable".into());
+        }
+        if let Some(target) = item["target"].as_str() {
+            item["target"] = scope
+                .readable(target)?
+                .map_or(Value::Null, |row| json!({"id":row.id,"text":row.body}));
+        }
+        item["partner"] = Value::Null;
+        // A preview can hide a condition or a negation outside a quoted
+        // span. Re-read the complete, currently authorized original.
+        for source in item["sources"].as_array_mut().unwrap() {
+            let mut full = original(db, args::key(source, "id")?)?;
+            full["start"] = source["start"].clone();
+            full["end"] = source["end"].clone();
+            *source = full;
+        }
+    } else {
+        item = original(db, key)?;
+        let partner = turn_partner(db, key, false)?
+            .map(|id| original(db, &id))
+            .transpose()?;
+        item["kind"] = json!("evidence");
+        item["state"] = json!("evidence");
+        item["action"] = json!("assert");
+        item["clipped"] = json!(false);
+        item["sources"] = json!([]);
+        item["target"] = Value::Null;
+        item["partner"] = json!(partner);
+    }
+    if crate::packet::size(&item) >= 1024 * 1024 {
+        return Err("response_too_large".into());
+    }
+    Ok(item)
+}
