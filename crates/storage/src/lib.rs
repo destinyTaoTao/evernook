@@ -16,3 +16,6 @@ mod vault;
 pub use capture::capture_local;
 pub use removal::*;
 pub use stream::stream_safe_prefix;
+
+mod snapshots;
+pub use snapshots::{backup, restore};
