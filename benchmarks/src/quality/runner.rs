@@ -284,7 +284,11 @@ impl Batch {
                 meta["exit_code"] = json!(data.status.code());
                 let projected = observe_turn(&meta, &data.stdout, &data.stderr);
                 if projected.is_err() {
-                    // Retain evidence of an invalid run without echoing untrusted raw output.
+                    // A failed step cannot erase another step's receipt or the
+                    // actual final answer from either arm of the blind review.
+                    for row in super::observation::diagnostics(&meta, &data.stdout, &data.stderr) {
+                        emit(log, &row)?;
+                    }
                     meta["stdout_sha256"] = json!(sha(data.stdout));
                     meta["stderr_sha256"] = json!(sha(data.stderr));
                 }

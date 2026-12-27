@@ -2,7 +2,9 @@
 #[cfg(test)]
 mod tests;
 
+mod failed;
 mod history;
+pub(super) use failed::diagnostics;
 mod native;
 mod sample;
 use evernook_storage::Result;
