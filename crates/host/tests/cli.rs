@@ -1,4 +1,18 @@
-use evernook_host::run_cli;
+use evernook_host::{run_cli, run_mcp};
+
+#[test]
+fn lightweight_entry_only_accepts_read_only_mcp_options() {
+    for words in [
+        vec!["agent-submit", "folder"],
+        vec!["rpc", "capture"],
+        vec!["--capture", "normal"],
+        vec!["mcp"],
+        vec!["--token-file", "x", "--token-file", "y"],
+    ] {
+        let args = words.into_iter().map(String::from).collect::<Vec<_>>();
+        assert_eq!(run_mcp(&args).unwrap_err().0, "invalid_arguments");
+    }
+}
 
 #[test]
 fn bad_options_cannot_enable_writes_or_bypass_the_token_file() {

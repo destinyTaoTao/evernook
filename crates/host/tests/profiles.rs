@@ -4,6 +4,34 @@ use serde_json::Value;
 use std::{fs, path::Path};
 
 #[test]
+fn trial_prefers_a_sibling_mcp_binary_when_installed_and_keeps_the_mcp_prefix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    let core = base.join(format!("EverNookCore{}", std::env::consts::EXE_SUFFIX));
+    let sibling = base.join(format!("evernook-mcp{}", std::env::consts::EXE_SUFFIX));
+    let config = || {
+        let patch = dsh_trial_config(
+            &core,
+            &base.join("guard.mjs"),
+            &base.join("recall.token"),
+            8764,
+        )
+        .unwrap();
+        let server = &patch[0]["insert"][1]["config"];
+        assert_eq!(server["args"][0], "mcp");
+        server["command"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(config(), core.to_str().unwrap());
+    fs::write(&sibling, "fixture").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&sibling, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    assert_eq!(config(), sibling.to_str().unwrap());
+}
+
+#[test]
 fn five_independent_profiles_default_to_read_only_and_a_separate_trial_guard() {
     let tmp = tempfile::tempdir().unwrap();
     let ledger = Ledger::create(tmp.path().join("合成 账本")).unwrap();

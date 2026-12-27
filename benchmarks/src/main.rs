@@ -174,16 +174,27 @@ fn sample(service: &mut Process, readers: &mut [Process]) -> Result<Value> {
         .map(Process::memory)
         .collect::<Result<Vec<_>>>()?;
     let column = |i: usize| json!({"service":mib(counters[0][i]),"mcp":counters[1..].iter().map(|c|mib(c[i])).collect::<Vec<_>>(),"sum":mib(counters.iter().map(|c|c[i]).sum())});
-    let mut value = json!({"working_set_mib":column(0)});
+    let in_budget = counters[0][0] <= 20 * 1048576
+        && counters[1..].iter().all(|c| c[0] <= 8 * 1048576)
+        && counters.iter().map(|c| c[0]).sum::<usize>() <= 60 * 1048576;
+    let mut value = json!({"working_set_mib":column(0),"in_budget":in_budget});
     if cfg!(windows) {
         value["private_commit_mib"] = column(1);
     }
     Ok(value)
 }
 fn main() -> Result<()> {
-    let program = Program(env::args_os().skip(1).collect());
+    let mut args = env::args_os().skip(1).peekable();
+    let enforce = args.next_if(|arg| arg == "--enforce").is_some();
+    let mcp = if args.next_if(|arg| arg == "--mcp").is_some() {
+        Some(Program(vec![args.next().ok_or("missing mcp program")?]))
+    } else {
+        None
+    };
+    let program = Program(args.collect());
+    let client = mcp.as_ref().unwrap_or(&program);
     if program.0.is_empty() {
-        return Err("usage: evernook-bench <direct executable> [argument prefix...]".into());
+        return Err("usage: evernook-bench [--enforce] [--mcp <direct MCP executable>] <direct executable> [argument prefix...]".into());
     }
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("ledger");
@@ -226,7 +237,7 @@ fn main() -> Result<()> {
     let mut spawn_ms = Vec::new();
     for _ in 0..5 {
         let start = Instant::now();
-        readers.push(program.mcp(&port, &read)?);
+        readers.push(client.mcp(&port, &read)?);
         spawn_ms.push(start.elapsed().as_millis());
     }
     let mut us = Vec::new();
@@ -250,5 +261,8 @@ fn main() -> Result<()> {
         "{}",
         json!({"os":env::consts::OS,"arch":env::consts::ARCH,"listen_ms":listen_ms,"mcp_through_recall_ms":spawn_ms,"recall_count":us.len(),"recall_p50_us":us[24],"recall_p95_us":us[47],"samples":samples})
     );
+    if enforce && samples.iter().any(|s| s["in_budget"] != true) {
+        return Err("working set budget exceeded".into());
+    }
     Ok(())
 }

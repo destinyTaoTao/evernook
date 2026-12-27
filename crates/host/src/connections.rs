@@ -3,7 +3,7 @@ use std::{
     env,
     fs::File,
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use evernook_storage::{
@@ -88,6 +88,24 @@ fn dsh_server(executable: &Path, token_file: &Path, port: u16) -> Result<Value> 
     )
 }
 
+fn mcp_executable(core: &Path) -> PathBuf {
+    let sibling = core.with_file_name(format!("evernook-mcp{}", env::consts::EXE_SUFFIX));
+    let Ok(metadata) = sibling.symlink_metadata() else {
+        return core.to_owned();
+    };
+    if !metadata.is_file() {
+        return core.to_owned();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return core.to_owned();
+        }
+    }
+    sibling
+}
+
 /// The dedicated trial adds the per-turn tool guard. The generic Web profile
 /// deliberately leaves the host's other tools alone.
 pub fn dsh_trial_config(
@@ -96,6 +114,13 @@ pub fn dsh_trial_config(
     token_file: &Path,
     port: u16,
 ) -> Result<Value> {
+    if !executable.is_absolute() || executable.file_name().is_none() {
+        return Err("absolute_runtime_path_required".into());
+    }
+    trial(&mcp_executable(executable), guard, token_file, port)
+}
+
+fn trial(executable: &Path, guard: &Path, token_file: &Path, port: u16) -> Result<Value> {
     if [executable, guard, token_file]
         .iter()
         .any(|p| !p.is_absolute())
@@ -248,6 +273,7 @@ pub fn connect(
         return Err("invalid_privacy".into());
     }
     let exe = env::current_exe()?;
+    let mcp = mcp_executable(&exe);
     let folder = external(&ledger.root.join(format!("agent-{entry}")))?;
     if !folder.try_exists()? {
         provision_private_directory(&folder)?;
@@ -276,7 +302,13 @@ pub fn connect(
                 _ => {}
             }
         }
-        let mut files = vec![config(&exe, &folder, host, port)?];
+        let mut files = vec![config(&mcp, &folder, host, port)?];
+        // An upgrade may add the lightweight executable next to the core.
+        // Existing core-based snippets still work and are never overwritten.
+        let mut legacy = Vec::new();
+        if mcp != exe {
+            legacy.push(config(&exe, &folder, host, port)?);
+        }
         if mode != "off"
             && let Some(hooks) = hooks(&exe, &folder, host)?
         {
@@ -288,13 +320,19 @@ pub fn connect(
             files.push(("capture.json", json!({"privacy":mode}).to_string()));
         }
         if host == "dsh" {
-            let trial = dsh_trial_config(
-                &exe,
-                &folder.join("dsh_trial_guard.mjs"),
-                &folder.join("recall.token"),
-                port,
-            )?;
-            files.push(("dsh-trial.json", pretty(&trial)?));
+            let trial_file = |command: &Path| -> Result<Snippet> {
+                let patch = trial(
+                    command,
+                    &folder.join("dsh_trial_guard.mjs"),
+                    &folder.join("recall.token"),
+                    port,
+                )?;
+                Ok(("dsh-trial.json", pretty(&patch)?))
+            };
+            files.push(trial_file(&mcp)?);
+            if mcp != exe {
+                legacy.push(trial_file(&exe)?);
+            }
             files.push(("dsh_trial_guard.mjs", DSH_TRIAL_GUARD.to_owned()));
             profile["trial"] = json!("dsh-trial.json");
         }
@@ -303,8 +341,15 @@ pub fn connect(
             let path = folder.join(file);
             if !path.try_exists()? {
                 new.push((file, body));
-            } else if !matches_snippet(file, &read_private(&path, 256 * 1024)?, &body) {
-                return Err(PROFILE_CONFLICT.into());
+            } else {
+                let actual = read_private(&path, 256 * 1024)?;
+                if !matches_snippet(file, &actual, &body)
+                    && !legacy
+                        .iter()
+                        .any(|(name, old)| *name == file && matches_snippet(file, &actual, old))
+                {
+                    return Err(PROFILE_CONFLICT.into());
+                }
             }
         }
         if let Some(token) = credential(db, &folder, &format!("{entry}.recall"), "recall")? {

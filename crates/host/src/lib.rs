@@ -11,7 +11,7 @@ mod rpc;
 mod wire;
 
 pub use agent::{Agent, profiles};
-pub use cli::{Options, run_cli};
+pub use cli::{Options, run_cli, run_mcp};
 pub use connections::{DSH_TRIAL_GUARD, connect, dsh_trial_config};
 pub use dsh::{run_turn, turn_prompt};
 pub use dsh_sync::{DshFollower, follow_dsh, sync_session};

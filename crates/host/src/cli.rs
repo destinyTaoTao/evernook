@@ -121,6 +121,24 @@ fn body(empty_ok: bool) -> Result<Value> {
     Ok(value)
 }
 
+/// Shared by the CLI and the lightweight stdio executable. The caller consumes
+/// the "mcp" command, so this entry point never dispatches write operations.
+pub fn run_mcp(words: &[String]) -> Result<()> {
+    let options = Options::parse(
+        words,
+        0,
+        &["--port", "--token-file"],
+        &["--compact", "--matched-profiles"],
+    )?;
+    serve_stdio(
+        &options.client()?,
+        options.get("--compact").is_some(),
+        options.get("--matched-profiles").is_some(),
+        io::stdin().lock(),
+        io::stdout().lock(),
+    )
+}
+
 pub fn run_cli(args: &[String]) -> Result<()> {
     let (name, words) = args.split_first().ok_or("invalid_arguments")?;
     let result = match name.as_str() {
@@ -130,21 +148,7 @@ pub fn run_cli(args: &[String]) -> Result<()> {
                 .client()?
                 .call(options.positional[0], &body(true)?)?
         }
-        "mcp" => {
-            let options = Options::parse(
-                words,
-                0,
-                &["--port", "--token-file"],
-                &["--compact", "--matched-profiles"],
-            )?;
-            return serve_stdio(
-                &options.client()?,
-                options.get("--compact").is_some(),
-                options.get("--matched-profiles").is_some(),
-                io::stdin().lock(),
-                io::stdout().lock(),
-            );
-        }
+        "mcp" => return run_mcp(words),
         "connect" => {
             let options = Options::parse(words, 2, &["--port", "--name", "--capture"], &[])?;
             let capture = match options.get("--capture") {
