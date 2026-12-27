@@ -42,6 +42,42 @@ fn markdown_edits_are_revision_checked_and_automatic_refresh_leaves_local_drafts
 }
 
 #[test]
+fn manual_settings_round_trip_even_after_aging_out_of_the_recent_list() {
+    let f = Fixture::create();
+    for (view, kind) in [("SOUL", "soul"), ("USER", "user")] {
+        let file = export(&f, true, view);
+        let manual = format!("本机合成设定 {view}");
+        let draft = fs::read_to_string(&file)
+            .unwrap()
+            .replace("<!-- end edit -->", &format!("{manual}\n<!-- end edit -->"));
+        fs::write(&file, draft).unwrap();
+        let import = || f.owner("import", json!({"view":view}));
+        import().unwrap();
+        for i in 0..40 {
+            f.adopt(
+                kind,
+                &format!("setting{i}"),
+                &format!("设置 {i}"),
+                json!({}),
+            );
+        }
+        export(&f, true, view);
+        let refreshed = fs::read_to_string(&file).unwrap();
+        assert_eq!(refreshed.matches(&manual).count(), 1);
+        assert!(refreshed.contains("### setting39"));
+        let imported = import().unwrap();
+        let item = f
+            .ledger
+            .read(|db| evernook_memory::current(db, kind, "owner", &evernook_storage::now(), 0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(item["id"], imported["id"]);
+        assert_eq!(item["body"], manual);
+        assert_eq!(import().unwrap_err().0, "view_revision_conflict");
+    }
+}
+
+#[test]
 fn current_normal_topic_index_is_escaped_and_disappears_after_withdrawal() {
     let f = Fixture::create();
     f.owner("note", json!({"text":"不能外显","privacy":"private"}))

@@ -14,6 +14,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
@@ -80,6 +81,21 @@ fn replace(path: &Path, data: &[u8], before: Option<&[u8]>, automatic: bool) -> 
         let _ = fs::remove_file(temp);
     }
     result
+}
+
+fn view_records(scope: &Scope<'_>) -> Result<HashMap<String, Vec<Record>>> {
+    let mut groups = search::recent(scope)?;
+    // The editable section and its revision must survive the recent-list cap.
+    // Use the same Normal scope as the other rows, never the unrestricted head.
+    for kind in ["soul", "user"] {
+        let records = groups.entry(kind.to_owned()).or_default();
+        if !records.iter().any(|r| r.slot == "owner")
+            && let Some(manual) = scope.current(kind, "owner")?
+        {
+            records.push(manual);
+        }
+    }
+    Ok(groups)
 }
 
 fn revision(db: &Connection, kind: &str, records: &[Record]) -> Result<String> {
@@ -170,7 +186,7 @@ pub(crate) fn export(ledger: &Ledger, data: &Value) -> Result<Value> {
         let mut paths = json!({});
         let at = now();
         let scope = Scope::new(db, &at, 0, None);
-        let groups = search::recent(&scope)?;
+        let groups = view_records(&scope)?;
         for (name, kind) in [
             ("SOUL", "soul"),
             ("USER", "user"),
@@ -245,7 +261,7 @@ pub(crate) fn import(ledger: &Ledger, data: &Value) -> Result<Value> {
     }
     ledger.write(|db| {
         let at = now();
-        let groups = search::recent(&Scope::new(db, &at, 0, None))?;
+        let groups = view_records(&Scope::new(db, &at, 0, None))?;
         let visible = groups.get(kind).map(Vec::as_slice).unwrap_or_default();
         if revision_line[1] != revision(db, kind, visible)? {
             return Err("view_revision_conflict".into());
