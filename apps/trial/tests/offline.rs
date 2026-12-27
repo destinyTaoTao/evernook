@@ -9,6 +9,26 @@ use std::{
     process::{Command, Stdio},
 };
 
+#[test]
+fn trial_help_does_not_initialize_a_profile() {
+    let d = tempfile::tempdir().unwrap();
+    for args in [["setup", "-h"], ["capture", "--help"], ["web", "-h"]] {
+        let reply = Command::new(env!("CARGO_BIN_EXE_evernook-trial"))
+            .args(args)
+            .current_dir(d.path())
+            .env_remove("EVERNOOK_TOKEN")
+            .output()
+            .unwrap();
+        assert!(reply.status.success());
+        assert!(
+            String::from_utf8(reply.stdout)
+                .unwrap()
+                .contains(&format!("evernook-trial {}", args[0]))
+        );
+        assert_eq!(d.path().read_dir().unwrap().count(), 0);
+    }
+}
+
 fn invoke(root: &Path, op: &str, more: &[&str], body: &Value) -> Result<Value, String> {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_evernook-trial"));
     cmd.arg(op)

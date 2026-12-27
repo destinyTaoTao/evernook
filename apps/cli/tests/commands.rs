@@ -36,6 +36,101 @@ fn rejected(args: &[&str], expected: &str) {
     assert!(result.stdout.is_empty());
     assert_eq!(String::from_utf8(result.stderr).unwrap().trim(), expected);
 }
+#[test]
+fn subcommand_help_does_not_open_a_ledger_or_start_a_service() {
+    let d = TempDir::new().unwrap();
+    for (command, args) in [
+        ("init", vec!["-h"]),
+        ("local", vec!["--no-open", "--port", "0", "-h"]),
+        ("desktop", vec!["--help"]),
+        ("pair", vec!["missing", "--help"]),
+        ("note", vec!["missing", "-h"]),
+        ("connect", vec!["--help"]),
+        ("agent-submit", vec!["-h"]),
+        ("rpc", vec!["--help"]),
+        ("mcp", vec!["-h"]),
+        ("ann-rebuild", vec!["--help"]),
+        ("purge", vec!["missing", "sample", "--help"]),
+    ] {
+        let result = start(&[command])
+            .args(args)
+            .current_dir(d.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            d.path().read_dir().unwrap().count(),
+            0,
+            "{command} wrote files"
+        );
+        assert!(
+            result.status.success() && result.stderr.is_empty(),
+            "{command}"
+        );
+        let help = String::from_utf8(result.stdout).unwrap();
+        assert!(help.contains(&format!("evernook {command} ")), "{command}");
+    }
+    let mcp = Command::new(env!("CARGO_BIN_EXE_evernook-mcp"))
+        .current_dir(d.path())
+        .env_remove("EVERNOOK_TOKEN")
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(mcp.status.success() && mcp.stderr.is_empty());
+    assert!(
+        String::from_utf8(mcp.stdout)
+            .unwrap()
+            .contains("--token-file")
+    );
+    assert_eq!(d.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn invalid_listener_options_do_not_initialize_a_directory() {
+    let d = TempDir::new().unwrap();
+    for (command, port) in [("local", "65536"), ("desktop", "abc")] {
+        let result = start(&[command, "new", "--port", port])
+            .current_dir(d.path())
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert_eq!(
+            String::from_utf8(result.stderr).unwrap().trim(),
+            "invalid_port"
+        );
+        assert!(!d.path().join("new").exists());
+    }
+    let bad = start(&["init", "-x"])
+        .current_dir(d.path())
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(!d.path().join("-x").exists());
+}
+
+#[test]
+fn end_of_options_preserves_literal_hyphen_names() {
+    let d = TempDir::new().unwrap();
+    for args in [
+        &["init", "--", "-h"][..],
+        &["pair", "--", "-h", "tester", "recall"],
+        &["status", "--", "-h"],
+    ] {
+        let result = start(args).current_dir(d.path()).output().unwrap();
+        assert!(result.status.success(), "{}", args[0]);
+        assert!(
+            serde_json::from_slice::<Value>(&result.stdout)
+                .unwrap()
+                .is_object()
+        );
+    }
+    assert!(
+        d.path()
+            .join("-h")
+            .join(evernook_storage::DATABASE)
+            .is_file()
+    );
+}
+
 struct Guard(Child);
 impl Drop for Guard {
     fn drop(&mut self) {

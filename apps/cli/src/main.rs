@@ -42,17 +42,23 @@ fn run(args: &[String]) -> Result<Option<Value>> {
         return Err("command_required".into());
     };
     let op = name.as_str();
+    const HELP: &str = include_str!("help.txt");
+    if Options::help_requested(words) {
+        let usage = HELP
+            .lines()
+            .filter_map(|line| line.strip_prefix("  "))
+            .find(|line| line.split_whitespace().next() == Some(op))
+            .ok_or("invalid_arguments")?;
+        println!("用法  evernook {usage}");
+        return Ok(None);
+    }
     let options = match op {
         "--version" | "-V" if words.is_empty() => {
             println!("EverNook {}", env!("CARGO_PKG_VERSION"));
             return Ok(None);
         }
         "--help" | "-h" if words.is_empty() => {
-            println!(
-                "忆栖 EverNook {}\n{}",
-                env!("CARGO_PKG_VERSION"),
-                include_str!("help.txt")
-            );
+            println!("忆栖 EverNook {}\n{HELP}", env!("CARGO_PKG_VERSION"));
             return Ok(None);
         }
         "rpc" | "mcp" | "connect" | "agent-hook" | "agent-submit" | "agent-status"
@@ -66,7 +72,13 @@ fn run(args: &[String]) -> Result<Option<Value>> {
         "desktop" => Options::parse(words, 1, &["--port"], &[])?,
         "local" => Options::parse(words, 1, &["--port"], &["--no-open"])?,
         "watch" => Options::parse(words, 1, &[], &["--jobs", "--no-open"])?,
-        "pair" if words.len() >= 3 => Options::parse(words, words.len(), &[], &[])?,
+        "pair" => {
+            let count = words.len() - usize::from(words.iter().any(|word| word == "--"));
+            if count < 3 {
+                return Err("invalid_arguments".into());
+            }
+            Options::parse(words, count, &[], &[])?
+        }
         "review" | "vault-reveal" | "hide" | "import" | "backfill-long" | "backup" | "restore" => {
             Options::parse(words, 2, &[], &[])?
         }
@@ -87,7 +99,14 @@ fn run(args: &[String]) -> Result<Option<Value>> {
     if matches!(op, "backup" | "restore") {
         return terminal::snapshot(op, &root, &absolute(p[1])?).map(Some);
     }
-    let book = if matches!(op, "local" | "desktop") && !root.try_exists()? {
+    // Validate the listener before creating a directory or upgrading a ledger.
+    let initialize = matches!(op, "local" | "desktop");
+    let port = if initialize {
+        options.port_or(18765, true)?
+    } else {
+        options.port()?
+    };
+    let book = if initialize && !root.try_exists()? {
         Ledger::create(&root)?
     } else {
         Ledger::open(&root)?
@@ -98,14 +117,9 @@ fn run(args: &[String]) -> Result<Option<Value>> {
         "export" => owner(&book, op, &json!({"automatic":false}))?,
         "import" if matches!(p[1], "SOUL" | "USER") => owner(&book, op, &json!({"view":p[1]}))?,
         "import" => return Err("invalid_arguments".into()),
-        "desktop" => return desktop::run(book, options.port_or(18765, true)?).map(|()| None),
+        "desktop" => return desktop::run(book, port).map(|()| None),
         "local" => {
-            return local::launch(
-                book,
-                options.port_or(18765, true)?,
-                options.get("--no-open").is_none(),
-            )
-            .map(|()| None);
+            return local::launch(book, port, options.get("--no-open").is_none()).map(|()| None);
         }
         "watch" => {
             return local::watch(
@@ -136,8 +150,7 @@ fn run(args: &[String]) -> Result<Option<Value>> {
             let models = Models::new(&book, config.as_deref())?;
             let data = match op {
                 "serve" => {
-                    let running =
-                        service::Service::start(&book, options.port()?, Arc::new(models))?;
+                    let running = service::Service::start(&book, port, Arc::new(models))?;
                     debug_assert_ne!(running.port(), 0);
                     service::wait_for_stop()?;
                     return Ok(None);

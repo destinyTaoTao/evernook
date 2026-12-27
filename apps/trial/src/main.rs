@@ -81,18 +81,15 @@ fn run() -> Result<()> {
         .skip(1)
         .map(|s| s.into_string().map_err(|_| "invalid_arguments"))
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    if let [flag] = args.as_slice() {
-        match flag.as_str() {
-            "--help" | "-h" => {
-                println!("{}", include_str!("help.txt"));
-                return Ok(());
-            }
-            "--version" | "-V" => {
-                println!("evernook-trial {}", env!("CARGO_PKG_VERSION"));
-                return Ok(());
-            }
-            _ => {}
-        }
+    if Options::help_requested(&args) {
+        println!("{}", include_str!("help.txt"));
+        return Ok(());
+    }
+    if let [flag] = args.as_slice()
+        && matches!(flag.as_str(), "--version" | "-V")
+    {
+        println!("evernook-trial {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
     }
     let result = command(&args)?;
     if result.is_null() {

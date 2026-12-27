@@ -15,6 +15,12 @@ fn main() -> ExitCode {
     } else {
         &words[..]
     };
+    if evernook_host::Options::help_requested(args) {
+        println!(
+            "用法  evernook-mcp [--port 8764] [--token-file 文件] [--compact] [--matched-profiles]"
+        );
+        return ExitCode::SUCCESS;
+    }
     match evernook_host::run_mcp(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(code) => {

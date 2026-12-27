@@ -1,17 +1,44 @@
 用法  evernook <命令> [参数]
-本机  local <目录> [--port 18765] [--no-open]   watch <目录> [--jobs] [--no-open]
-视图  export <目录>   import <目录> SOUL|USER
-账本  init <目录>   status <目录>   note <目录> [--id 来源] [--topic 主题] [--privacy normal|private]
-接入  pair <目录> <入口名> <权限...>   connect <目录> <宿主> [--name 名称] [--capture normal|private]
-服务  serve <目录> [--port 8764] [--models 配置文件]
-读取  mcp [--port 8764] [--token-file 文件] [--compact] [--matched-profiles]
-请求  rpc <操作> [--port 8764]   通过标准输入传入 JSON，凭证来自 EVERNOOK_TOKEN
-采集  agent-hook | agent-status | agent-submit | agent-flush <配对目录>
-跟读  agent-sync <配对目录> <日志> [--follow]   dsh-sync <日志> --privacy normal|private [--follow]
-对话  dsh-turn <会话> <轮次> --dsh-entry <入口脚本> [--no-recall]
-复核  inbox <目录>   review <目录> <提案 ID>   hide <目录> <原话 ID>   purge <目录> <原话 ID> --confirm <同一 ID>
-整理  run-jobs <目录> [--models 配置文件] [--daily]   run-dream <目录> [--models 配置文件]
-计划  dream-schedule <目录> [--at HH:MM | --off]   backfill-long <目录> <原话 ID>
-索引  ann-rebuild <目录> --models <配置文件> [--private]
-保护  vault-init <目录>   vault-reveal <目录> <原话 ID>   backup | restore <目录> <加密快照文件>
-手记通过标准输入读取。请勿分享配对凭证。审批与口令操作必须在本机交互式终端完成。
+查看单条命令用法可加 -h 或 --help。路径以连字符开头时，在位置参数前加 --。
+
+本机和账本
+  local <目录> [--port 18765] [--no-open]
+  desktop <目录> [--port 18765]  供桌面应用通过私有管道启动
+  watch <目录> [--jobs] [--no-open]
+  init <目录>
+  status <目录>
+  note <目录> [--id 来源] [--topic 主题] [--privacy normal|private]  从标准输入读取手记
+  export <目录>
+  import <目录> SOUL|USER
+
+接入和采集
+  pair <目录> <入口名> <权限...>  输出含凭据，请勿分享
+  connect <目录> codex|claude|opencode|dsh|generic [--port 8764] [--name 名称] [--capture normal|private]
+  serve <目录> [--port 8764] [--models 配置文件]
+  mcp [--port 8764] [--token-file 文件] [--compact] [--matched-profiles]
+  rpc <操作> [--port 8764]  从标准输入读取 JSON，凭据来自 EVERNOOK_TOKEN
+  agent-hook <配对目录>
+  agent-submit <配对目录>
+  agent-status <配对目录>
+  agent-flush <配对目录>
+  agent-sync <配对目录> <日志> [--follow]
+  dsh-sync <日志> --privacy normal|private [--port 8764] [--follow] [--maneki-token-file 文件]
+  dsh-turn <会话> <轮次> --dsh-entry <入口脚本> [--port 8764] [--no-recall] [--maneki-token-file 文件]
+
+复核和整理
+  inbox <目录>
+  review <目录> <提案 ID>
+  hide <目录> <原话 ID>
+  purge <目录> <原话 ID> --confirm <同一 ID>
+  run-jobs <目录> [--models 配置文件] [--daily]
+  run-dream <目录> [--models 配置文件]
+  dream-schedule <目录> [--at HH:MM | --off]
+  backfill-long <目录> <原话 ID>
+  ann-rebuild <目录> --models <配置文件> [--private]
+
+保护和恢复
+  vault-init <目录>
+  vault-reveal <目录> <原话 ID>
+  backup <目录> <加密快照文件>
+  restore <新目录> <加密快照文件>
+审批与口令操作必须在本机交互式终端完成。

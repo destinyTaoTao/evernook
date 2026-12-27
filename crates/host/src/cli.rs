@@ -19,6 +19,13 @@ pub struct Options<'a> {
 }
 
 impl<'a> Options<'a> {
+    /// A delimiter lets callers pass a literal path such as `-h`.
+    pub fn help_requested(args: &[String]) -> bool {
+        args.iter()
+            .take_while(|word| word.as_str() != "--")
+            .any(|word| matches!(word.as_str(), "-h" | "--help"))
+    }
+
     pub fn parse(
         args: &'a [String],
         count: usize,
@@ -34,6 +41,9 @@ impl<'a> Options<'a> {
                 break;
             }
             if !word.starts_with("--") {
+                if word.starts_with('-') && word != "-" {
+                    return Err("invalid_arguments".into());
+                }
                 positional.push(word);
                 continue;
             }
