@@ -1,0 +1,91 @@
+//! Evidence-backed memories, review and retrieval on the owner's ledger.
+
+mod prompt;
+pub use prompt::{
+    compact_context, fact_key, is_fact_key, map_markdown, render_fact_markdown,
+    render_recall_markdown, topic_markdown,
+};
+
+pub const TOPICS: &[&str] = &[
+    "工作项目",
+    "软件开发",
+    "学习研究",
+    "日常生活",
+    "个人兴趣",
+    "助理设定",
+    "沟通偏好",
+    "待办事项",
+    "共同经历",
+    "事实资料",
+    "经验方法",
+];
+
+macro_rules! re {
+    ($pattern:expr) => {{
+        static RE: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new($pattern).unwrap());
+        &*RE
+    }};
+}
+
+mod text;
+pub use text::{
+    conflicting_code_subject, draft_codes, han_bigrams, object_query, prior_codes, quoted_codes,
+    redact_for_egress, source_span,
+};
+pub const MAX_BASIS: usize = 96;
+mod admission;
+mod changes;
+pub use changes::checkpoint;
+mod arguments;
+mod citations;
+mod decision;
+mod desktop;
+mod merge;
+mod notes;
+mod packet;
+mod projection;
+mod proposal;
+mod record;
+mod visibility;
+
+pub use projection::{current_kind, history_candidates};
+pub use proposal::propose;
+pub use visibility::{current, effective_facts_sql, fact_at, fact_heads, readable};
+
+use evernook_storage::{Ledger, Result};
+use serde_json::Value;
+
+/// RPC is credential-scoped. No local mutation operations are reachable here.
+pub fn rpc(ledger: &Ledger, token: &str, op: &str, args: &Value) -> Result<Value> {
+    match op {
+        "browse" if args["resource"] == "changes" => ledger.read(|db| {
+            let principal = evernook_storage::authorize(db, token, "browse")?;
+            changes::query(db, i64::from(principal.scopes.contains("private")), args)
+        }),
+        "proposal.list" => {
+            arguments::fields(args, &[], &[])?;
+            ledger.read(|db| decision::list(db, token))
+        }
+        "proposal.decide" => ledger.write(|db| decision::remote(db, token, args)),
+        "fact" => ledger.read(|db| packet::local_fact(db, token, args)),
+        "read_fact" => ledger.read(|db| packet::read_fact(db, token, args)),
+        _ => Err("unknown_operation".into()),
+    }
+}
+
+/// Trusted desktop/terminal entry. The desktop command allowlist must use
+/// "decide" (Normal) and never forward "owner_decide" (also Private).
+pub fn owner(ledger: &Ledger, op: &str, args: &Value) -> Result<Value> {
+    match op {
+        "revise" => ledger.write(|db| desktop::revise(db, args)),
+        "withdraw" => ledger.write(|db| desktop::withdraw(db, args)),
+        "note" => ledger.write(|db| notes::save(db, args)),
+        "pending_ids" => ledger.read(decision::pending),
+        "proposal" => ledger.read(|db| decision::inspect_pending(db, arguments::key(args, "id")?)),
+        "owner_decide" | "decide" => {
+            ledger.write(|db| decision::local(db, args, i64::from(op == "owner_decide")))
+        }
+        _ => Err("invalid_request".into()),
+    }
+}

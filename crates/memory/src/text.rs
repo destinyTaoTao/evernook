@@ -1,0 +1,234 @@
+//! All evidence offsets are Unicode scalar counts, including on Windows.
+//! Match identifiers and private data on the whole source before slicing.
+use evernook_storage::{Result, credential_signal, lexical::normalize};
+use std::collections::HashSet;
+use std::ops::Range;
+use unicode_normalization::UnicodeNormalization;
+
+pub(crate) fn byte_range(text: &str, start: usize, end: usize) -> Range<usize> {
+    if start >= end {
+        return 0..0;
+    }
+    if text.is_ascii() {
+        return start.min(text.len())..end.min(text.len());
+    }
+    let index = |n| {
+        text.char_indices()
+            .nth(n)
+            .map(|(i, _)| i)
+            .unwrap_or(text.len())
+    };
+    index(start)..index(end)
+}
+
+pub(crate) fn part(text: &str, start: usize, end: usize) -> &str {
+    &text[byte_range(text, start, end)]
+}
+
+pub(crate) fn masked_spans(text: &str) -> Vec<Range<usize>> {
+    // Regex offsets are bytes here. Phone numbers must not be part of another word.
+    let pattern = re!(
+        r#"(?i)\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b|(?:\+?\d[\d() -]{7,}\d)|https?://[^\s<>"']+|[a-z]:[\\/][^\s<>"']+"#
+    );
+    let mut out = Vec::new();
+    for m in pattern.find_iter(text) {
+        let mut range = m.range();
+        if !m.as_str().contains(['@', ':']) {
+            let word = |c: char| c.is_alphanumeric() || c == '_';
+            if text[..range.start].chars().next_back().is_some_and(word) {
+                if !m.as_str().starts_with('+') {
+                    continue;
+                }
+                range.start += 1;
+            }
+            if text[range.end..].chars().next().is_some_and(word) {
+                continue;
+            }
+        }
+        out.push(range);
+    }
+    out
+}
+
+pub fn source_span(text: &str, start: usize, end: usize, remote: bool) -> Result<String> {
+    let excerpt = byte_range(text, start, end);
+    if !remote {
+        return Ok(text[excerpt].to_owned());
+    }
+    if credential_signal(text) {
+        return Err("unsafe_model_input".into());
+    }
+    if excerpt.is_empty() {
+        return Ok(String::new());
+    }
+    let mut cursor = excerpt.start;
+    let last = excerpt.end;
+    let mut result = String::new();
+    for range in masked_spans(text) {
+        if range.end <= cursor {
+            continue;
+        }
+        if range.start >= last {
+            break;
+        }
+        result.push_str(&text[cursor..cursor.max(range.start)]);
+        result.push_str("[redacted]");
+        cursor = last.min(range.end);
+    }
+    result.push_str(&text[cursor..last]);
+    Ok(result)
+}
+
+pub fn redact_for_egress(text: &str) -> Result<String> {
+    source_span(text, 0, text.chars().count(), true)
+}
+
+pub(crate) fn is_han(c: char) -> bool {
+    matches!(c,'\u{3400}'..='\u{4dbf}'|'\u{4e00}'..='\u{9fff}'|'\u{20000}'..='\u{2ee5f}'|'\u{30000}'..='\u{3347f}')
+}
+
+pub(crate) fn han_runs(s: &str) -> impl Iterator<Item = &str> {
+    s.split(|c| !is_han(c)).filter(|r| !r.is_empty())
+}
+
+pub fn han_bigrams(text: &str, skipped: bool) -> HashSet<String> {
+    let mut pairs = HashSet::new();
+    let distances: &[usize] = if skipped { &[2, 3] } else { &[1] };
+    for run in han_runs(&normalize(text)) {
+        let chars: Vec<_> = run.chars().collect();
+        for d in distances {
+            for w in chars.windows(d + 1) {
+                pairs.insert(format!("{}{}", w[0], w[*d]));
+            }
+        }
+    }
+    pairs
+}
+
+pub(crate) fn coordinated(s: &str) -> bool {
+    re!(r"和|与|及|或者|还是|分别|还有").is_match(s)
+}
+
+pub fn object_query(query: &str) -> String {
+    let mut q = normalize(query).trim().trim_end_matches('?').to_owned();
+    if q.matches('的').count() == 1 && q.chars().all(is_han) {
+        q = q.replace('的', " ");
+    }
+    if q.contains(' ') {
+        q = re!(r"(\w\w)(?:现在|目前)?(?:是?在哪里|是?在哪儿|是什么|是几点)呢?$")
+            .replace(&q, "$1")
+            .into_owned();
+    }
+    q
+}
+
+// Return the normalized token and normalized scalar offset. Han boundaries
+// can directly abut codes. Joiners, combining marks and redaction markers
+// cannot turn a prefix into a match.
+pub(crate) fn code_tokens(normalized: &str) -> Vec<(String, usize)> {
+    let split=re!(r"[\u{3400}-\u{4dbf}\u{4e00}-\u{9fff}\u{20000}-\u{2ee5f}\u{30000}-\u{3347f}]+[\u{fe00}-\u{fe0f}\u{e0100}-\u{e01ef}]*(?:——)?")
+        .replace_all(normalized,|m:&regex::Captures<'_>| " ".repeat(m[0].chars().count()));
+    let mut result = Vec::new();
+    let mut offset = 0;
+    let mut from = 0;
+    for m in re!(r"[\p{L}\p{N}_‐-]+").find_iter(&split) {
+        let word = m.as_str();
+        if !word.chars().all(|c| c.is_ascii() || c == '‐')
+            || !word.bytes().any(|c| c.is_ascii_alphabetic())
+            || !word.bytes().any(|c| c.is_ascii_digit())
+            || re!(r"^[0-9]+e-?[0-9]+$").is_match(word)
+        {
+            continue;
+        }
+        let before = &split[..m.start()];
+        let after = &split[m.end()..];
+        if before.ends_with("[redacted]") || after.starts_with("[redacted]") {
+            continue;
+        }
+        let edge = |c: char| re!(r"[\p{M}\p{Cf}\p{Pc}\p{Pd}]").is_match(c.encode_utf8(&mut [0; 4]));
+        if before.chars().next_back().is_some_and(edge) || after.chars().next().is_some_and(edge) {
+            continue;
+        }
+        offset += split[from..m.start()].chars().count();
+        from = m.start();
+        result.push((word.to_owned(), offset));
+    }
+    result
+}
+
+pub(crate) fn suffix(word: &str) -> bool {
+    re!(r"^[0-9]+[a-z]+$").is_match(word)
+}
+
+pub fn prior_codes(normalized: &str) -> HashSet<String> {
+    code_tokens(normalized).into_iter().filter_map(|(word,start)| {
+        let ambiguous=suffix(&word)||re!(r"^[0-9]+-?(?:[kcm]?m[23]?|[mk]?g|m?l|lbs?|oz|ft|in|yd|mi|[kmg]?hz|[kmg]?b|ms|s|min|hr)$").is_match(&word);
+        (!ambiguous || re!(r"(?:(?:编号|单号|号码|编码)(?:\s*[是为])?|\b(?:serial(?:\s+number)?|identifier|code)(?:\s+is)?)[\s:#]*$").is_match(part(normalized,0,start))).then_some(word)
+    }).collect()
+}
+
+pub fn draft_codes(body: &str) -> HashSet<String> {
+    let expected = prior_codes(&normalize(body));
+    code_tokens(&body.nfkc().collect::<String>())
+        .into_iter()
+        .map(|(word, _)| word)
+        .filter(|word| expected.contains(&word.to_lowercase()))
+        .collect()
+}
+
+pub fn quoted_codes(text: &str, start: usize, end: usize) -> HashSet<String> {
+    let left = part(text, start.saturating_sub(1), start)
+        .nfkc()
+        .collect::<String>();
+    let quote = part(text, start, end).nfkc().collect::<String>();
+    let right = part(text, end, end.saturating_add(1))
+        .nfkc()
+        .collect::<String>();
+    let first = left.chars().count();
+    let last = first + quote.chars().count();
+    code_tokens(&format!("{left}{quote}{right}"))
+        .into_iter()
+        .filter_map(|(word, pos)| {
+            (first <= pos && pos + word.chars().count() <= last).then_some(word)
+        })
+        .collect()
+}
+
+fn named_field(text: &str) -> Option<(&str, &str)> {
+    let mut fields = han_runs(text).filter_map(|run| {
+        let (subject, mut field) = run.split_once('的')?;
+        if field.chars().count() >= 3 {
+            field = field.strip_prefix('新').unwrap_or(field);
+        }
+        ((4..=24).contains(&subject.chars().count())
+            && field.chars().count() >= 2
+            && !field.contains('的')
+            && !re!(r"^(?:这|那|该|本次|同一|上述|刚才)").is_match(subject)
+            && !coordinated(subject))
+        .then(|| (subject, part(field, 0, 2)))
+    });
+    let single = fields.next()?;
+    fields.next().is_none().then_some(single)
+}
+
+pub fn conflicting_code_subject(head: &str, statements: &[&str]) -> bool {
+    let Some((name, field)) = named_field(head) else {
+        return false;
+    };
+    if prior_codes(&normalize(head)).is_empty() {
+        return false;
+    }
+    statements.iter().any(|text| {
+        let Some((other, attr)) = named_field(text) else {
+            return false;
+        };
+        field == attr
+            && !prior_codes(&normalize(text)).is_empty()
+            && part(other, other.chars().count() - 2, usize::MAX)
+                == part(name, name.chars().count() - 2, usize::MAX)
+            && !name.contains(part(other, 0, 2))
+            && !other.contains(part(name, 0, 2))
+            && !text.contains(name)
+            && !head.contains(other)
+    })
+}
