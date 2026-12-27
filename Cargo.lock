@@ -302,11 +302,16 @@ dependencies = [
 name = "evernook-host"
 version = "0.6.0"
 dependencies = [
+ "blake2",
  "chacha20poly1305",
+ "chrono",
+ "crypto_secretbox",
+ "evernook-memory",
  "evernook-storage",
  "hex",
  "hmac",
  "httparse",
+ "regex",
  "rusqlite",
  "serde_json",
  "sha2",

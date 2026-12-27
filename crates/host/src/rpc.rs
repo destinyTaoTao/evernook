@@ -148,6 +148,12 @@ pub struct Client {
 }
 
 impl Client {
+    pub(crate) fn agent(port: u16, token: &str) -> Result<Self> {
+        let mut client = Self::new(port, token)?;
+        client.timeout = Duration::from_secs(3);
+        Ok(client)
+    }
+
     pub fn new(port: u16, token: &str) -> Result<Self> {
         if port == 0 {
             return Err("invalid_port".into());

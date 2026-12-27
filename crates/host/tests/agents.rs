@@ -1,0 +1,181 @@
+use evernook_host::{Agent, connect, profiles, serve};
+use evernook_storage::{Ledger, authorize};
+use serde_json::json;
+use std::{fs, path::Path};
+
+#[test]
+fn interrupted_or_rejected_questions_never_attach_to_a_later_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ledger = Ledger::create(tmp.path().join("hooks")).unwrap();
+    let sink = ledger.clone();
+    let server = serve(&ledger, 0, move |token, op, _| {
+        let scope = match op {
+            "memory_map" => "recall",
+            "capture.receipt" => "capture",
+            _ => return Err("unexpected_write".into()),
+        };
+        sink.read(|db| authorize(db, token, scope))?;
+        Ok(json!({}))
+    })
+    .unwrap();
+    for (host, field, cancel) in [
+        ("codex", "turn_id", "Interrupt"),
+        ("claude", "prompt_id", "StopFailure"),
+    ] {
+        let config = connect(&ledger, host, None, server.port(), "normal").unwrap();
+        let agent = Agent::open(Path::new(config["profile"].as_str().unwrap())).unwrap();
+        let question = json!({"session_id":"a",field:"7","hook_event_name":"UserPromptSubmit","prompt":"合成问题","transcript_path":"do-not-read","tool_response":"ignore"});
+        let stop = json!({"session_id":"a",field:"7","hook_event_name":"Stop","last_assistant_message":"合成回答"});
+        agent.hook(&question).unwrap();
+        agent.hook(&question).unwrap();
+        let mut sub = stop.clone();
+        sub["agent_id"] = json!("child");
+        agent.hook(&sub).unwrap();
+        assert_eq!(agent.status().unwrap()["pending"], 1);
+        agent
+            .hook(&json!({"session_id":"a",field:"7","hook_event_name":cancel}))
+            .unwrap();
+        agent.hook(&stop).unwrap();
+        agent.hook(&question).unwrap();
+        let mut conflict = question.clone();
+        conflict["prompt"] = json!("冲突问题");
+        assert_eq!(agent.hook(&conflict).unwrap_err().0, "source_conflict");
+        agent.hook(&stop).unwrap();
+        agent.hook(&question).unwrap();
+        let mut sensitive = stop.clone();
+        sensitive["last_assistant_message"] = json!("密码：合成");
+        assert_eq!(agent.hook(&sensitive).unwrap_err().0, "sensitive_turn");
+        agent.hook(&stop).unwrap();
+    }
+    let rows = profiles(&ledger, server.port(), false, false).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    for row in rows.as_array().unwrap() {
+        assert_eq!(row["pending"], 0);
+        assert_eq!(row["ready"], 0);
+        assert_eq!(row["recall"], "ok");
+        assert_eq!(row["writer"], "ok");
+    }
+    let reader = connect(&ledger, "generic", None, server.port(), "off").unwrap();
+    let profile = Path::new(reader["profile"].as_str().unwrap());
+    let agent = Agent::open(profile).unwrap();
+    assert_eq!(
+        agent
+            .submit(&json!({"session":"d","turn":"1","user":"u","assistant":"a"}))
+            .unwrap_err()
+            .0,
+        "capture_not_enabled"
+    );
+    assert!(fs::metadata(profile.join("outbox.sqlite3")).is_err());
+}
+
+fn host(ledger: &Ledger, port: u16) -> evernook_host::Server {
+    let storage = ledger.clone();
+    serve(
+        ledger,
+        port,
+        move |token, operation, args| match operation {
+            "memory_map" => {
+                storage.read(|db| authorize(db, token, "recall"))?;
+                Ok(json!({}))
+            }
+            _ => storage.rpc(token, operation, args),
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn encrypted_turn_survives_an_outage_and_preserves_privacy_and_deleted_sources() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ledger = Ledger::create(tmp.path().join("重试")).unwrap();
+    let port = host(&ledger, 0).port();
+    let config = connect(&ledger, "generic", Some("local"), port, "private").unwrap();
+    let folder = Path::new(config["profile"].as_str().unwrap());
+    let agent = Agent::open(folder).unwrap();
+    let turn =
+        json!({"session":"paper","turn":"Q1","user":"合成纸样 XZ-123","assistant":"已收纸样"});
+    assert_eq!(
+        agent.submit(&turn).unwrap_err().0,
+        "turn_queued:service_unavailable"
+    );
+    let offline_at = evernook_storage::now();
+    let mut changed = turn.clone();
+    changed["assistant"] = json!("different");
+    assert_eq!(agent.submit(&changed).unwrap_err().0, "source_conflict");
+    for item in fs::read_dir(folder).unwrap() {
+        let contents = fs::read(item.unwrap().path()).unwrap();
+        let raw = String::from_utf8_lossy(&contents);
+        assert!(!raw.contains("XZ-123") && !raw.contains("已收纸样"));
+    }
+    drop(agent);
+    let ledger = Ledger::open(&ledger.root).unwrap();
+    let _server = host(&ledger, port);
+    let report = profiles(&ledger, port, true, true).unwrap();
+    assert_eq!(
+        report,
+        json!([{"entry":"local","delivered":1,"source_conflict":0,"source_deleted":0}])
+    );
+    let agent = Agent::open(folder).unwrap();
+    assert_eq!(agent.flush().unwrap()["delivered"], 0);
+    let receipt = agent.submit(&turn).unwrap();
+    assert_eq!(receipt["created"], false);
+    let public = ledger.pair("another-host", &["recall"]).unwrap();
+    let local = ledger
+        .pair("trusted-reader", &["recall", "private"])
+        .unwrap();
+    let reader = evernook_host::Client::new(port, &public).unwrap();
+    for role in ["user", "assistant"] {
+        let query = json!({"evidence":receipt["ids"][role]});
+        assert!(reader.call("evidence", &query).is_err());
+        let evidence = ledger.rpc(&local, "evidence", &query).unwrap();
+        assert_eq!(evidence["privacy"], 1);
+        assert_eq!(evidence["text"], turn[role]);
+        assert!(evidence["occurred"].as_str().unwrap() <= offline_at.as_str());
+        assert!(evidence["recorded"].as_str().unwrap() >= offline_at.as_str());
+    }
+    assert_eq!(agent.submit(&changed).unwrap_err().0, "source_conflict");
+    ledger
+        .hide(receipt["ids"]["user"].as_str().unwrap(), false)
+        .unwrap();
+    assert_eq!(agent.submit(&turn).unwrap()["created"], false);
+    ledger
+        .hide(receipt["ids"]["assistant"].as_str().unwrap(), true)
+        .unwrap();
+    assert_eq!(agent.submit(&turn).unwrap_err().0, "source_deleted");
+    assert_eq!(agent.status().unwrap()["ready"], 0);
+}
+
+#[test]
+fn a_damaged_queue_entry_is_retained_without_blocking_other_sessions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ledger = Ledger::create(tmp.path().join("queued")).unwrap();
+    let offline = serve(&ledger, 0, |_, _, _| Err("service_unavailable".into())).unwrap();
+    let port = offline.port();
+    let config = connect(&ledger, "generic", None, port, "normal").unwrap();
+    let folder = Path::new(config["profile"].as_str().unwrap());
+    let agent = Agent::open(folder).unwrap();
+    for session in ["first", "second"] {
+        let turn = json!({"session":session,"turn":"1","user":"合成","assistant":"答复"});
+        assert_eq!(
+            agent.submit(&turn).unwrap_err().0,
+            "turn_queued:service_unavailable"
+        );
+    }
+    // Simulate a damaged file, independently of the sender and receiver.
+    let queue = rusqlite::Connection::open(folder.join("outbox.sqlite3")).unwrap();
+    queue
+        .execute(
+            "UPDATE turns SET body=zeroblob(length(body)) WHERE rowid=1",
+            [],
+        )
+        .unwrap();
+    drop(queue);
+    drop(offline);
+    let _server = host(&ledger, port);
+    assert_eq!(agent.flush().unwrap_err().0, "invalid_outbox");
+    assert_eq!(agent.status().unwrap()["ready"], 1);
+    let retry = agent
+        .submit(&json!({"session":"second","turn":"1","user":"合成","assistant":"答复"}))
+        .unwrap();
+    assert_eq!(retry["created"], false);
+}

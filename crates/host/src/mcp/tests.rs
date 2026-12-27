@@ -1,0 +1,230 @@
+use crate::{Client, serve_stdio};
+use serde_json::{Value, json};
+
+fn exchange(client: &Client, frames: Vec<Value>) -> Vec<Value> {
+    let mut input = Vec::new();
+    for message in frames {
+        serde_json::to_writer(&mut input, &message).unwrap();
+        input.push(b'\n');
+    }
+    let mut output = Vec::new();
+    serve_stdio(client, true, true, input.as_slice(), &mut output).unwrap();
+    serde_json::Deserializer::from_slice(&output)
+        .into_iter::<Value>()
+        .map(|item| item.unwrap())
+        .collect()
+}
+
+#[test]
+fn stdio_lists_only_read_tools_without_querying_the_ledger() {
+    let client = Client::new(1, "synthetic-reader").unwrap();
+    let replies = exchange(
+        &client,
+        vec![
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":"tools","method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"capture","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"recall","arguments":{"query":"fixture","egress":false}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"server/discover"}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}),
+        ],
+    );
+    assert_eq!(replies.len(), 6);
+    assert_eq!(replies[5]["result"]["cacheScope"], "private");
+    assert_eq!(replies[5]["result"]["ttlMs"], 0);
+    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(replies[1]["id"], "tools");
+    let tools = replies[1]["result"]["tools"].as_array().unwrap();
+    assert_eq!(
+        tools
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["recall", "memory_map", "read_topic", "read_fact"]
+    );
+    assert!(
+        tools
+            .iter()
+            .all(|t| t["annotations"]["readOnlyHint"] == true
+                && t["annotations"]["destructiveHint"] == false
+                && t["inputSchema"]["properties"].get("egress").is_none())
+    );
+    assert_eq!(
+        tools[0]["inputSchema"]["properties"]["topic"]["examples"],
+        json!(evernook_memory::TOPICS)
+    );
+    assert_eq!(replies[2]["error"]["code"], -32602);
+    assert_eq!(replies[3]["result"]["isError"], true);
+    assert_eq!(
+        replies[4]["result"]["supportedVersions"],
+        json!(["2026-07-28"])
+    );
+}
+
+fn call(name: &str, arguments: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}})
+}
+
+#[test]
+fn scope_and_empty_receipts_never_echo_the_invalid_topic_or_broaden_access() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ledger = evernook_storage::Ledger::create(tmp.path().join("fixture")).unwrap();
+    let token = ledger.pair("reader", &["recall"]).unwrap();
+    let server = crate::serve(&ledger, 0, |_, op, args| {
+        assert_eq!(op, "context");
+        assert_eq!(args["egress"], true);
+        assert_eq!(args["matched_profiles"], true);
+        assert!(args.get("format").is_none());
+        if args["topic"].is_string() {
+            return Err("invalid_topic".into());
+        }
+        Ok(
+            json!({"soul":[],"user":[],"active":[],"care":[],"memories":[],"evidence":[],
+            "truncated":args["query"]=="limited"}),
+        )
+    })
+    .unwrap();
+    let client = Client::new(server.port(), &token).unwrap();
+    let results = exchange(
+        &client,
+        vec![
+            call("recall", json!({"query":"empty"})),
+            call("recall", json!({"query":"limited","format":"markdown"})),
+            call(
+                "recall",
+                json!({"query":"scope-fixture","topic":"hidden-fixture","format":"markdown","budget":512}),
+            ),
+            call("recall", json!({"query":"scope-fixture","topic":42})),
+        ],
+    );
+    let empty = &results[0]["result"]["structuredContent"];
+    assert_eq!(
+        empty,
+        &json!({"empty_reason":"no_visible_results","exhausted":true})
+    );
+    let limited = &results[1]["result"]["structuredContent"];
+    assert_eq!(limited["exhausted"], false);
+    assert_eq!(limited["truncated"], true);
+    assert_eq!(limited["empty_reason"], "result_limited");
+    let invalid = &results[2]["result"]["structuredContent"];
+    assert_eq!(invalid["empty_reason"], "invalid_topic");
+    assert!(!results[2].to_string().contains("-fixture"));
+    assert!(invalid.to_string().len() <= 512);
+    assert_eq!(results[3]["result"]["isError"], true);
+}
+
+#[test]
+fn location_filter_limits_visible_keys_without_discarding_pinned_or_shared_sources() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ledger = evernook_storage::Ledger::create(tmp.path().join("fixture")).unwrap();
+    let token = ledger.pair("reader", &["recall"]).unwrap();
+    let server = crate::serve(&ledger,0,|_,_,args| {
+        let wanted = "松岛读书会的地点是月影堂。";
+        let other = "交接手稿的地点是远帆楼。";
+        let mut bundle=json!({"soul":[],"user":[],"active":[],"care":[],"memories":[
+            {"id":"a","kind":"fact","action":"assert","text":wanted,"fact_key":"fact:11111111111111111111111111111111","sources":[{"id":"doc1"}]},
+            {"id":"b","kind":"fact","action":"assert","text":other,"fact_key":"fact:22222222222222222222222222222222","sources":[{"id":"doc2"}]}],
+            "evidence":[{"id":"doc1","role":"user","text":wanted,"pinned":false},
+                        {"id":"doc2","role":"user","text":other,"pinned":args["deep"]==true}],
+            "truncated":false});
+        if args["query"]=="读书会 地点" {
+            bundle["active"]=json!([{"kind":"active","action":"assert","text":"共享依据","sources":[{"id":"doc2"}]}]);
+        }
+        Ok(bundle)
+    }).unwrap();
+    let client = Client::new(server.port(), &token).unwrap();
+    let results = exchange(
+        &client,
+        vec![
+            call("recall", json!({"query":"松岛读书会的地点"})),
+            call(
+                "recall",
+                json!({"query":"松岛读书会 地点","format":"markdown"}),
+            ),
+            call(
+                "recall",
+                json!({"query":"松岛读书会 地点","topic":"事实资料"}),
+            ),
+            call("recall", json!({"query":"松岛读书会 地点","deep":true})),
+            call("recall", json!({"query":"读书会 地点"})),
+            call("recall", json!({"query":"松岛读书会和交接手稿的地点"})),
+        ],
+    );
+    for receipt in &results[..2] {
+        let body = &receipt["result"]["structuredContent"];
+        assert_eq!(
+            body["fact_keys"],
+            json!(["fact:11111111111111111111111111111111"])
+        );
+        assert_eq!(
+            body["current_item"],
+            json!({"kind":"fact","text":"松岛读书会的地点是月影堂。"})
+        );
+        assert!(!receipt.to_string().contains("远帆楼"));
+        assert!(
+            !receipt["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("current_item")
+        );
+    }
+    for receipt in &results[2..] {
+        assert!(receipt.to_string().contains("远帆楼"));
+        assert!(
+            receipt["result"]["structuredContent"]
+                .get("current_item")
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn only_untruncated_previous_facts_with_one_to_one_visible_quotes_issue_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ledger = evernook_storage::Ledger::create(tmp.path().join("fixture")).unwrap();
+    let token = ledger.pair("reader", &["recall"]).unwrap();
+    let server = crate::serve(&ledger,0,|_,op,args| {
+        assert_eq!(op,"read_fact");
+        assert_eq!(args["egress"],true);
+        let mut payload=json!({"fact":{"kind":"fact","text":"旧地点","action":"assert","fact_key":"fact:22222222222222222222222222222222",
+            "sources":[{"id":"r","start":2,"end":5}]},"quotes":[{"id":"r","start":2,"end":5,"role":"user","text":"旧地点","occurred_at":"2026-01-01T00:00:00.123456+00:00"}],
+            "truncated":false});
+        match args["budget"].as_u64() {
+            Some(513) => payload["truncated"]=json!(true),
+            Some(514) => payload["quotes"][0]["start"]=json!(3),
+            Some(515) => payload["fact"]["text"]=json!("大".repeat(250)),
+            Some(516) => payload["quotes"]=json!([payload["quotes"][0],payload["quotes"][0]]),
+            _ => {},
+        }
+        Ok(payload)
+    }).unwrap();
+    let client = Client::new(server.port(), &token).unwrap();
+    let slot = "fact:11111111111111111111111111111111";
+    let requests = (512..517)
+        .map(|budget| {
+            call(
+                "read_fact",
+                json!({"slot":slot,"budget":budget,"include_quotes":true,"previous":true}),
+            )
+        })
+        .chain([
+            call("read_fact", json!({"slot":slot,"include_quotes":true})),
+            call("read_fact", json!({"slot":slot,"previous":true})),
+            call(
+                "read_fact",
+                json!({"slot":"arbitrary","previous":true,"include_quotes":true}),
+            ),
+        ])
+        .collect();
+    let replies = exchange(&client, requests);
+    assert_eq!(
+        replies[0]["result"]["structuredContent"],
+        json!({"history":{"slot":slot,
+        "fact_key":"fact:22222222222222222222222222222222","text":"旧地点","quotes":[{"id":"r","start":2,"end":5,"role":"user","text":"旧地点"}]}})
+    );
+    for item in &replies[1..] {
+        assert_eq!(item["result"]["isError"], false);
+        assert!(item["result"].get("structuredContent").is_none());
+    }
+}
