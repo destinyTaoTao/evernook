@@ -567,8 +567,9 @@ edit();
 start();
 
 async function heartbeat() {
+  if (poll === null || document.hidden) return;
   date();
-  if (document.hidden || !online || checking || busy) return;
+  if (!online || checking || busy) return;
   checking = true;
   try {
     const watching = follower.running() || (!$("agents").hidden && selected === "dsh");
@@ -587,4 +588,15 @@ document.addEventListener("visibilitychange", () => {
   else if (!$("review").hidden && online && !busy) run(() => review.list(), "review-status");
   else heartbeat();
 });
-setInterval(heartbeat, 5000);
+// Hiding the native parent can leave WebView2's document marked visible.
+// Only stop the UI timer. The native service continues following its log.
+let poll = setInterval(heartbeat, 5000);
+window.__TAURI__?.event?.listen("tray-state", ({payload}) => {
+  if (payload === true && poll !== null) {
+    clearInterval(poll);
+    poll = null;
+  } else if (payload === false && poll === null) {
+    poll = setInterval(heartbeat, 5000);
+    heartbeat();
+  }
+});

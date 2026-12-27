@@ -54,8 +54,13 @@ async function owner(mode = "off") {
       default: throw new Error("unexpected command " + action.op);
     }
   }};
+  const listeners = new Map();
+  const event = {listen(name, handle) { listeners.set(name, handle); }};
+  const timers = new Set();
   const ctx = vm.createContext({
-    document, window:{__TAURI__:{core}}, navigator:{}, TextEncoder, URL, setInterval(){}
+    document, window:{__TAURI__:{core, event}}, navigator:{}, TextEncoder, URL,
+    setInterval() { const timer = {}; timers.add(timer); return timer; },
+    clearInterval(timer) { timers.delete(timer); }
   });
   const run = source => vm.runInContext(source, ctx);
   for (const name of ["models.js", "review.js", "desktop.js"]) run(read(name));
@@ -68,8 +73,33 @@ async function owner(mode = "off") {
     el("capture-consent").checked = true;
     el("capture-consent").onchange();
   };
-  return {calls, mock, el, run, select, consent};
+  return {calls, mock, el, run, select, consent, listeners, timers};
 }
+
+test("the tray pauses UI polling even when the document stays visible and refreshes on return", async () => {
+  const {calls, mock, el, run, consent, listeners, timers} = await owner("normal");
+  consent();
+  await el("capture-start").click();
+  run('page("write")');
+  el("text").value = "synthetic draft";
+  const tray = listeners.get("tray-state");
+  assert.equal(typeof tray, "function");
+  const before = calls.length;
+  assert.equal(timers.size, 1);
+  tray({payload:true});
+  tray({payload:true});
+  assert.equal(timers.size, 0);
+  mock.result = {...mock.result, completed_text_turns:2, captured_messages:4};
+  await run("heartbeat()");
+  assert.equal(calls.length, before);
+  tray({payload:false});
+  tray({payload:false});
+  assert.equal(timers.size, 1);
+  await settled();
+  assert.deepEqual(calls.slice(before), [{op:"capture_status"}]);
+  assert.match(el("capture-count").textContent, /2.*4/);
+  assert.equal(el("text").value, "synthetic draft");
+});
 
 test("dsh pairing is read-only by default and authorizing a writer never starts capture", async () => {
   assert.doesNotMatch(html, /type="file"|id="capture-path"/);

@@ -172,8 +172,40 @@ fn data_root(
     Ok(root)
 }
 
+fn set_tray_state(window: &WebviewWindow, hidden: bool) {
+    #[cfg(windows)]
+    {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, ICoreWebView2_19,
+        };
+        use windows_core::Interface;
+        // This hint leaves drafts and event handlers alive. Older runtimes
+        // may lack the interface. Restoring the normal level is explicit.
+        let _ = window.with_webview(move |view| {
+            // SAFETY: Tauri runs this callback on the owning UI thread.
+            // The controller and its COM interfaces stay inside the callback.
+            unsafe {
+                if let Ok(webview) = view
+                    .controller()
+                    .CoreWebView2()
+                    .and_then(|core| core.cast::<ICoreWebView2_19>())
+                {
+                    let _ = webview.SetMemoryUsageTargetLevel(if hidden {
+                        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                    } else {
+                        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                    });
+                }
+            }
+        });
+    }
+    let _ = window.emit_to("main", "tray-state", hidden);
+}
+
 fn show_main(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
+        set_tray_state(&window, false);
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
@@ -383,6 +415,9 @@ fn main() {
                 && window.hide().is_ok()
             {
                 api.prevent_close();
+                if let Some(main) = window.get_webview_window("main") {
+                    set_tray_state(&main, true);
+                }
             }
         })
         .build(tauri::generate_context!())
