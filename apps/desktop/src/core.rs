@@ -68,27 +68,34 @@ fn stop(child: &mut Child) {
     let _ = child.wait();
 }
 
+fn core_command(binary: &Path) -> Command {
+    let mut cmd = Command::new(binary);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // The only control channel is our private pipe. CREATE_NO_WINDOW
+        // can still allocate a hidden console host for the CLI executable.
+        const DETACHED_PROCESS: u32 = 0x00000008;
+        cmd.creation_flags(DETACHED_PROCESS);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
 impl Core {
     pub fn start(binary: &Path, root: &Path, port: u16) -> Result<Self, Failure> {
         if !binary.is_absolute() || !binary.is_file() {
             return Err("missing_core");
         }
-        let mut cmd = Command::new(binary);
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
-        let mut child = cmd
+        let mut child = core_command(binary)
             .arg("desktop")
             .arg(root)
             .arg("--port")
             .arg(port.to_string())
             .current_dir(binary.parent().ok_or("missing_core")?)
             .env_remove("EVERNOOK_TOKEN")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
             .spawn()
             .map_err(|_| "start_failed")?;
         let mut input = child.stdin.take().expect("piped stdin");
@@ -199,6 +206,43 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::path::{Path, PathBuf};
+
+    #[cfg(windows)]
+    #[test]
+    fn background_core_does_not_allocate_a_console() {
+        use std::os::windows::process::CommandExt;
+        const PROBE: &str = "EVERNOOK_CONSOLE_PROBE";
+        if std::env::var_os(PROBE).is_some() {
+            // A redirected stdout alone cannot distinguish a hidden console.
+            let attached = std::fs::OpenOptions::new()
+                .write(true)
+                .open("CONOUT$")
+                .is_ok();
+            println!("console-attached={attached}");
+            return;
+        }
+        let probe = |mut command: Command| {
+            let result = command
+                .args([
+                    "--exact",
+                    "core::tests::background_core_does_not_allocate_a_console",
+                    "--nocapture",
+                ])
+                .env(PROBE, "1")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+            String::from_utf8(result.stdout).unwrap()
+        };
+        let exe = std::env::current_exe().unwrap();
+        // Exercise the console-subsystem test binary as the child. First
+        // confirm that the probe observes the old hidden console.
+        let mut hidden = core_command(&exe);
+        hidden.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        assert!(probe(hidden).contains("console-attached=true"));
+        assert!(probe(core_command(&exe)).contains("console-attached=false"));
+    }
 
     fn profile_dir(exe: &Path) -> Option<&Path> {
         let dir = exe.parent()?;
