@@ -14,20 +14,15 @@ permissions:
 jobs:
   desktop:
     runs-on: macos-15
-    timeout-minutes: 35
+    timeout-minutes: 50
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
-      PYTHONDONTWRITEBYTECODE: "1"
-      PYTHONUTF8: "1"
+      CARGO_INCREMENTAL: "0"
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.14.4"
-          architecture: arm64
-      - name: Check native tools and prepare an isolated environment
+      - name: Verify the host and prepare the native tools
         env:
           RECIPIENT: ${{ inputs.recipient }}
         run: |
@@ -37,33 +32,28 @@ jobs:
           fi
           test "$(uname -m)" = arm64
           sw_vers
+          rustup toolchain install stable --profile minimal
+          rustup default stable
           rustc -vV
           node --version
-          python -m venv "$RUNNER_TEMP/check"
-          source "$RUNNER_TEMP/check/bin/activate"
-          python -m pip install --only-binary=:all: uv==0.11.6
-          uv pip install --require-hashes --only-binary=:all: -r scripts/macos-desktop.txt
-          uv pip install --no-deps .
-          uv pip check
-          echo "$RUNNER_TEMP/check/bin" >> "$GITHUB_PATH"
-      - name: Verify the ledger, desktop pipes, profiles and restore
-        working-directory: tests
+          cargo build --release --locked -p evernook-package -p evernook-transfer
+          cargo test --locked --release -p evernook-package -p evernook-transfer
+      - name: Build, mount, verify and launch the native application
         run: |
-          python -m unittest -v test_macos test_dmg_transfer test_desktop test_agents test_backup \
-            test_watch.WatchTests.test_viewer_uses_browser_reachable_dynamic_port_and_retries_busy_bind
-      - name: Build and check the native package
-        run: |
-          python -I -B -X utf8 scripts/build_desktop.py "$RUNNER_TEMP/desktop"
+          target/release/evernook-package "$RUNNER_TEMP/desktop"
           cd "$RUNNER_TEMP/desktop/packages"
           shasum -a 256 --check SHA256SUMS
           hdiutil verify ./*.dmg
+      - name: Measure the native service and five readers
+        run: |
+          cd "$RUNNER_TEMP/desktop"
+          target/release/evernook-bench --mcp "$PWD/desktop/core/evernook-mcp" "$PWD/desktop/core/EverNookCore"
       - name: Encrypt the tested image for a single receiver
         if: inputs.recipient != ''
         env:
           RECIPIENT: ${{ inputs.recipient }}
-        run: |
-          python -I -B -X utf8 scripts/dmg_transfer.py seal "$RUNNER_TEMP"/desktop/packages/*.dmg "$RECIPIENT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        run: target/release/evernook-transfer seal "$RUNNER_TEMP"/desktop/packages/*.dmg "$RECIPIENT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: inputs.recipient != ''
         with:
           name: apple-silicon-sealed

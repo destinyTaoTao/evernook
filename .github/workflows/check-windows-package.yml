@@ -1,0 +1,62 @@
+name: Verify Windows installation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    runs-on: windows-latest
+    timeout-minutes: 50
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build from tracked files on Windows x64
+        run: |
+          if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Expected x64' }
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc -vV
+          node --version
+          cargo run --release --locked -p evernook-package -- "$env:RUNNER_TEMP\desktop"
+      - name: Check the installer, real installed commands and removal
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $build = "$env:RUNNER_TEMP\desktop"
+          $packages = "$build\packages"
+          $install = "$env:RUNNER_TEMP\isolated-application"
+          $ledger = "$env:RUNNER_TEMP\external-test-ledger"
+          foreach ($line in Get-Content -LiteralPath "$packages\SHA256SUMS") {
+            $hash, $file = $line -split '  ', 2
+            if ((Get-FileHash -LiteralPath "$packages\$file").Hash -ne $hash) { throw 'Artifact digest mismatch' }
+          }
+          $setup = @(Get-ChildItem -LiteralPath $packages -File -Filter '*-x64-Setup.exe')
+          if ($setup.Count -ne 1 -or (Test-Path -LiteralPath $install)) { throw 'Expected one setup and a new location' }
+          $process = Start-Process -WindowStyle Hidden -FilePath $setup[0].FullName -ArgumentList "/S /D=$install" -Wait -PassThru
+          if ($process.ExitCode) { throw "Install failed $($process.ExitCode)" }
+          $core = "$install\core\EverNookCore.exe"
+          $mcp = "$install\core\evernook-mcp.exe"
+          $items = @(Get-ChildItem -LiteralPath "$install\core" -Recurse -File)
+          if ($items.Count -ne 2 -or !(Test-Path -LiteralPath "$install\evernook-desktop.exe")) { throw 'Unexpected installed files' }
+          foreach ($exe in @($core, $mcp)) {
+            $name = Split-Path -Leaf $exe
+            if ((Get-FileHash -LiteralPath $exe).Hash -ne (Get-FileHash -LiteralPath "$build\desktop\core\$name").Hash) { throw 'Unexpected installed binary' }
+          }
+          & "$build\target\release\evernook-installed.exe" $core
+          if ($LASTEXITCODE) { throw 'Installed smoke test failed' }
+          & "$build\target\release\evernook-bench.exe" --mcp $mcp $core
+          if ($LASTEXITCODE) { throw 'Installed benchmark failed' }
+          & $core init $ledger | Out-Null
+          if ($LASTEXITCODE) { throw 'Test ledger setup failed' }
+          $db = "$ledger\evernook.sqlite3"
+          $before = (Get-FileHash -LiteralPath $db).Hash
+          $uninstall = Start-Process -WindowStyle Hidden -FilePath "$install\uninstall.exe" -ArgumentList "/S _?=$install" -Wait -PassThru
+          if ($uninstall.ExitCode -or (Test-Path -LiteralPath $core) -or (Test-Path -LiteralPath $mcp) -or
+              (Test-Path -LiteralPath "$install\evernook-desktop.exe")) { throw 'Uninstall failed' }
+          if ((Get-FileHash -LiteralPath $db).Hash -ne $before) { throw 'External ledger changed' }
+          Write-Output 'PASS isolated install, exact core and reader, smoke, uninstall and ledger retention'
