@@ -1,4 +1,4 @@
-//! One-shot private DMG transfer compatible with the 0.5 PyNaCl SealedBox.
+//! Private build transfer compatible with the 0.5 PyNaCl SealedBox.
 //! Confidentiality is not publisher authentication. The receiver must use
 //! the original SHA-256 from the separately verified build log.
 mod files;
@@ -14,9 +14,9 @@ use zeroize::Zeroizing;
 const MAX_IMAGE: u64 = 128 * 1024 * 1024;
 const INVALID: &str = "invalid_key_image_or_digest";
 const USAGE: &str = "Usage: evernook-transfer prepare <new-directory>
-       evernook-transfer seal <image> <recipient-public-key-hex>
-       evernook-transfer receive <directory> <sealed> <verified-image-sha256> <new-destination>
-Use absolute paths outside the checkout. Maximum image size is 128 MiB.";
+       evernook-transfer seal <package> <recipient-public-key-hex>
+       evernook-transfer receive <directory> <sealed> <verified-package-sha256> <new-destination>
+Use absolute paths outside the checkout. Maximum package size is 128 MiB.";
 
 fn hex32(value: &OsStr) -> Result<[u8; 32]> {
     let mut bytes = [0u8; 32];
@@ -54,7 +54,7 @@ fn seal(image: &Path, recipient: &OsStr) -> Result<String> {
     let digest = hex::encode(Sha256::digest(&*contents));
     let encrypted = public.seal(&mut OsRng, &contents).map_err(|_| INVALID)?;
     drop(contents);
-    files::publish(&image.with_extension("dmg.sealed"), &encrypted)?;
+    files::publish(&image.with_added_extension("sealed"), &encrypted)?;
     Ok(digest)
 }
 

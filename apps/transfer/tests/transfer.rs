@@ -105,6 +105,28 @@ fn one_time_receiver_requires_matching_key_digest_and_new_destination() {
 const PERMISSIONS: &str = "check_external_paths_and_permissions";
 
 #[test]
+fn desktop_and_terminal_with_the_same_stem_retain_their_independent_digests() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let receiver = root.join("receiver");
+    let public = prepare(&receiver).unwrap();
+    for (name, payload) in [("fixture.dmg", "desktop"), ("fixture.zip", "terminal")] {
+        let package = root.join(name);
+        fs::write(&package, payload).unwrap();
+        let digest = hex::encode(Sha256::digest(payload));
+        assert_eq!(seal(&package, &public).unwrap(), digest);
+        let sealed = root.join(format!("{name}.sealed"));
+        verify_private_file(&sealed).unwrap();
+        let target = receiver.join(name);
+        assert_eq!(
+            receive(&receiver, &sealed, &digest, &target).unwrap(),
+            digest
+        );
+        assert_eq!(fs::read_to_string(target).unwrap(), payload);
+    }
+}
+
+#[test]
 fn refuses_untrusted_paths_invalid_keys_and_malformed_envelopes() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

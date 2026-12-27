@@ -13,7 +13,7 @@ SQLite 是证据、控制和版本的权威来源。新库默认使用 `EverNook
 | [cli](../apps/cli/src) | 终端维护、服务、桌面管道、内嵌只读观察台、独立的小型 MCP 可执行文件 |
 | [desktop](../apps/desktop/src) | Tauri 窗口与托盘、启动和停止核心、模型配置与复核、选定日志的采集状态 |
 | [trial](../apps/trial/src) | 可选的独立试用账本、进程和日用核对 |
-| [packaging](../apps/packaging/src) 与 [transfer](../apps/transfer/src) | 构建与校验安装包、一次性密钥接收经验证的 Apple Silicon 磁盘映像 |
+| [packaging](../apps/packaging/src) 与 [transfer](../apps/transfer/src) | 构建与校验安装包、使用每次构建单独生成的密钥接收 Apple Silicon 磁盘映像与可选终端包 |
 | [benchmarks](../benchmarks/src) | 进程资源、安装后黑盒、场景、质量驱动、回执审计与重放 |
 
 ## 从原话到可纠正的记忆

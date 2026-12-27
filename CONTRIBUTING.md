@@ -60,13 +60,13 @@ cargo run --locked --release -p evernook-package -- "$out"
 
 构建会挂载并检查 DMG、arm64 主程序、核心与 MCP、资源和临时签名，退出时卸载。仅在独立的 [Apple Silicon 工作流](.github/workflows/check-apple-silicon.yml)中还会实际启动并关闭桌面程序。临时签名不包含 Developer ID 或公证。
 
-### 可选取回同一份 DMG
+### 可选取回 Apple Silicon 交付包
 
 接收目录、密封输入和明文输出都使用仓库外的本机绝对路径，父目录须已存在。接收目录和明文输出必须是新路径。
 
-从仓库根目录运行 `cargo run --locked --release -p evernook-transfer -- prepare <全新专用目录>` 生成一次性接收密钥，只把标准输出的 64 位十六进制公钥填入工作流的 `recipient`。私钥只能保存在本机。工作流只上传密封映像，保留一天。未填写公钥时不上传。
+从仓库根目录运行 `cargo run --locked --release -p evernook-transfer -- prepare <全新专用目录>` 生成本次构建的接收密钥，只把标准输出的 64 位十六进制公钥填入工作流的 `recipient`。私钥只能保存在本机。未填写公钥时不上传。填写后默认只取回 DMG，勾选 `include_terminal` 可一并取回终端 ZIP。工作流会实际解压终端包，核对三个程序的架构、执行权限和内容，运行黑盒检查。所选文件分别加上 `.sealed` 后缀，密封归档保留一天。
 
-核对所选仓库、提交、工作流结论及归档摘要。解压后从该构建的可信日志取得原始 DMG 的 SHA-256，执行 `cargo run --locked --release -p evernook-transfer -- receive <接收目录> <密封文件> <原始摘要> <新的目标文件>`。再次核对明文摘要。密封只保障传输保密，不能替代发布者签名。
+核对所选仓库、提交、工作流结论及归档摘要。解压后从该构建的可信日志取得每个原始文件的 SHA-256，逐个执行 `cargo run --locked --release -p evernook-transfer -- receive <接收目录> <密封文件> <原始摘要> <新的目标文件>`。再次核对明文摘要。密封只保障传输保密，不能替代发布者签名。
 
 ## 性能与交付
 

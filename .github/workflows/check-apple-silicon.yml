@@ -7,6 +7,10 @@ on:
         description: Optional one-time receiver public key (64 hex characters)
         required: false
         type: string
+      include_terminal:
+        description: Include the verified terminal ZIP with the sealed DMG
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -44,21 +48,40 @@ jobs:
           cd "$RUNNER_TEMP/desktop/packages"
           shasum -a 256 --check SHA256SUMS
           hdiutil verify ./*.dmg
+      - name: Unpack and exercise the Apple Silicon terminal distribution
+        run: |
+          cd "$RUNNER_TEMP/desktop"
+          mkdir unpacked
+          ditto -x -k packages/*-Terminal.zip unpacked
+          for name in evernook evernook-mcp evernook-trial; do
+            file="unpacked/terminal/$name"
+            [[ -f "$file" && -x "$file" && ! -L "$file" ]]
+            test "$(lipo -archs "$file")" = arm64
+            cmp "terminal/$name" "$file"
+          done
+          unpacked/terminal/evernook-trial --help
+          target/release/evernook-installed "$PWD/unpacked/terminal/evernook"
+          echo "PASS unpacked arm64 terminal, reader and trial"
       - name: Measure the native service and five readers
         run: |
           cd "$RUNNER_TEMP/desktop"
           target/release/evernook-bench --enforce --mcp "$PWD/desktop/core/evernook-mcp" "$PWD/desktop/core/EverNookCore"
           target/release/evernook-scale --core "$PWD/desktop/core/EverNookCore"
-      - name: Encrypt the tested image for a single receiver
+      - name: Encrypt the selected packages for a single receiver
         if: inputs.recipient != ''
         env:
           RECIPIENT: ${{ inputs.recipient }}
-        run: target/release/evernook-transfer seal "$RUNNER_TEMP"/desktop/packages/*.dmg "$RECIPIENT"
+          INCLUDE_TERMINAL: ${{ inputs.include_terminal }}
+        run: |
+          target/release/evernook-transfer seal "$RUNNER_TEMP"/desktop/packages/*.dmg "$RECIPIENT"
+          if [[ "$INCLUDE_TERMINAL" == true ]]; then
+            target/release/evernook-transfer seal "$RUNNER_TEMP"/desktop/packages/*-Terminal.zip "$RECIPIENT"
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: inputs.recipient != ''
         with:
           name: apple-silicon-sealed
-          path: ${{ runner.temp }}/desktop/packages/*.dmg.sealed
+          path: ${{ runner.temp }}/desktop/packages/*.sealed
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
