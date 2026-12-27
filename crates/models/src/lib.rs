@@ -1,5 +1,12 @@
 //! Background jobs and authorized model access for one local ledger.
 
+// Unit tests can control the selection clock and reuse the integration provider.
+#[cfg(test)]
+extern crate self as evernook_models;
+#[cfg(test)]
+#[path = "../tests/workflow/dispatch.rs"]
+mod dispatch;
+
 mod calendar;
 mod clues;
 mod drafts;

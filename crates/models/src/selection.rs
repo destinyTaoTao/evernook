@@ -1,5 +1,7 @@
 //! Select bounded pages while allowing foreground writes. A stale WAL
 //! snapshot is retried once without the optional, potentially long FTS scan.
+#[cfg(test)]
+use crate::dispatch::now;
 use crate::{
     SOURCE_WINDOW,
     clues::{FactClues, code_subject, complete_words},
@@ -12,7 +14,9 @@ use evernook_memory::{
     MAX_BASIS, conflicting_code_subject, current_kind, effective_facts_sql, fact_heads,
     history_candidates,
 };
-use evernook_storage::{Error, Ledger, Result, now, turn_partner};
+#[cfg(not(test))]
+use evernook_storage::now;
+use evernook_storage::{Error, Ledger, Result, turn_partner};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
