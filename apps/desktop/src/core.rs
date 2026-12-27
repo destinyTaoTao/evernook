@@ -198,22 +198,48 @@ impl Drop for Core {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+
+    fn profile_dir(exe: &Path) -> Option<&Path> {
+        let dir = exe.parent()?;
+        // Cargo can use either <profile>/deps or
+        // <profile>/build/<package>/<hash>/out for test executables.
+        if dir.ends_with("deps") {
+            dir.parent()
+        } else if dir.ends_with("out") {
+            dir.ancestors()
+                .nth(3)
+                .filter(|parent| parent.ends_with("build"))?
+                .parent()
+        } else {
+            None
+        }
+    }
+
+    #[test]
+    fn locate_core_in_both_cargo_test_layouts() {
+        for exe in [
+            "target/debug/deps/desktop-test",
+            "target/debug/build/evernook-desktop/01234567/out/desktop-test",
+        ] {
+            assert_eq!(profile_dir(Path::new(exe)), Some(Path::new("target/debug")));
+        }
+        assert_eq!(profile_dir(Path::new("other/test")), None);
+        assert_eq!(profile_dir(Path::new("other/out/test")), None);
+    }
 
     fn test_core() -> PathBuf {
         let core = std::env::var_os("EVERNOOK_TEST_CORE")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
                 let exe = std::env::current_exe().unwrap();
-                exe.parent()
-                    .unwrap()
-                    .parent()
-                    .unwrap()
+                profile_dir(&exe)
+                    .expect("unknown Cargo layout, set EVERNOOK_TEST_CORE")
                     .join(format!("evernook{}", std::env::consts::EXE_SUFFIX))
             });
         assert!(
             core.is_file(),
-            "run cargo build -p evernook --bins before desktop tests"
+            "run cargo build -p evernook --bins before desktop tests (missing {core:?})"
         );
         core
     }
