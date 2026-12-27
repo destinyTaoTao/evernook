@@ -39,17 +39,26 @@ mod changes;
 pub use changes::checkpoint;
 mod arguments;
 mod citations;
+mod codes;
 mod decision;
 mod desktop;
+mod heat;
+mod matching;
 mod merge;
 mod notes;
+mod originals;
 mod packet;
 mod projection;
 mod proposal;
+mod recall;
 mod record;
+mod search;
+mod topics;
 mod visibility;
+pub use heat::flush_heat;
+pub use recall::{context, validate_context};
 
-pub use projection::{current_kind, history_candidates};
+pub use projection::{current_kind, history_candidates, projection};
 pub use proposal::propose;
 pub use visibility::{current, effective_facts_sql, fact_at, fact_heads, readable};
 
@@ -68,6 +77,9 @@ pub fn rpc(ledger: &Ledger, token: &str, op: &str, args: &Value) -> Result<Value
             ledger.read(|db| decision::list(db, token))
         }
         "proposal.decide" => ledger.write(|db| decision::remote(db, token, args)),
+        "memory_map" => ledger.read(|db| topics::map(db, token, args)),
+        "read_topic" => ledger.read(|db| topics::read(db, token, args)),
+        "context" => context(ledger, token, args, &[]),
         "fact" => ledger.read(|db| packet::local_fact(db, token, args)),
         "read_fact" => ledger.read(|db| packet::read_fact(db, token, args)),
         _ => Err("unknown_operation".into()),
@@ -78,6 +90,11 @@ pub fn rpc(ledger: &Ledger, token: &str, op: &str, args: &Value) -> Result<Value
 /// "decide" (Normal) and never forward "owner_decide" (also Private).
 pub fn owner(ledger: &Ledger, op: &str, args: &Value) -> Result<Value> {
     match op {
+        "flush_heat" => {
+            arguments::fields(args, &[], &[])?;
+            flush_heat(ledger)?;
+            Ok(Value::Null)
+        }
         "revise" => ledger.write(|db| desktop::revise(db, args)),
         "withdraw" => ledger.write(|db| desktop::withdraw(db, args)),
         "note" => ledger.write(|db| notes::save(db, args)),

@@ -86,7 +86,11 @@ fn build_projection() -> String {
         SELECT * FROM classified WHERE state='active' AND status='current') ",prior_join())
 }
 
-pub(crate) fn projection(db: &Connection) -> Result<&'static str> {
+/// SQL prefix for trusted local queries. After binding the privacy ceiling
+/// (?1), UTC instant (?2) and optional excluded evidence (?3), append a SELECT
+/// over "visible" for eligible current rows or "classified" for history.
+/// Call before opening cursors because this installs SQLite scalar functions.
+pub fn projection(db: &Connection) -> Result<&'static str> {
     static SQL: LazyLock<String> = LazyLock::new(build_projection);
     let flags = FunctionFlags::SQLITE_UTF8
         | FunctionFlags::SQLITE_DETERMINISTIC
