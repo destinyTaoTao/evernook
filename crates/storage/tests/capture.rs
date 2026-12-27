@@ -11,6 +11,40 @@ fn setup() -> Result<(TempDir, Ledger, String)> {
 fn event() -> Value {
     json!({"session":"a","source":"e","text":"合成样本，海盐蓝。","role":"user","occurred_at":"2026-01-01T01:30:00+08:00"})
 }
+
+#[test]
+fn reopening_restores_the_user_time_index_without_changing_evidence_or_pairings() -> Result<()> {
+    let (_d, ledger, token) = setup()?;
+    let reader = ledger.pair("read", &["recall"])?;
+    let first = ledger.capture(&token, &event())?;
+    let reference = json!({"evidence":first["id"]});
+    let original = ledger.rpc(&reader, "evidence", &reference)?;
+    let generation = |book: &Ledger| {
+        book.read(|db| {
+            Ok(db.query_row("SELECT key FROM catalog_generation", [], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })?)
+        })
+    };
+    let before = generation(&ledger)?;
+    ledger.write(|db| Ok(db.execute_batch("DROP INDEX IF EXISTS evidence_user_occurred")?))?;
+    let upgraded = Ledger::open(&ledger.root)?;
+    assert_eq!(upgraded.identity, ledger.identity);
+    assert_eq!(generation(&upgraded)?, before);
+    assert_eq!(upgraded.rpc(&reader, "evidence", &reference)?, original);
+    assert_eq!(upgraded.capture(&token, &event())?["created"], false);
+    upgraded.read(|db| {
+        assert!(
+            db.prepare(
+                "SELECT 1 FROM pragma_index_list('evidence')
+             WHERE name='evidence_user_occurred' AND partial=1",
+            )?
+            .exists([])?
+        );
+        Ok(())
+    })
+}
+
 #[test]
 fn receipt_conflict_time_and_privacy_are_preserved() -> Result<()> {
     let (_d, ledger, token) = setup()?;

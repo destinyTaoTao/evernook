@@ -111,7 +111,9 @@ impl<'a> Request<'a> {
         let mut groups = search::recent(scope)?;
         for (layer, portion) in [("soul", 3), ("user", 4), ("active", 4), ("care", 8)] {
             let mut rows = groups.remove(layer).unwrap_or_default();
-            if layer == "user" {
+            // Both queries use the same visible projection and read snapshot.
+            // The latest 40 can be empty only if there are no profile matches.
+            if layer == "user" && !rows.is_empty() {
                 let hits = search::profiles(scope, expression)?;
                 (rows, skipped) = matching::select(scope, self.query, hits, rows, self.matched)?;
             }

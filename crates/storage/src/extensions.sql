@@ -1,3 +1,5 @@
+CREATE INDEX IF NOT EXISTS evidence_user_occurred ON evidence(occurred,privacy)
+    WHERE hidden=0 AND role='user' AND entry<>'@notes';
 CREATE INDEX IF NOT EXISTS catalog_memory_order ON memories(known DESC,id DESC);
 CREATE TABLE IF NOT EXISTS catalog_generation (key BLOB NOT NULL);
 INSERT INTO catalog_generation SELECT randomblob(32) WHERE NOT EXISTS(SELECT 1 FROM catalog_generation);

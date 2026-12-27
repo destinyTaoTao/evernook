@@ -407,6 +407,64 @@ fn directed_lookups_do_not_reintroduce_obsolete_numbers_from_assistant_echoes() 
 }
 
 #[test]
+fn pinned_originals_apply_visibility_before_limit_and_keep_recording_order() {
+    let f = Fixture::create();
+    let mut ids = vec![];
+    for i in 0..13 {
+        let result = f.ledger.capture(
+            &f.writer,
+            &json!({"session":"s","source":format!("p{i}"),"role":"user","text":format!("pin{i}"),
+                    "privacy": if i == 11 { 1 } else { 0 }}),
+        ).unwrap();
+        let id = result["id"].clone();
+        f.ledger
+            .rpc(&f.writer, "pin", &json!({"evidence":id}))
+            .unwrap();
+        ids.push(id);
+    }
+    // Use the same recording timestamp for a group of pins, and a later
+    // recording for a lower rowid. Hiding or excluding newer pins must
+    // neither leak them nor reduce the number of eligible rows selected.
+    f.ledger
+        .write(|db| {
+            db.execute(
+                "UPDATE evidence SET recorded='2025-04-03T00:00:00.000000+00:00'",
+                [],
+            )?;
+            db.execute(
+                "UPDATE evidence SET recorded='2025-04-04T00:00:00.000000+00:00' WHERE source='p0'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    f.ledger.hide(ids[10].as_str().unwrap(), false).unwrap();
+    let mut args = json!({"query":"","budget":16384,"exclude_evidence":ids[12]});
+    let selected = |bundle: &Value| {
+        bundle["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                assert_eq!(item["pinned"], true);
+                item["id"].clone()
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = |order: [usize; 8]| order.map(|i| ids[i].clone());
+    assert_eq!(
+        selected(&f.recall("context", args.clone()).unwrap()),
+        expected([0, 9, 8, 7, 6, 5, 4, 3])
+    );
+    let private = f.ledger.pair("private", &["recall", "private"]).unwrap();
+    let outbound = evernook_memory::context(&f.ledger, &private, &args, &[]).unwrap();
+    assert_eq!(selected(&outbound), expected([0, 9, 8, 7, 6, 5, 4, 3]));
+    args["egress"] = json!(false);
+    let packet = evernook_memory::context(&f.ledger, &private, &args, &[]).unwrap();
+    assert_eq!(selected(&packet), expected([0, 11, 9, 8, 7, 6, 5, 4]));
+}
+
+#[test]
 fn preface_includes_current_actions_safe_preferences_and_explicit_pins() {
     let f = Fixture::create();
     let note = f.capture("长期显示");

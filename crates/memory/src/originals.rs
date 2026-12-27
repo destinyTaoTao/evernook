@@ -104,9 +104,12 @@ impl<'a> Originals<'a> {
     }
 
     pub fn pins(&self, scope: &Scope<'_>, bundle: &mut Value) -> Result<()> {
+        // Start from explicit pins. Walking the recording-time index first
+        // can visit every original on an ordinary ledger with few or no pins.
         let mut stmt = scope.db.prepare_cached(
-            "SELECT e.* FROM evidence e JOIN pins p ON p.id=e.id
-            WHERE e.hidden=0 AND e.privacy<=?1 AND e.id IS NOT ?2 ORDER BY e.recorded DESC LIMIT 8",
+            "SELECT e.* FROM pins p CROSS JOIN evidence e ON p.id=e.id
+            WHERE e.hidden=0 AND e.privacy<=?1 AND e.id IS NOT ?2
+            ORDER BY e.recorded DESC,e.rowid DESC LIMIT 8",
         )?;
         for row in stmt.query_map((scope.ceiling, scope.exclude), Source::read)? {
             let item = row?.item(true);
@@ -283,13 +286,38 @@ impl<'a> Originals<'a> {
         if terms.is_empty() {
             return Ok(None);
         }
+        // Count one beyond the output window. Only materialize a complete,
+        // small set of eligible turns, never a prefix before the FTS match.
+        const WINDOW: i64 = 12;
+        const PROBE: i64 = WINDOW + 1;
+        const ELIGIBLE: &str = "e.hidden=0 AND e.privacy<=?1 AND e.id IS NOT ?2
+            AND e.role='user' AND e.entry<>'@notes' AND e.occurred>?3";
+        let count: i64 = scope.db.query_row(
+            &format!(
+                "SELECT count(*) FROM (SELECT 1 FROM evidence e WHERE {ELIGIBLE} LIMIT {PROBE})"
+            ),
+            (scope.ceiling, scope.exclude, &latest),
+            |row| row.get(0),
+        )?;
+        let search = match count {
+            0 => return Ok(None),
+            1..=WINDOW => format!(
+                "WITH recent AS MATERIALIZED (
+                 SELECT e.id,e.occurred,e.recorded,e.rowid AS rowid FROM evidence e WHERE {ELIGIBLE})
+                 SELECT e.id FROM original_search s JOIN recent e ON e.id=s.id
+                 WHERE original_search MATCH ?4"
+            ),
+            _ => format!(
+                "SELECT e.id FROM original_search s JOIN evidence e ON e.id=s.id
+                 WHERE original_search MATCH ?4 AND {ELIGIBLE}"
+            ),
+        };
         let keys = ids(
             scope.db,
-            "SELECT e.id FROM original_search s JOIN evidence e ON e.id=s.id
-            WHERE original_search MATCH ?1 AND e.hidden=0 AND e.privacy<=?2 AND e.id IS NOT ?3
-            AND e.role='user' AND e.entry<>'@notes' AND e.occurred>?4
-            ORDER BY e.occurred DESC,e.recorded DESC,e.rowid DESC LIMIT 12",
-            (terms, scope.ceiling, scope.exclude, latest),
+            &format!(
+                "{search} ORDER BY e.occurred DESC,e.recorded DESC,e.rowid DESC LIMIT {WINDOW}"
+            ),
+            (scope.ceiling, scope.exclude, latest, terms),
         )?;
         for key in keys {
             if let Some(source) = Source::by_id(scope, &key)?

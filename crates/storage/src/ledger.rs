@@ -134,11 +134,11 @@ impl Ledger {
             ('catalog_generation','catalog_memory_order','memory_topics','evidence_clock',
              'run_attempts_job','dream_schedule','job_outcomes','dream_merges','micro_processed',
              'micro_progress','dream_partitions','run_memory_exposure','action_facts',
-             'recall_heat','view_exports')",
+             'recall_heat','view_exports','evidence_user_occurred')",
             [],
             |r| r.get(0),
         )?;
-        if installed != 15 {
+        if installed != 16 {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             install(&tx)?;
             tx.commit()?;
