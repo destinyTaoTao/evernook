@@ -465,7 +465,13 @@ dependencies = [
 name = "evernook-benchmarks"
 version = "0.6.0"
 dependencies = [
+ "evernook-host",
+ "evernook-memory",
+ "evernook-models",
+ "evernook-storage",
+ "regex",
  "serde_json",
+ "sha2",
  "tempfile",
  "windows-sys 0.61.2",
 ]

@@ -120,3 +120,32 @@ fn missing_headless_entry_fails_before_model_configuration_is_consulted() {
     );
     assert_eq!(result.err().unwrap().0, "dsh_entry_unavailable");
 }
+
+#[test]
+fn clean_headless_environment_exposes_no_pairing_or_model_credentials() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("isolated");
+    evernook_storage::provision_private_directory(&root).unwrap();
+    let entry = std::env::current_exe().unwrap();
+    let command = evernook_host::dsh_command(&entry, &root).unwrap();
+    let vars: std::collections::HashMap<_, _> = command
+        .get_envs()
+        .map(|(name, value)| (name.to_string_lossy().to_ascii_uppercase(), value.unwrap()))
+        .collect();
+    assert!(!vars.contains_key("DEEPSEEK_API_KEY"));
+    assert!(!vars.contains_key("EVERNOOK_TOKEN"));
+    assert!(!vars.contains_key("NODE_OPTIONS"));
+    for name in [
+        "HOME",
+        "APPDATA",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "TMP",
+        "TEMP",
+        "TMPDIR",
+    ] {
+        assert_eq!(vars[name], root.as_os_str());
+    }
+    assert_eq!(vars["DSH_HOME"], root.join("dsh-home").as_os_str());
+    assert_eq!(command.get_current_dir(), Some(root.as_path()));
+}

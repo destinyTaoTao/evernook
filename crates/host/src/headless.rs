@@ -6,7 +6,7 @@ use std::{
     env,
     io::{self, Read, Write},
     path::Path,
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -30,6 +30,40 @@ pub struct HeadlessReply {
     pub usage: Option<(u64, u64)>,
 }
 
+/// Prepare an isolated headless host. A caller must explicitly opt in to
+/// passing a provider key. HOME and temporary files are local to this run.
+pub fn dsh_command(entry: &Path, root: &Path) -> Result<Command> {
+    if !entry.is_absolute() || !entry.is_file() {
+        return Err("dsh_entry_unavailable".into());
+    }
+    evernook_storage::verify_private_directory(root)?;
+    let mut command = Command::new("node");
+    command.current_dir(root).env_clear();
+    for name in ["PATH", "SystemRoot", "WINDIR", "ComSpec", "PATHEXT"] {
+        if let Some(value) = env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    for name in [
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+    ] {
+        command.env(name, root);
+    }
+    command.env("DSH_HOME", root.join("dsh-home")).arg(entry);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    Ok(command)
+}
+
 pub fn run_headless(entry: &Path, prompt: &str, timeout: Duration) -> Result<HeadlessReply> {
     if !entry.is_absolute() || !entry.is_file() {
         return Err("dsh_entry_unavailable".into());
@@ -50,28 +84,9 @@ pub fn run_headless(entry: &Path, prompt: &str, timeout: Duration) -> Result<Hea
     let name = plugin.to_str().ok_or(FAILED)?.replace('\\', "/");
     let patch = json!([{"insert":[{"id":"evernook-text-only","name":name}]}]);
     write_private(&overlay, &serde_json::to_vec(&patch)?)?;
-    let mut command = Command::new("node");
-    command.current_dir(&root).env_clear();
-    for name in [
-        "PATH",
-        "SystemRoot",
-        "WINDIR",
-        "ComSpec",
-        "PATHEXT",
-        "TEMP",
-        "TMP",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "USERPROFILE",
-    ] {
-        if let Some(value) = env::var_os(name) {
-            command.env(name, value);
-        }
-    }
+    let mut command = dsh_command(entry, &root)?;
     command
-        .env("DSH_HOME", home)
         .env("DEEPSEEK_API_KEY", key)
-        .arg(entry)
         .args(["--profile", "headless", "--patch"])
         .arg(overlay)
         .args([
@@ -81,17 +96,9 @@ pub fn run_headless(entry: &Path, prompt: &str, timeout: Duration) -> Result<Hea
             "never",
             "--json",
             "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
-    let (success, stdout, stderr) = execute(&mut command, prompt, timeout).map_err(|_| FAILED)?;
-    parse_reply(success, &stdout, &stderr)
+        ]);
+    let result = execute_dsh(&mut command, prompt, timeout).map_err(|_| FAILED)?;
+    parse_reply(result.status.success(), &result.stdout, &result.stderr)
 }
 
 fn drain(stream: impl Read, limit: usize) -> io::Result<Vec<u8>> {
@@ -103,11 +110,30 @@ fn drain(stream: impl Read, limit: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn execute(
-    command: &mut Command,
-    prompt: &str,
-    timeout: Duration,
-) -> io::Result<(bool, Vec<u8>, Vec<u8>)> {
+fn check_output(command: &Command, data: Output) -> io::Result<Output> {
+    for (name, value) in command.get_envs() {
+        if name == "DEEPSEEK_API_KEY"
+            && let Some(key) = value.and_then(|v| v.to_str()).filter(|v| !v.is_empty())
+            && [&data.stdout, &data.stderr]
+                .iter()
+                .any(|stream| stream.windows(key.len()).any(|part| part == key.as_bytes()))
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
+    Ok(data)
+}
+
+/// Bound input, both output pipes and elapsed time. Only the caller knows the
+/// guard protocol and which of the returned events can enter a report.
+pub fn execute_dsh(command: &mut Command, prompt: &str, timeout: Duration) -> io::Result<Output> {
+    if prompt.len() > 1024 * 1024 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let start = Instant::now();
     let mut child = command.spawn()?;
     let mut stdin = child.stdin.take().expect("piped stdin");
@@ -126,11 +152,14 @@ fn execute(
             {
                 let failed = |_| io::ErrorKind::Other;
                 sent.join().map_err(failed)??;
-                return Ok((
-                    status.success(),
-                    output.join().map_err(failed)??,
-                    errors.join().map_err(failed)??,
-                ));
+                return check_output(
+                    command,
+                    Output {
+                        status,
+                        stdout: output.join().map_err(failed)??,
+                        stderr: errors.join().map_err(failed)??,
+                    },
+                );
             }
             Ok(_) if start.elapsed() < timeout => thread::sleep(Duration::from_millis(10)),
             _ => {
