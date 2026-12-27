@@ -67,6 +67,22 @@ struct Request {
     aliases: HashMap<(String, String), String>,
 }
 
+#[derive(serde::Serialize)]
+struct Input {
+    active_items: Vec<Value>,
+    background: Vec<Value>,
+    fact_heads: Vec<Value>,
+    sources: Vec<Value>,
+}
+
+// The input is serialized twice: once as JSON and again as message content.
+// Count the escaped item without its enclosing string quotes, plus its comma.
+fn remove_item<T>(rows: &mut Vec<T>, projected: &mut Vec<Value>, index: usize) -> usize {
+    rows.remove(index);
+    let item = projected.remove(index);
+    Value::String(item.to_string()).to_string().len() - 2 + usize::from(!rows.is_empty())
+}
+
 const INVALID: &str = "invalid_model_response";
 
 impl Request {
@@ -127,13 +143,13 @@ impl Page {
             .filter_map(|item| item["id"].as_str())
     }
 
-    fn build(
+    fn project(
         &self,
         task: &str,
         privacy: i64,
         provider: &Provider,
         facts: &[Value],
-    ) -> Result<Request> {
+    ) -> Result<(Request, Input)> {
         let remote = provider.remote;
         if !matches!(privacy, 0 | 1)
             || (remote && privacy != 0)
@@ -186,16 +202,70 @@ impl Page {
             history.push(json!({"id":item["id"],"kind":item["kind"],"topic":item["topic"],"day":item["day"],
                 "source_ids":item["source_ids"],"text":preview(item["body"].as_str().ok_or("invalid_model_task")?,remote,420)?}));
         }
-        let input = json!({"sources":sources,"fact_heads":heads,"active_items":active,"background":history});
+        let input = Input {
+            sources,
+            fact_heads: heads,
+            active_items: active,
+            background: history,
+        };
         req.payload = json!({"model":provider.model,"temperature":0,"max_tokens":2400,
-            "messages":[{"role":"system","content":prompt::system(task)?},{"role":"user","content":input.to_string()}]});
+            "messages":[{"role":"system","content":prompt::system(task)?},{"role":"user","content":serde_json::to_string(&input)?}]});
         if provider.json_mode {
             req.payload["response_format"] = json!({"type":"json_object"});
         }
         if let Some(thinking) = provider.thinking {
             req.payload["thinking"] = json!({"type":if thinking{"enabled"}else{"disabled"}});
         }
-        Ok(req)
+        Ok((req, input))
+    }
+
+    fn build(
+        &self,
+        task: &str,
+        privacy: i64,
+        provider: &Provider,
+        facts: &[Value],
+    ) -> Result<Request> {
+        self.project(task, privacy, provider, facts)
+            .map(|(request, _)| request)
+    }
+
+    pub fn fit_budget(&mut self, task: &str, privacy: i64, provider: &Provider, anchors: usize) {
+        // Validation failures must still go through the worker's normal
+        // audited failure path. Never omit a source to bypass a refusal.
+        let Ok((request, mut input)) = self.project(task, privacy, provider, &self.facts) else {
+            return;
+        };
+        let mut bytes = request.payload.to_string().len();
+        if task == "dream" {
+            // The prefix holds cited windows (including nonzero offsets).
+            // Keep it intact and prefer the newest of the recent messages.
+            while bytes > SUMMARY_BYTES && self.sources.len() > anchors + 1 {
+                bytes -= remove_item(&mut self.sources, &mut input.sources, anchors);
+            }
+        } else {
+            // Only retained windows get a progress receipt, so the next claim
+            // can resume the rest in order, including the full deferred turn.
+            while bytes > SUMMARY_BYTES && self.sources.len() > 2 {
+                let last = self.sources.len() - 1;
+                let paired =
+                    self.pairs.get(&self.sources[last].id) == Some(&self.sources[last - 1].id);
+                bytes -= remove_item(&mut self.sources, &mut input.sources, last);
+                if paired {
+                    bytes -= remove_item(&mut self.sources, &mut input.sources, last - 1);
+                }
+            }
+        }
+        // Keep the newest head so missing fact_versions still requires review.
+        for (rows, projected, keep) in [
+            (&mut self.active, &mut input.active_items, 0),
+            (&mut self.facts, &mut input.fact_heads, 1),
+            (&mut self.history, &mut input.background, 0),
+        ] {
+            while bytes > SUMMARY_BYTES && rows.len() > keep {
+                bytes -= remove_item(rows, projected, rows.len() - 1);
+            }
+        }
     }
 
     pub fn fits(&self, task: &str, privacy: i64, provider: &Provider, facts: &[Value]) -> bool {

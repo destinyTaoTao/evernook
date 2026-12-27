@@ -132,11 +132,23 @@ impl Job {
                 _ => page.history.push(row),
             }
         }
-        if self.daily() {
-            select_anchors(db, &mut page.history, &mut batch, &self.cutoff, privacy)?;
+        let anchors = if self.daily() {
+            let count = select_anchors(db, &mut page.history, &mut batch, &self.cutoff, privacy)?;
             batch.reverse();
-        }
+            count
+        } else {
+            0
+        };
         page.sources = batch;
+        for item in &page.sources {
+            if item.role == "assistant"
+                && let Some(partner) = turn_partner(db, &item.id, false)?
+            {
+                page.pairs.insert(item.id.clone(), partner);
+            }
+        }
+        page.fit_budget(&self.kind, privacy, provider, anchors);
+        linked.retain(|id, _| page.context_ids().any(|kept| kept == id));
         if expand && recent.len() == HEADS {
             supplement(
                 db,
@@ -152,14 +164,7 @@ impl Job {
             remove_competitors(&mut page, &mut linked, provider.remote);
         }
         page.basis = linked.into_values().flatten().collect();
-        for item in &page.sources {
-            page.basis.insert(item.id.clone());
-            if item.role == "assistant"
-                && let Some(partner) = turn_partner(db, &item.id, false)?
-            {
-                page.pairs.insert(item.id.clone(), partner);
-            }
-        }
+        page.basis.extend(page.sources.iter().map(|s| s.id.clone()));
         Ok(Some(page))
     }
 }
@@ -188,9 +193,9 @@ fn select_anchors(
     batch: &mut Vec<Source>,
     cutoff: &str,
     privacy: i64,
-) -> Result<()> {
+) -> Result<usize> {
     if history.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let mut offsets = HashMap::new();
     let mut citations = Vec::new();
@@ -255,7 +260,7 @@ fn select_anchors(
         row["day"] = json!(refs.first().map_or("", |a| a.day.as_str()));
     }
     if include.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let marks = vec!["?"; include.len()].join(",");
     let mut stmt = db.prepare(&format!(
@@ -270,9 +275,10 @@ fn select_anchors(
         item.offset = offsets[&item.id];
     }
     batch.retain(|s| !include.contains(&s.id));
-    batch.truncate(LIMIT - older.len());
+    let count = older.len();
+    batch.truncate(LIMIT - count);
     batch.extend(older);
-    Ok(())
+    Ok(count)
 }
 
 fn remove_competitors(page: &mut Page, linked: &mut HashMap<String, Basis>, remote: bool) {
