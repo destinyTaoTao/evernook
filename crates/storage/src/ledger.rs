@@ -35,6 +35,27 @@ pub(crate) fn random_key() -> Result<[u8; 32]> {
     getrandom::fill(&mut bytes).map_err(|_| Error::from("entropy_unavailable"))?;
     Ok(bytes)
 }
+
+fn check_sidecar(path: &Path) -> Result<()> {
+    // Windows can briefly deny metadata access to a WAL/SHM file being
+    // unlinked by SQLite's last connection. Recheck the entire path and ACL.
+    // Only an absent sidecar or a successful check allows the open to proceed.
+    // Pending deletes can outlive a scheduler tick. Bound extra wait to 255 ms.
+    let mut delays = [1, 2, 4, 8, 16, 32, 64, 128].into_iter();
+    loop {
+        match paths::check(path, false) {
+            Err(e) if e.0 == "not_found" => return Ok(()),
+            Err(e) if cfg!(windows) && e.0 == "local_operation_failed" => {
+                let Some(ms) = delays.next() else {
+                    return Err(e);
+                };
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            result => return result,
+        }
+    }
+}
+
 fn connect(root: &Path) -> Result<Connection> {
     paths::check(root, true)?;
     let path = root.join(DATABASE);
@@ -44,11 +65,7 @@ fn connect(root: &Path) -> Result<Connection> {
         "evernook.sqlite3-shm",
         "evernook.sqlite3-journal",
     ] {
-        if let Err(e) = paths::check(&root.join(name), false)
-            && e.0 != "not_found"
-        {
-            return Err(e);
-        }
+        check_sidecar(&root.join(name))?;
     }
     let conn = Connection::open_with_flags(
         &path,

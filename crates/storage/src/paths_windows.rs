@@ -144,10 +144,15 @@ pub fn verify(path: &Path, dir: bool, _meta: &fs::Metadata) -> Result<()> {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: file remains open throughout the call and info is a writable output.
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
-            || info.nNumberOfLinks != 1
+            || info.nNumberOfLinks > 1
             || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
         {
             return Err(UNSAFE.into());
+        }
+        // The name disappeared after open. Never validate a detached handle.
+        // Only the SQLite sidecar check can retry a fresh lookup.
+        if info.nNumberOfLinks == 0 {
+            return Err("local_operation_failed".into());
         }
     }
     let path = wide(path)?;

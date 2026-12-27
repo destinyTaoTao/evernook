@@ -303,7 +303,9 @@ impl State {
         let mut guard = overview
             .then(|| self.cache.lock().map_err(|_| "viewer_unavailable"))
             .transpose()?;
-        self.book.read(move |db| {
+        // Borrow the guard through read() so a queued overview cannot race
+        // SQLite's final commit and sidecar cleanup after the callback returns.
+        self.book.read(|db| {
             let build = || -> Result<Value> {
                 #[cfg(test)]
                 if overview {
@@ -331,7 +333,6 @@ impl State {
             } else {
                 build()?
             };
-            drop(guard);
             // Job leases and schedules change without a Normal catalog event.
             if self.jobs {
                 page["diagnostics"] = job_status(db)?;
