@@ -30,14 +30,14 @@ pub(crate) struct Provider {
     pub model: String,
     #[serde(default)]
     pub remote: bool,
-    key_env: Option<String>,
+    pub key_env: Option<String>,
     #[serde(default = "default_timeout")]
-    timeout: f64,
+    pub timeout: f64,
     #[serde(default)]
     pub json_mode: bool,
     pub thinking: Option<bool>,
     #[serde(default = "default_query_timeout")]
-    query_timeout: f64,
+    pub query_timeout: f64,
 }
 
 fn default_timeout() -> f64 {

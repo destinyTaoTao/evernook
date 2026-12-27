@@ -5,6 +5,9 @@ edition = "2024"
 
 [dependencies]
 evernook-storage = { path = "../storage" }
+evernook-memory = { path = "../memory" }
+sha2 = "0.10"
+unicode-normalization = "0.1"
 chrono = "0.4"
 regex = "1"
 rusqlite = "0.44"

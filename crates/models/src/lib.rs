@@ -1,12 +1,20 @@
 //! Background jobs and authorized model access for one local ledger.
 
+mod calendar;
+mod clues;
+mod drafts;
+mod jobs;
+mod page;
+mod prompt;
 mod providers;
 mod runs;
 mod schedule;
+mod selection;
+mod transport;
 
 use evernook_storage::{Ledger, Result, authorize, identifier, now, schedule_micro};
 use providers::{Router, Settings};
-pub use runs::job_status;
+pub use runs::{job_status, query_runs};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
@@ -82,12 +90,18 @@ impl Models {
         }
         let args = &Value::Object(data);
         match op {
+            "run-dream" | "run-jobs" => self.manual(op, args),
             "dream-schedule" => schedule::command(&self.ledger, args),
             "status" => self.ledger.read(job_status),
             "backfill-long" => self.backfill(args["id"].as_str().ok_or("invalid_identifier")?),
             "configure" | "organize" | "model_status" => self.desktop_command(op, args),
             _ => Err("invalid_request".into()),
         }
+    }
+
+    /// Called by the service's worker, never on its request thread.
+    pub fn tick(&self) -> Result<()> {
+        self.tick_jobs()
     }
 
     fn desktop_command(&self, op: &str, args: &Value) -> Result<Value> {
@@ -133,6 +147,9 @@ impl Models {
     pub fn end_session(&self, token: &str, args: &Value) -> Result<Value> {
         self.ledger.write(|db| {
             let owner = authorize(db, token, "capture")?;
+            if args.as_object().is_none_or(|fields| fields.keys().any(|k| !matches!(k.as_str(), "session" | "branch"))) {
+                return Err("invalid_arguments".into());
+            }
             let session = args["session"].as_str().ok_or("invalid_identifier")?;
             let branch = args.get("branch").map_or(Some("main"), Value::as_str).ok_or("invalid_identifier")?;
             identifier(session)?;

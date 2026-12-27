@@ -3,6 +3,8 @@ use evernook_storage::{Result, now};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+mod history;
+pub use history::query_runs;
 
 pub fn safe_error(code: &str) -> &str {
     match code {

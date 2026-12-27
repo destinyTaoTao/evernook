@@ -343,12 +343,15 @@ name = "evernook-models"
 version = "0.6.0"
 dependencies = [
  "chrono",
+ "evernook-memory",
  "evernook-storage",
  "regex",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
+ "unicode-normalization",
  "ureq",
 ]
 
