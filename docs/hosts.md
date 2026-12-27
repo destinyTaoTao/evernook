@@ -174,6 +174,12 @@ MCP 在所有可见层都为空时给出 `exhausted=true` 和 `empty_reason=no_v
 
 紧凑回执的 `valid_at`、`known_at`、`occurred_at` 和 `expires_at` 保留服务提供的精度和时区，可能带小数秒和显式 UTC 偏移。历史读取时若要沿用返回的时间，直接传回原值。取整到秒可能排除同秒内才确认的事实。
 
+### 一次性只读问答
+
+集成方如需在独立的 dsh headless 进程中提供一次问答，可以使用[单轮只读示例](../examples/dsh_read_only.mjs)。它在每个 agent 创建时限制工具声明，执行时再核对完整名称，仅允许忆栖的四个只读工具。模型仍能读到本轮提供的问题和召回内容。需要按次保存时，宿主在收到完整答复并核对用户选择后单独提交。
+
+使用空的专用 `DSH_HOME`，按 `dsh.json` 的结构生成一次性补丁。在补丁数组开头加入 `{"id":"session-title-llm","disabled":true}`，避免单轮问答在后台多发送一次生成标题的请求。在同一补丁的 `insert` 中，将 `{"id":"evernook-reads-only","name":"<单轮只读示例的绝对路径>"}` 放在原 MCP 条目前面。使用 `--profile headless --patch <补丁> --permission-mode read-only --approval-policy never`。此示例在 dsh 0.2.2-rc.5 上验证。不要装入日常通用配置或与下面的逐轮守卫叠加。
+
 ### 专用 dsh 入口如何限制本轮读取
 
 本节只适用于 `dsh-trial.json` 与随它生成的同版本守卫。普通提问先开放 `recall`。要浏览目录或整个主题，用户在本轮第一条纯文本消息开头写 `浏览记忆：` 或 `浏览记忆:`，例如「浏览记忆：打开沟通偏好，列出当前约定」。此时还可用 `memory_map` 和 `read_topic`。后续轮次、其他代理不继承权限。已在会话里展示的内容仍在上下文中。
