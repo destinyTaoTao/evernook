@@ -1,0 +1,140 @@
+//! Synthetic contact numbers use the fictional North American 555-01xx range.
+mod common;
+
+use common::Fixture;
+use evernook_memory::{
+    compact_context, map_markdown, propose, redact_for_egress, render_fact_markdown,
+    render_recall_markdown, source_span, topic_markdown,
+};
+use evernook_storage::Result;
+use serde_json::json;
+
+#[test]
+fn adjacent_business_codes_do_not_hide_a_phone_from_egress_checks() -> Result<()> {
+    for (body, masked) in [
+        ("批号K9 202 555 0148", "批号K9 [redacted]"),
+        ("202 555 0148 2B 展台", "[redacted] 2B 展台"),
+        ("K9 202 555 0148 2B", "K9 [redacted] 2B"),
+        ("K9 +1 (202) 555-0148 2B", "K9 [redacted] 2B"),
+        ("K9 2025550148 2B", "K9 [redacted] 2B"),
+        ("K9-202 555 0148-2B", "K9-[redacted]-2B"),
+        ("Tel-202-555-0148", "Tel-[redacted]"),
+    ] {
+        assert_eq!(redact_for_egress(body)?, masked);
+        let pos = body[..body.find("202").unwrap()].chars().count();
+        assert_eq!(source_span(body, pos + 1, pos + 3, true)?, "[redacted]");
+        assert_eq!(source_span(body, pos + 1, pos + 3, false)?, "02");
+    }
+    Ok(())
+}
+
+#[test]
+fn phone_boundaries_include_east_asian_prose_and_exclude_ids_and_timestamps() -> Result<()> {
+    for (body, masked) in [
+        ("电话2025550148转接", "电话[redacted]转接"),
+        ("連絡先202-555-0148です", "連絡先[redacted]です"),
+        ("☎️窓口は+1 (202) 555-0148まで", "☎️窓口は[redacted]まで"),
+        (
+            "订单号202612279001，工单号：987654321012",
+            "订单号202612279001，工单号：987654321012",
+        ),
+        (
+            "工单编号为 202612271234 电话2025550148",
+            "工单编号为 202612271234 电话[redacted]",
+        ),
+        (
+            "工单号 123456789 202 555 0148 14:30",
+            "工单号 123456789 [redacted] 14:30",
+        ),
+        (
+            "工单 XY-20261227123 202-555-0148",
+            "工单 XY-20261227123 [redacted]",
+        ),
+        ("时间2026-12-27 14:30:25", "时间2026-12-27 14:30:25"),
+        ("2026-12-27 202 555 0148", "2026-12-27 [redacted]"),
+        ("202 555 0148 2026-12-27", "[redacted] 2026-12-27"),
+        ("14:30 2025550148", "14:30 [redacted]"),
+        ("2026-12-27T14:30:20+08:00", "2026-12-27T14:30:20+08:00"),
+    ] {
+        assert_eq!(redact_for_egress(body)?, masked, "{body}");
+    }
+    Ok(())
+}
+
+#[test]
+fn normal_memory_is_masked_in_model_inputs_even_with_a_tight_budget() -> Result<()> {
+    let f = Fixture::create();
+    let text = "合成展台批号K9 202 555 0148 2B";
+    let fact = f.adopt("fact", "showcase", text, json!({}));
+    for budget in [512, 768, 8192] {
+        let recall = f.recall(
+            "context",
+            json!({"query":"合成展台 K9","deep":true,"budget":budget}),
+        )?;
+        let lookup = f.recall(
+            "read_fact",
+            json!({"slot":"showcase","include_quotes":true,"budget":budget}),
+        )?;
+        let index = f.recall("memory_map", json!({"budget":budget}))?;
+        let topic = f.recall(
+            "read_topic",
+            json!({"topic":"事实资料","memory_id":fact,"budget":budget}),
+        )?;
+        for packet in [&recall, &lookup, &index, &topic] {
+            let raw = packet.to_string();
+            assert!(raw.len() <= budget);
+            assert!(!raw.contains("202 555 0148"));
+            if budget == 8192 {
+                assert!(raw.contains("K9 [redacted] 2B"));
+            }
+        }
+        for input in [
+            compact_context(&recall).to_string(),
+            render_recall_markdown(&recall, budget, None).0,
+            render_fact_markdown(&lookup, budget).0,
+            map_markdown(&index, budget),
+            topic_markdown(&topic, budget, None),
+        ] {
+            assert!(!input.contains("202 555 0148"));
+            assert!(input.len() <= budget);
+            if budget == 8192 {
+                assert!(input.contains("K9 [redacted] 2B"));
+            }
+        }
+    }
+    let local = f.recall(
+        "read_fact",
+        json!({"slot":"showcase","egress":false,"include_quotes":true}),
+    )?;
+    assert_eq!(local["fact"]["text"], text);
+    assert_eq!(local["quotes"][0]["text"], text);
+    Ok(())
+}
+
+#[test]
+fn a_model_window_and_a_three_character_quote_preserve_original_offsets() -> Result<()> {
+    let f = Fixture::create();
+    let text = format!("{}K9 202 555 0148 2B 尾段", "🧭".repeat(552));
+    assert_eq!(source_span(&text, 550, 560, true)?, "🧭🧭K9 [redacted]");
+    assert_eq!(
+        source_span(&text, 560, text.chars().count(), true)?,
+        "[redacted] 2B 尾段"
+    );
+    let id = f.capture(&text);
+    let draft = json!({"kind":"fact","slot":"partial","text":"合成展台电话已确认。",
+        "refs":[{"id":id,"start":559,"end":562,"quote":"555"}]});
+    let fact = f.ledger.write(|db| propose(db, &draft))?;
+    f.owner("owner_decide", json!({"id":fact,"accept":true}))?;
+    for (egress, expected) in [(true, "[redacted]"), (false, "555")] {
+        let packet = f.recall(
+            "read_topic",
+            json!({"topic":"事实资料","memory_id":fact,"egress":egress,"budget":512}),
+        )?;
+        let quote = &packet["quotes"][0];
+        assert_eq!(quote["id"], id);
+        assert_eq!(quote["start"], 559);
+        assert_eq!(quote["end"], 562);
+        assert_eq!(quote["text"], expected);
+    }
+    Ok(())
+}

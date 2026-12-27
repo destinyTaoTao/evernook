@@ -25,28 +25,74 @@ pub(crate) fn part(text: &str, start: usize, end: usize) -> &str {
     &text[byte_range(text, start, end)]
 }
 
+fn identifier_or_time(text: &str, range: Range<usize>) -> bool {
+    let left = &text[..range.start];
+    let right = &text[range.end..];
+    let number = &text[range];
+    // Han and kana can abut a telephone number without any spaces.
+    let code = |c: char| {
+        c == '_'
+            || c.is_alphabetic()
+                && !is_han(c)
+                && !matches!(c, '\u{3040}'..='\u{30ff}' | '\u{31f0}'..='\u{31ff}' | '\u{ff66}'..='\u{ff9f}')
+    };
+    if left.ends_with(code)
+        || right.starts_with(code)
+        || left.strip_suffix('-').is_some_and(|s| {
+            s.ends_with(code)
+                && !re!(r"(?i)(?:tel|telephone|phone|mobile|fax|call|contact|sms)$").is_match(s)
+        })
+        || right.strip_prefix('-').is_some_and(|s| s.starts_with(code))
+    {
+        return true;
+    }
+    if number.len() == 10
+        && number.as_bytes()[4] == b'-'
+        && !right.starts_with(char::is_numeric)
+        && chrono::NaiveDate::parse_from_str(number, "%Y-%m-%d").is_ok()
+    {
+        return true;
+    }
+    if number.len() <= 2
+        && (left
+            .strip_suffix(':')
+            .is_some_and(|s| s.ends_with(char::is_numeric))
+            || right
+                .strip_prefix(':')
+                .is_some_and(|s| s.starts_with(char::is_numeric)))
+    {
+        return true;
+    }
+    number.len() >= 8
+        && re!(r"(?:编号|编码|订单号|工单号|运单号|快递单号|流水号|序列号|申请号|批号)[ \t:：#]*(?:是|为)?[ \t]*$").is_match(left)
+}
+
 pub(crate) fn masked_spans(text: &str) -> Vec<Range<usize>> {
-    // Regex offsets are bytes here. Phone numbers must not be part of another word.
-    let pattern = re!(
-        r#"(?i)\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b|(?:\+?\d[\d() -]{7,}\d)|https?://[^\s<>"']+|[a-z]:[\\/][^\s<>"']+"#
+    // Split around identifiers before matching phones. Discarding an entire
+    // greedy match after the fact skips the phone in "K9 202 555 0148 2B".
+    // All offsets stay relative to the original, unmodified UTF-8 text.
+    let tokens = re!(
+        r#"(?i)\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b|https?://[^\s<>"']+|[a-z]:[\\/][^\s<>"']+|[0-9]{4}-[0-9]{2}-[0-9]{2}|\d+"#
     );
     let mut out = Vec::new();
-    for m in pattern.find_iter(text) {
-        let mut range = m.range();
-        if !m.as_str().contains(['@', ':']) {
-            let word = |c: char| c.is_alphanumeric() || c == '_';
-            if text[..range.start].chars().next_back().is_some_and(word) {
-                if !m.as_str().starts_with('+') {
-                    continue;
-                }
-                range.start += 1;
-            }
-            if text[range.end..].chars().next().is_some_and(word) {
-                continue;
-            }
+    let mut start = 0;
+    let phones = |from: usize, to: usize, out: &mut Vec<Range<usize>>| {
+        for m in re!(r"\+?\d[\d() -]{7,}\d").find_iter(&text[from..to]) {
+            out.push(from + m.start()..from + m.end());
         }
-        out.push(range);
+    };
+    for token in tokens.find_iter(text) {
+        let contact = token.as_str().contains(['@', ':']);
+        if !contact && !identifier_or_time(text, token.range()) {
+            continue;
+        }
+        phones(start, token.start(), &mut out);
+        if contact {
+            out.push(token.range());
+        }
+        start = token.end();
     }
+    phones(start, text.len(), &mut out);
     out
 }
 
