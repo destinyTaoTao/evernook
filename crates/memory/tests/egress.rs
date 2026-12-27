@@ -29,6 +29,45 @@ fn adjacent_business_codes_do_not_hide_a_phone_from_egress_checks() -> Result<()
 }
 
 #[test]
+fn explicit_phone_extensions_are_not_business_identifiers() -> Result<()> {
+    for (body, masked) in [
+        ("Tel-2025550148-ext.42", "Tel-[redacted]"),
+        ("2025550148-x42", "[redacted]"),
+        ("202-555-0148EXT42", "[redacted]"),
+        ("☎ +1 (202) 555-0148 ext. 42", "☎ [redacted]"),
+        ("電話2025550148转分机42。", "電話[redacted]。"),
+    ] {
+        assert_eq!(redact_for_egress(body)?, masked, "{body}");
+        let pos = body[..body.find("202").unwrap()].chars().count();
+        let ext = body[..body.find("42").unwrap()].chars().count();
+        for start in [pos, ext] {
+            assert_eq!(source_span(body, start, start + 2, true)?, "[redacted]");
+        }
+        assert_eq!(source_span(body, ext, ext + 2, false)?, "42");
+    }
+    Ok(())
+}
+
+#[test]
+fn telephone_labels_do_not_turn_the_number_into_a_code() -> Result<()> {
+    for (body, masked) in [
+        ("Tel2025550148-ext.42", "Tel[redacted]"),
+        ("联络Tel-2025550148-x42", "联络Tel-[redacted]"),
+        ("Phone-2025550148-office", "Phone-[redacted]-office"),
+        ("Phone +1 (202) 555-0148-office", "Phone [redacted]-office"),
+        ("Tel 202 555 0148 2B", "Tel [redacted] 2B"),
+        ("电话：2025550148-office", "电话：[redacted]-office"),
+        ("订单号 2025550148-X42", "订单号 2025550148-X42"),
+        ("工单号：2025550148-ext.42", "工单号：2025550148-ext.42"),
+        ("XY-2025550148-X42", "XY-2025550148-X42"),
+        ("2026-12-27 14:30 分机42", "2026-12-27 14:30 分机42"),
+    ] {
+        assert_eq!(redact_for_egress(body)?, masked, "{body}");
+    }
+    Ok(())
+}
+
+#[test]
 fn phone_boundaries_include_east_asian_prose_and_exclude_ids_and_timestamps() -> Result<()> {
     for (body, masked) in [
         ("电话2025550148转接", "电话[redacted]转接"),
@@ -57,6 +96,23 @@ fn phone_boundaries_include_east_asian_prose_and_exclude_ids_and_timestamps() ->
         ("2026-12-27T14:30:20+08:00", "2026-12-27T14:30:20+08:00"),
     ] {
         assert_eq!(redact_for_egress(body)?, masked, "{body}");
+    }
+    Ok(())
+}
+
+#[test]
+fn fact_and_evidence_hide_extensions_without_changing_local_quotes() -> Result<()> {
+    let f = Fixture::create();
+    let body = "合成展台 Tel-2025550148-ext.42";
+    f.adopt("fact", "booth", body, json!({}));
+    for (remote, expected) in [(true, "合成展台 Tel-[redacted]"), (false, body)] {
+        let fact = f.recall(
+            "read_fact",
+            json!({"slot":"booth","egress":remote,"include_quotes":true,"budget":8192}),
+        )?;
+        assert_eq!(fact["fact"]["text"], expected);
+        assert_eq!(fact["quotes"][0]["text"], expected);
+        assert_eq!(fact["quotes"][0]["end"], body.chars().count());
     }
     Ok(())
 }

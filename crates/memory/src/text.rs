@@ -25,6 +25,12 @@ pub(crate) fn part(text: &str, start: usize, end: usize) -> &str {
     &text[byte_range(text, start, end)]
 }
 
+fn phone_extension(suffix: &str) -> usize {
+    re!(r"(?i)^[ \t]*-?[ \t]*(?:ext(?:ension)?\.?|x|转(?:分机)?|分机)[ \t:：#-]*\d+")
+        .find(suffix)
+        .map_or(0, |m| m.end())
+}
+
 fn identifier_or_time(text: &str, range: Range<usize>) -> bool {
     let left = &text[..range.start];
     let right = &text[range.end..];
@@ -36,15 +42,20 @@ fn identifier_or_time(text: &str, range: Range<usize>) -> bool {
                 && !is_han(c)
                 && !matches!(c, '\u{3040}'..='\u{30ff}' | '\u{31f0}'..='\u{31ff}' | '\u{ff66}'..='\u{ff9f}')
     };
-    if left.ends_with(code)
-        || right.starts_with(code)
-        || left.strip_suffix('-').is_some_and(|s| {
-            s.ends_with(code)
-                && !re!(r"(?i)(?:tel|telephone|phone|mobile|fax|call|contact|sms)$").is_match(s)
-        })
-        || right.strip_prefix('-').is_some_and(|s| s.starts_with(code))
-    {
-        return true;
+    let code_prefix = left.strip_suffix('-').unwrap_or(left).ends_with(code);
+    let code_suffix =
+        right.strip_prefix('-').unwrap_or(right).starts_with(code) && phone_extension(right) == 0;
+    if code_prefix || code_suffix {
+        // A trailing label ("...-office") can follow several groups. Do not
+        // consume a separate alphanumeric ID after a number, e.g. "Tel ... 2B".
+        let lead = if code_suffix && right.starts_with('-') {
+            left.trim_end_matches(|c: char| c.is_ascii_digit() || " ()-".contains(c))
+        } else {
+            left
+        };
+        if !re!(r"(?i)(?:(?-u:\b)(?:tel|telephone|phone|mobile|fax|call|contact|sms)|电话|電話|手机|手機|传真|傳真)[ \t:：+-]*$").is_match(lead) {
+            return true;
+        }
     }
     if number.len() == 10
         && number.as_bytes()[4] == b'-'
@@ -78,7 +89,10 @@ pub(crate) fn masked_spans(text: &str) -> Vec<Range<usize>> {
     let mut start = 0;
     let phones = |from: usize, to: usize, out: &mut Vec<Range<usize>>| {
         for m in re!(r"\+?\d[\d() -]{7,}\d").find_iter(&text[from..to]) {
-            out.push(from + m.start()..from + m.end());
+            let end = from + m.end();
+            // An extension such as "-x42" can itself look like a separate
+            // identifier. Check the original suffix before clipping a quote.
+            out.push(from + m.start()..end + phone_extension(&text[end..]));
         }
     };
     for token in tokens.find_iter(text) {
