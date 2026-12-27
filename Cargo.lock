@@ -1347,6 +1347,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "evernook-trial"
+version = "0.6.0"
+dependencies = [
+ "chrono",
+ "ctrlc",
+ "evernook",
+ "evernook-host",
+ "evernook-models",
+ "evernook-storage",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "fallible-iterator"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

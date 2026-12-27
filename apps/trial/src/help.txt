@@ -1,0 +1,45 @@
+独立 dsh 日用核对
+
+所有命令都需要同一个绝对试用目录。请选择程序、仓库和主账本之外的新目录。
+setup 只建立本地配对。默认关闭采集和后台模型。web 与 capture 需分别启动。
+
+  evernook-trial setup <目录>
+  evernook-trial days <目录>
+  evernook-trial save <目录> YYYY-MM-DD --revision <修订号>
+  evernook-trial status <目录> [--port 18766]
+  evernook-trial web <目录> --node <绝对路径> --dsh-entry <可信的绝对脚本路径>
+                      [--port 18766] [--no-open] [--processing off|normal|configured]
+  evernook-trial logs <目录>
+  evernook-trial capture <目录> <logs 中的一份绝对路径> --privacy normal|private
+                          [--port 18766] [--follow]
+  evernook-trial watch <目录> [--no-open]
+  evernook-trial inbox <目录>
+
+仅在信任所选 Node 和 dsh 入口时启动 web。dsh 对话由其模型回答，可能联网和计费。
+--processing 默认 off。normal 只使用目录内 models.normal.json 中 micro、dream
+两项获准的 Normal 远端整理路由。configured 使用 models.json 的获准路由。
+两种模式都需在本机交互终端核对实际目的地并确认，仅本次有效。
+status 分开报告已认证服务模式和 Normal 跟读数量。进程运行不代表消息已写入。
+
+capture 从所选日志开头读取已完成的文本问答。加 --follow 可继续跟读，按 Ctrl+C
+停止。关停 Web 前先停止跟读，再选原日志和原级别可以补读。Normal 可供助手召回。
+Private 限制账本回读，不改变 dsh 本身的模型发送。仅在专用目录配置单行路径文件
+maneki-token-path.txt 时，Normal 跟读会尝试展示后续新增的普通答复。
+
+days 以第一条可见 Normal 用户原话的本机入账日固定连续 14 天。先查看 days，
+再通过 UTF-8 标准输入向 save 传入当天的完整 JSON 对象。首次修订号为 0。
+遇到 review_conflict 请刷新并核对。未填字段直接省略，0 代表已核对且确实为零。
+summary.accuracy 为答对总数除以问题总数，无问题时为 null。
+
+可填 0 至 9999 的整数
+  asked 记忆问题      correct 答对      missed 应查未查      irrelevant 无关召回
+  stale 误用旧值      corrections 手动纠正      useful 正确沉淀      omitted 漏提
+  wrong 误提      duplicates 重复      merges 误合并      minutes 审核分钟
+  extra 不当提醒      absent 漏提醒
+asked 和 correct 必须同时填写。例 {"asked":3,"correct":2,"paired":"通过"}
+
+可选“通过”“异常”“未发生”
+  paired 消息成对      replay 补读无重复      recall 跨会话召回      change 更正后现值
+  previous 上一版及引文      display 桌宠展示      quiet 勿扰生效      source 来源吻合
+
+核对表单独保存在 trial-checks/daily.sqlite3，不进入账本快照。

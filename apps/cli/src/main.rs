@@ -1,9 +1,9 @@
 mod desktop;
 mod local;
-mod service;
 mod terminal;
 mod viewer;
 
+use evernook::service;
 use evernook_host::{Options, run_cli};
 use evernook_memory::owner;
 use evernook_models::Models;
