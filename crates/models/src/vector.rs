@@ -256,7 +256,7 @@ impl Models {
     pub fn vector_ids(&self, token: &str, args: &Value) -> Result<Vec<String>> {
         let ceiling = validate_context(&self.ledger, token, args)?;
         let query = args["query"].as_str().ok_or("invalid_arguments")?;
-        if query.trim().is_empty() || credential_signal(query) || !args["topic"].is_null() {
+        if query.trim().is_empty() || credential_signal(query) {
             return Ok(vec![]);
         }
         let local_only = ceiling > 0 || args["remote_embedding"] != true;

@@ -367,3 +367,41 @@ fn lexical_only_context_checks_access_and_filters_the_same_way_as_combined_recal
     );
     Ok(())
 }
+
+#[test]
+fn valid_topic_keeps_vector_only_matches_while_invalid_topics_never_dispatch() -> Result<()> {
+    let book = Book::new()?;
+    let publish = |slot: &str, text: &str, topic: &str| -> Result<String> {
+        let source = book.capture(slot, text, 0)?;
+        book.ledger.write(|db| {
+            propose(
+                db,
+                &json!({
+                    "kind":"episode","slot":slot,"text":text,"topic":topic,"materialize":true,
+                    "refs":[{"id":source,"start":0,"end":text.chars().count(),"quote":text}]
+                }),
+            )
+        })
+    };
+    let first = publish("first", "Check the map", "工作项目")?;
+    let newer = publish("newer", "Check the notebook", "工作项目")?;
+    let other = publish("outside", "Check the plan", "日常生活")?;
+    let server = Server::spawn(|_, line, request| vectors(line, request));
+    let models = book.models(json!({"embedding":server.local()}))?;
+    models.command("ann-rebuild", &json!({}))?;
+    let bad = json!({"query":"？","topic":"无效主题"});
+    assert_eq!(
+        models.context(&book.token, &bad).unwrap_err().0,
+        "invalid_topic"
+    );
+    assert_eq!(server.calls(), 1);
+    let request = json!({"query":"？","topic":"工作项目"});
+    let packet = models.context(&book.token, &request)?;
+    assert_eq!(packet["retrieval"], "hybrid");
+    assert_eq!(packet["memories"].as_array().unwrap().len(), 2);
+    assert_eq!(packet["memories"][0]["id"], first);
+    assert_eq!(packet["memories"][1]["id"], newer);
+    assert!(!packet.to_string().contains(&other));
+    assert_eq!(server.calls(), 2);
+    Ok(())
+}
