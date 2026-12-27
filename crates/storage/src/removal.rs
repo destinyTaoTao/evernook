@@ -1,0 +1,127 @@
+use crate::*;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::fs;
+
+pub fn turn_partner_source(source: &str, role: &str) -> Option<String> {
+    let (pair, side) = source.rsplit_once('.')?;
+    let hash = pair.strip_prefix("turn.")?;
+    if side != role
+        || hash.len() != 64
+        || !hash
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return None;
+    }
+    let opposite = match side {
+        "user" => "assistant",
+        "assistant" => "user",
+        _ => return None,
+    };
+    Some(format!("{pair}.{opposite}"))
+}
+
+pub fn turn_partner(db: &Connection, key: &str, include_hidden: bool) -> Result<Option<String>> {
+    identifier(key)?;
+    let Some((source, role)) = db
+        .query_row(
+            "SELECT source,role FROM evidence e WHERE id=? AND hidden=0 AND privacy<2
+        AND NOT EXISTS(SELECT 1 FROM approval_intents WHERE evidence=e.id)",
+            [key],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let Some(source) = turn_partner_source(&source, &role) else {
+        return Ok(None);
+    };
+    let side = if role == "user" { "assistant" } else { "user" };
+    Ok(db
+        .query_row(
+            "SELECT b.id FROM evidence a JOIN evidence b
+        ON b.entry=a.entry AND b.session=a.session AND b.branch=a.branch AND b.privacy=a.privacy
+        WHERE a.id=? AND b.source=? AND b.role=? AND (b.hidden=0 OR ?)
+        AND NOT EXISTS(SELECT 1 FROM approval_intents WHERE evidence=b.id)",
+            params![key, source, side, include_hidden],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+pub fn suppress(db: &Connection, key: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO controls VALUES (?,'hide',?,?)",
+        params![id(), key, now()],
+    )?;
+    db.execute("DELETE FROM original_search WHERE id=?", [key])?;
+    if db.execute("UPDATE evidence SET hidden=1 WHERE id=?", [key])? != 1 {
+        return Err("not_found".into());
+    }
+    Ok(())
+}
+
+impl Ledger {
+    pub fn hide_turn(&self, key: &str, partner: &str) -> Result<()> {
+        identifier(partner)?;
+        self.write(|db| {
+            if turn_partner(db, key, false)?.as_deref() != Some(partner) {
+                return Err("item_unavailable".into());
+            }
+            suppress(db, key)?;
+            suppress(db, partner)
+        })
+    }
+
+    /// Only the trusted owner can request a purge. Retain a source tombstone so
+    /// an offline queue cannot bring the deleted evidence or an older fact back.
+    pub fn hide(&self, key: &str, purge: bool) -> Result<()> {
+        identifier(key)?;
+        self.write(|db|{
+            if !purge{return suppress(db,key)}
+            if db.execute("INSERT INTO purged_sources SELECT entry,session,branch,source FROM evidence WHERE id=?",[key])?!=1 {
+                return Err("not_found".into())
+            }
+            db.execute("INSERT INTO controls VALUES (?,'purge',?,?)",params![id(),key,now()])?;
+            db.execute("DELETE FROM original_search WHERE id=?",[key])?;
+            db.execute("DELETE FROM stream_chunks WHERE (entry,session,branch,source) IN
+                (SELECT entry,session,branch,source FROM evidence WHERE id=?)",[key])?;
+            // Materialize once so cascades cannot change the set between steps.
+            db.execute("CREATE TEMP TABLE affected AS WITH RECURSIVE chain(id) AS (
+                SELECT memory FROM refs WHERE evidence=?1
+                UNION SELECT memory FROM memory_basis WHERE evidence=?1
+                UNION SELECT id FROM memories WHERE approval=?1
+                UNION SELECT m.id FROM memories m JOIN chain a ON m.target=a.id
+                UNION SELECT d.item FROM action_facts d JOIN chain a ON d.fact=a.id)
+                SELECT id FROM chain",[key])?;
+            let drafts=db.prepare("SELECT DISTINCT e.id FROM affected a JOIN memories m ON m.id=a.id
+                JOIN refs r ON r.memory=m.id JOIN evidence e ON e.id=r.evidence
+                WHERE m.kind='fact' AND m.action IN ('change','correct') AND m.target IS NOT NULL
+                AND e.entry='@review' AND e.session='facts' AND e.branch='main' AND e.source=m.id
+                AND e.role='user' AND e.privacy=0 AND e.hidden=0 AND e.id<>?")?
+                .query_map([key],|r|r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+            for draft in drafts{suppress(db,&draft)?;}
+            db.execute_batch("INSERT INTO fact_blocks
+                SELECT m.slot,m.valid,m.decided,m.seq FROM memories m JOIN affected a ON a.id=m.id
+                WHERE m.kind='fact' AND m.state='active';
+                INSERT INTO memory_blocks
+                SELECT m.kind,m.slot,m.seq FROM memories m JOIN affected a ON a.id=m.id
+                WHERE m.state='active' AND m.seq=(SELECT max(seq) FROM memories
+                    WHERE kind=m.kind AND slot=m.slot AND state='active')
+                ON CONFLICT(kind,slot) DO UPDATE SET cutoff=max(cutoff,excluded.cutoff);
+                DELETE FROM memory_search WHERE id IN (SELECT id FROM affected);
+                DELETE FROM memories WHERE id IN (SELECT id FROM affected);")?;
+            db.execute("DELETE FROM evidence WHERE id=?",[key])?;
+            for dirent in fs::read_dir(&self.root)?{
+                let dirent=dirent?;
+                let filename=dirent.file_name();
+                if let Some(hash)=filename.to_str().and_then(|s|s.strip_prefix("ann-")).and_then(|s|s.strip_suffix(".usearch"))
+                && hash.len()==64 && hash.bytes().all(|b|b.is_ascii_hexdigit() && !b.is_ascii_uppercase()){
+                    fs::remove_file(dirent.path())?;
+                }
+            }
+            Ok(())
+        })
+    }
+}

@@ -8,3 +8,11 @@ mod ledger;
 mod paths;
 pub use ledger::*;
 pub use paths::*;
+
+mod capture;
+mod removal;
+mod stream;
+mod vault;
+pub use capture::capture_local;
+pub use removal::*;
+pub use stream::stream_safe_prefix;
