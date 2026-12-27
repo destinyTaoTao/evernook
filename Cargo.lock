@@ -443,13 +443,20 @@ dependencies = [
 name = "evernook"
 version = "0.6.0"
 dependencies = [
+ "base64 0.22.1",
+ "chrono",
  "ctrlc",
  "evernook-host",
  "evernook-memory",
  "evernook-models",
  "evernook-storage",
+ "getrandom 0.3.4",
+ "httparse",
  "rpassword",
  "serde_json",
+ "sha2",
+ "socket2",
+ "subtle",
  "tempfile",
  "zeroize",
 ]

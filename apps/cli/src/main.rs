@@ -1,5 +1,8 @@
+mod desktop;
+mod local;
 mod service;
 mod terminal;
+mod viewer;
 
 use evernook_host::{Options, run_cli};
 use evernook_memory::owner;
@@ -57,9 +60,14 @@ fn run(args: &[String]) -> Result<Option<Value>> {
             run_cli(args)?;
             return Ok(None);
         }
-        "init" | "inbox" | "status" | "vault-init" => Options::parse(words, 1, &[], &[])?,
+        "init" | "inbox" | "status" | "vault-init" | "export" => {
+            Options::parse(words, 1, &[], &[])?
+        }
+        "desktop" => Options::parse(words, 1, &["--port"], &[])?,
+        "local" => Options::parse(words, 1, &["--port"], &["--no-open"])?,
+        "watch" => Options::parse(words, 1, &[], &["--jobs", "--no-open"])?,
         "pair" if words.len() >= 3 => Options::parse(words, words.len(), &[], &[])?,
-        "review" | "vault-reveal" | "hide" | "backfill-long" | "backup" | "restore" => {
+        "review" | "vault-reveal" | "hide" | "import" | "backfill-long" | "backup" | "restore" => {
             Options::parse(words, 2, &[], &[])?
         }
         "purge" => Options::parse(words, 2, &["--confirm"], &[])?,
@@ -79,10 +87,34 @@ fn run(args: &[String]) -> Result<Option<Value>> {
     if matches!(op, "backup" | "restore") {
         return terminal::snapshot(op, &root, &absolute(p[1])?).map(Some);
     }
-    let book = Ledger::open(&root)?;
+    let book = if matches!(op, "local" | "desktop") && !root.try_exists()? {
+        Ledger::create(&root)?
+    } else {
+        Ledger::open(&root)?
+    };
     let value = match op {
         "pair" => json!({"entry":p[1],"token":book.pair(p[1],&p[2..])?}),
         "note" => note(&book, &options)?,
+        "export" => owner(&book, op, &json!({"automatic":false}))?,
+        "import" if matches!(p[1], "SOUL" | "USER") => owner(&book, op, &json!({"view":p[1]}))?,
+        "import" => return Err("invalid_arguments".into()),
+        "desktop" => return desktop::run(book, options.port_or(18765, true)?).map(|()| None),
+        "local" => {
+            return local::launch(
+                book,
+                options.port_or(18765, true)?,
+                options.get("--no-open").is_none(),
+            )
+            .map(|()| None);
+        }
+        "watch" => {
+            return local::watch(
+                book,
+                options.get("--jobs").is_some(),
+                options.get("--no-open").is_some(),
+            )
+            .map(|()| None);
+        }
         "inbox" => terminal::inbox(&book)?,
         "review" => terminal::decide(&book, p[1])?,
         "vault-init" | "vault-reveal" => {

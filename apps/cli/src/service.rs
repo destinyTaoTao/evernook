@@ -42,6 +42,15 @@ fn dispatch(book: &Ledger, models: &Models, token: &str, op: &str, args: &Value)
     }
 }
 
+fn refresh_local_views(book: &Ledger) {
+    if memory::flush_heat(book).is_err() {
+        eprintln!("heat_save_failed");
+    }
+    if memory::owner(book, "export", &serde_json::json!({"automatic":true})).is_err() {
+        eprintln!("view_refresh_failed");
+    }
+}
+
 pub struct Service {
     book: Ledger,
     listener: Option<Server>,
@@ -66,8 +75,8 @@ impl Service {
                     if models.tick().is_err() {
                         eprintln!("maintenance_failed");
                     }
-                    if tick == 0 && memory::flush_heat(&ledger).is_err() {
-                        eprintln!("heat_save_failed");
+                    if tick == 0 {
+                        refresh_local_views(&ledger);
                     }
                     tick = (tick + 1) % 3;
                     match stopped.recv_timeout(Duration::from_secs(5)) {
@@ -94,9 +103,7 @@ impl Drop for Service {
         if let Some(thread) = self.worker.take() {
             let _ = thread.join();
         }
-        if memory::flush_heat(&self.book).is_err() {
-            eprintln!("heat_save_failed");
-        }
+        refresh_local_views(&self.book);
     }
 }
 

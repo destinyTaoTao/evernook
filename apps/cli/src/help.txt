@@ -1,4 +1,6 @@
 用法  evernook <命令> [参数]
+本机  local <目录> [--port 18765] [--no-open]   watch <目录> [--jobs] [--no-open]
+视图  export <目录>   import <目录> SOUL|USER
 账本  init <目录>   status <目录>   note <目录> [--id 来源] [--topic 主题] [--privacy normal|private]
 接入  pair <目录> <入口名> <权限...>   connect <目录> <宿主> [--name 名称] [--capture normal|private]
 服务  serve <目录> [--port 8764] [--models 配置文件]

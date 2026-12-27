@@ -1,0 +1,331 @@
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpStream,
+    process::{Child, Command, Stdio},
+    sync::mpsc::{Receiver, channel},
+    thread::{self, sleep},
+    time::{Duration, Instant},
+};
+use tempfile::TempDir;
+
+struct Session {
+    child: Child,
+    rx: Receiver<String>,
+    ready: Value,
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+impl Session {
+    fn start(d: &TempDir, port: u16) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_evernook"))
+            .arg("desktop")
+            .arg(d.path().join("book"))
+            .args(["--port", &port.to_string()])
+            .env_remove("EVERNOOK_TOKEN")
+            .env_remove("DEEPSEEK_API_KEY")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut s = Self {
+            child,
+            rx,
+            ready: Value::Null,
+        };
+        s.ready = s.receive();
+        s
+    }
+    fn receive(&self) -> Value {
+        serde_json::from_str(&self.rx.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap()
+    }
+    fn raw(&mut self, bytes: &[u8]) {
+        let input = self.child.stdin.as_mut().unwrap();
+        input.write_all(bytes).unwrap();
+        input.flush().unwrap();
+    }
+    fn send(&mut self, msg: Value) -> Value {
+        self.raw(format!("{msg}\n").as_bytes());
+        self.receive()
+    }
+    fn url(&self) -> (&str, &str) {
+        self.ready["viewer"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("http://")
+            .unwrap()
+            .split_once("/#")
+            .unwrap()
+    }
+    fn request(&self, path: &str, extra: &str, json_body: Option<&str>) -> String {
+        let (addr, _) = self.url();
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let body = json_body.unwrap_or_default();
+        let method = if json_body.is_some() { "POST" } else { "GET" };
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut s = String::new();
+        stream.read_to_string(&mut s).unwrap();
+        s
+    }
+    fn stop(mut self) {
+        drop(self.child.stdin.take());
+        let start = Instant::now();
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(start.elapsed().as_secs() < 5);
+            sleep(Duration::from_millis(20));
+        }
+        assert!(self.child.wait().unwrap().success());
+        assert!(TcpStream::connect(self.url().0).is_err());
+        assert!(
+            TcpStream::connect(("127.0.0.1", self.ready["port"].as_u64().unwrap() as u16)).is_err()
+        );
+    }
+}
+
+#[test]
+fn private_pipe_rejects_malformed_and_oversized_frames_and_releases_both_ports() {
+    let dir = TempDir::new().unwrap();
+    let mut app = Session::start(&dir, 0);
+    assert_eq!(app.send(json!({"op":"ping"})), json!({"ok":true}));
+    let mut large = vec![b' '; 32768];
+    large.extend_from_slice(b"{\"op\":\"note\",\"id\":\"should-not-exist\",\"text\":\"ignored\",\"privacy\":\"normal\"}\n{\"op\":\"ping\"}\n");
+    app.raw(&large);
+    assert_eq!(app.receive()["error"], "invalid_request");
+    assert_eq!(app.receive()["ok"], true);
+    for msg in [
+        json!({"op":"note","id":"x","text":"missing privacy"}),
+        json!({"op":"note","id":"x","text":"unsafe","privacy":0}),
+        json!({"op":"note","id":"x","text":"unsafe","privacy":"normal","other":true}),
+        json!({"op":"owner_decide","id":"x","accept":true}),
+        json!({"op":"purge","id":"x"}),
+        json!({"op":"ping","extra":true}),
+    ] {
+        assert!(app.send(msg)["error"].is_string());
+    }
+    assert_eq!(app.send(json!({"op":"profiles"}))["profiles"], json!([]));
+    let note = json!({"op":"note","id":"one","text":"普通手记","privacy":"normal"});
+    assert_eq!(app.send(note.clone())["created"], true);
+    let port = app.ready["port"].as_u64().unwrap() as u16;
+    app.stop();
+    let mut next = Session::start(&dir, port);
+    assert_eq!(next.send(note)["created"], false);
+    next.stop();
+}
+
+#[test]
+fn viewer_denies_cross_origin_and_private_data_revalidates_cache_and_checks_lengths() {
+    let dir = TempDir::new().unwrap();
+    let mut app = Session::start(&dir, 0);
+    let (addr, token) = app.url();
+    assert_eq!(token.len(), 43);
+    assert!(addr.starts_with("127.0.0.1:"));
+    assert!(addr.split(':').nth(1).unwrap().parse::<u16>().unwrap() >= 49152);
+    let auth = format!("Authorization: Bearer {token}\r\n");
+    for path in ["/", "/watch.js", "/graph.js", "/explorer.js", "/watch.css"] {
+        let page = app.request(path, "", None);
+        assert!(page.contains("200 OK"));
+        assert!(page.contains("frame-ancestors 'none'"));
+        assert!(!page.contains(token));
+    }
+    for extra in [
+        "".to_owned(),
+        format!("{auth}Origin: https://example.invalid\r\n"),
+        format!("{auth}{auth}"),
+    ] {
+        assert!(
+            app.request("/snapshot", &extra, None)
+                .contains("403 Forbidden")
+        );
+        assert!(
+            app.request("/query", &extra, Some(r#"{"resource":"evidence"}"#))
+                .contains("403 Forbidden")
+        );
+    }
+    assert!(
+        app.request(
+            "/query",
+            &format!("{auth}Content-Length: 2\r\n"),
+            Some("{}")
+        )
+        .contains("400 Bad Request")
+    );
+    assert!(
+        app.request("/query", &auth, Some(r#"{"resource":"runs"}"#))
+            .contains("403 Forbidden")
+    );
+    assert!(
+        app.request(
+            "/query",
+            &auth,
+            Some(r#"{"resource":"evidence","ceiling":1}"#)
+        )
+        .contains("400 Bad Request")
+    );
+    let overview = app.request("/overview", &auth, None);
+    let etag = overview
+        .lines()
+        .find_map(|s| s.strip_prefix("ETag: "))
+        .unwrap();
+    let conditional = format!("{auth}If-None-Match: {etag}\r\n");
+    assert!(
+        app.request("/overview", &conditional, None)
+            .contains("304 Not Modified")
+    );
+    let normal = "普通-42";
+    let secret = "不可见-99";
+    for (id, text, privacy) in [("normal", normal, "normal"), ("private", secret, "private")] {
+        assert!(
+            app.send(json!({"op":"note","id":id,"text":text,"privacy":privacy}))["id"].is_string()
+        );
+    }
+    let overview = app.request("/overview", &conditional, None);
+    assert!(overview.contains("200 OK"));
+    assert!(!overview.contains(secret));
+    let snapshot = app.request("/snapshot", &auth, None);
+    assert!(snapshot.contains(normal) && !snapshot.contains(secret));
+    let query = app.request("/query", &auth, Some(r#"{"resource":"evidence"}"#));
+    assert!(query.contains(normal) && !query.contains(secret));
+    app.stop();
+}
+
+#[test]
+fn native_picker_command_follows_only_the_chosen_log_and_restarting_never_duplicates_turns() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("session.v4.jsonl");
+    let mut log = std::fs::File::create(&path).unwrap();
+    writeln!(
+        log,
+        "{}",
+        json!({"type":"session","version":4,"isSeeded":false,
+        "delegationDepth":0,"id":"synthetic-session"})
+    )
+    .unwrap();
+    let mut event = |seq: u64, kind: &str, data: Value| {
+        writeln!(
+            log,
+            "{}",
+            json!({"type":kind,"seq":seq,"surfaceOp":"append","data":data,
+            "time":1700000000000_i64})
+        )
+        .unwrap();
+    };
+    event(0, "turn/start", json!({"turn":1}));
+    event(
+        1,
+        "user/message",
+        json!({"role":"user","source":{"kind":"user"},
+        "content":[{"type":"text","text":"synthetic question"}]}),
+    );
+    event(2, "tool/result", json!({"text":"internal tool"}));
+    event(
+        3,
+        "assistant/message",
+        json!({"turn":1,"message":{"role":"assistant",
+        "source":{"kind":"model"},"content":[{"type":"reasoning","text":"internal reasoning"},
+        {"type":"text","text":"synthetic reply"}]}}),
+    );
+    event(
+        4,
+        "turn/end",
+        json!({"turn":1,"reason":{"kind":"completed"}}),
+    );
+    drop(log);
+
+    let mut app = Session::start(&dir, 0);
+    let port = app.ready["port"].as_u64().unwrap() as u16;
+    assert_eq!(app.send(json!({"op":"capture_status"}))["running"], false);
+    let start = json!({"op":"capture_start","path":path});
+    assert!(app.send(start.clone())["error"].is_string());
+    assert_eq!(
+        app.send(json!({"op":"capture_start","path":"relative.jsonl"}))["error"],
+        "absolute_runtime_path_required"
+    );
+    let connect = json!({"op":"connect","host":"dsh","capture":"normal"});
+    assert_eq!(app.send(connect.clone())["capture"], "normal");
+    for expected in [2, 0] {
+        assert_eq!(app.send(start.clone())["running"], true);
+        assert_eq!(app.send(start.clone())["error"], "capture_running");
+        assert_eq!(app.send(connect.clone())["error"], "capture_running");
+        let wait = Instant::now();
+        loop {
+            let status = app.send(json!({"op":"capture_status"}));
+            assert_eq!(status["error"], Value::Null);
+            if status["completed_text_turns"] == 1 {
+                assert_eq!(status["captured_messages"], expected);
+                break;
+            }
+            assert!(wait.elapsed() < Duration::from_secs(10));
+            sleep(Duration::from_millis(30));
+        }
+        assert_eq!(app.send(json!({"op":"capture_stop"}))["running"], false);
+    }
+    app.stop();
+    let mut next = Session::start(&dir, port);
+    assert_eq!(next.send(json!({"op":"capture_status"}))["running"], false);
+    let auth = format!("Authorization: Bearer {}\r\n", next.url().1);
+    let page = next.request("/query", &auth, Some(r#"{"resource":"evidence"}"#));
+    assert!(page.contains("synthetic question") && page.contains("synthetic reply"));
+    assert!(!page.contains("internal"));
+    let payload: Value = serde_json::from_str(page.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(payload["total"], 2);
+    next.stop();
+}
+
+#[test]
+fn local_menu_can_keep_notes_offline_without_opening_a_browser_or_accepting_piped_approval() {
+    let dir = TempDir::new().unwrap();
+    let book = dir.path().join("offline");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_evernook"))
+        .arg("local")
+        .arg(&book)
+        .args(["--no-open", "--port", "0"])
+        .env_remove("DEEPSEEK_API_KEY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"1\npublic-sample\np\nclosed-sample\n5\n0\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.matches("已保存").count(), 2);
+    assert!(!stdout.contains("closed-sample"));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("trusted_terminal_required")
+    );
+    let ledger = evernook_storage::Ledger::open(book).unwrap();
+    let index = std::fs::read_to_string(ledger.root.join("views").join("MEMORY.md")).unwrap();
+    assert!(index.contains("public-sample"));
+    assert!(!index.contains("closed-sample"));
+    let records = evernook_memory::dashboard(&ledger, "snapshot", &json!({}), false).unwrap();
+    assert!(records.to_string().contains("public-sample"));
+    assert!(!records.to_string().contains("closed-sample"));
+}
