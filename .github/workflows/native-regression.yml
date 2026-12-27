@@ -51,7 +51,9 @@ jobs:
         env:
           CORE: ${{ github.workspace }}/target/debug/evernook${{ runner.os == 'Windows' && '.exe' || '' }}
         shell: bash
-        run: cargo run --locked -p evernook-benchmarks --bin evernook-installed -- "$CORE"
+        run: |
+          cargo run --locked -p evernook-benchmarks --bin evernook-installed -- "$CORE"
+          cargo run --locked -p evernook-benchmarks --bin evernook-scale -- --core "$CORE" --smoke
       - run: cargo test --workspace --locked --no-fail-fast
       - name: Exercise memory scenarios on isolated ledgers
         shell: bash

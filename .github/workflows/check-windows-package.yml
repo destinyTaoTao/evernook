@@ -49,8 +49,10 @@ jobs:
           }
           & "$build\target\release\evernook-installed.exe" $core
           if ($LASTEXITCODE) { throw 'Installed smoke test failed' }
-          & "$build\target\release\evernook-bench.exe" --mcp $mcp $core
+          & "$build\target\release\evernook-bench.exe" --enforce --mcp $mcp $core
           if ($LASTEXITCODE) { throw 'Installed benchmark failed' }
+          & "$build\target\release\evernook-scale.exe" --core $core
+          if ($LASTEXITCODE) { throw 'Installed scaled recall failed' }
           & $core init $ledger | Out-Null
           if ($LASTEXITCODE) { throw 'Test ledger setup failed' }
           $db = "$ledger\evernook.sqlite3"

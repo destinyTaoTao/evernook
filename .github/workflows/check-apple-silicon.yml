@@ -47,7 +47,8 @@ jobs:
       - name: Measure the native service and five readers
         run: |
           cd "$RUNNER_TEMP/desktop"
-          target/release/evernook-bench --mcp "$PWD/desktop/core/evernook-mcp" "$PWD/desktop/core/EverNookCore"
+          target/release/evernook-bench --enforce --mcp "$PWD/desktop/core/evernook-mcp" "$PWD/desktop/core/EverNookCore"
+          target/release/evernook-scale --core "$PWD/desktop/core/EverNookCore"
       - name: Encrypt the tested image for a single receiver
         if: inputs.recipient != ''
         env:

@@ -121,6 +121,8 @@ impl Build {
             "evernook-installed",
             "--bin",
             "evernook-bench",
+            "--bin",
+            "evernook-scale",
         ]);
         if MAC {
             checks.args(["--bin", "evernook-check-dmg"]);
