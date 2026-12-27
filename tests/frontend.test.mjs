@@ -170,8 +170,9 @@ async function desktop(invoke, captureStatus = () => ({running:false})) {
   let nonce = 0;
   ctx.URL = URL;
   ctx.crypto = {getRandomValues:array=>array.fill(++nonce)};
-  ctx.window.__TAURI__ = {core:{async invoke(command, {action}) {
+  ctx.window.__TAURI__ = {event:{listen(){}}, core:{async invoke(command, {action}) {
     assert.equal(command, "manage");
+    if (action.op === "ready") return {};
     if (action.op === "start") return {root:"test", port:1, version:"test"};
     if (action.op === "capture_status") return captureStatus();
     return invoke(JSON.parse(JSON.stringify(action)));

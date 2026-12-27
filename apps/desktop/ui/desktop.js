@@ -73,6 +73,8 @@ const captureLabels = { off: "仅读取", normal: "普通问答", private: "私�
 
 let online = false, busy = false, checking = false, pending = null, quitPending = false;
 let resumePending = false;
+let booting = true, composing = false, idleTimer = null;
+let idleAfterWork = null, trayEvents = 0;
 let selected = "codex", profiles = [], checked = false;
 const sessionNotes = [];
 const currentTheme = () => document.documentElement.dataset.theme === "light" ? "light" : "dark";
@@ -190,7 +192,7 @@ async function run(job, target = "message") {
 }
 
 function afterWork() {
-  if (busy || checking) return;
+  if (busy || checking || booting) return;
   if (resumePending) {
     resumePending = false;
     if (online && !$("review").hidden && !document.hidden && poll !== null) {
@@ -199,7 +201,11 @@ function afterWork() {
   }
   if (quitPending) {
     quitPending = false;
-    requestQuit();
+    return requestQuit();
+  }
+  if (idleAfterWork !== null) {
+    armIdle(idleAfterWork);
+    idleAfterWork = null;
   }
 }
 
@@ -531,7 +537,7 @@ $("viewer").onclick = openViewer;
 $("recent-viewer").onclick = openViewer;
 $("folder").onclick = () => run(() => invoke({ op: "open" }));
 $("profile-folder").onclick = () => run(() => invoke({ op: "open", host: selected }));
-$("retry").onclick = start;
+$("retry").onclick = () => booting ? boot() : start();
 
 $("copy-location").onclick = async () => {
   const path = $("location").textContent.trim();
@@ -560,7 +566,7 @@ function confirmDiscard(reason, label, action) {
 
 function requestQuit() {
   if ($("discard").open) return;
-  if (busy || checking) {
+  if (booting || busy || checking) {
     quitPending = true;
     return;
   }
@@ -573,7 +579,6 @@ function requestQuit() {
   confirmDiscard("退出会停止本机服务，并放弃未保存的" + drafts.join("、") + "。", "放弃并退出", quit);
 }
 $("quit").onclick = requestQuit;
-window.__TAURI__?.event?.listen("request-quit", requestQuit);
 $("back").onclick = () => $("discard").close();
 
 document.addEventListener("keydown", event => {
@@ -592,9 +597,6 @@ function date() {
 }
 const platform = navigator.userAgentData?.platform || navigator.platform || "";
 if (/Mac/i.test(platform)) $("shortcut").textContent = "⌘ + Enter";
-date();
-edit();
-start();
 
 async function heartbeat() {
   if (poll === null || document.hidden) return;
@@ -630,15 +632,102 @@ function visibility() {
 }
 document.addEventListener("visibilitychange", visibility);
 // Hiding the native parent can leave WebView2's document marked visible.
-// Only stop the UI timer. The native service continues following its log.
+// The native service continues following its log even with no WebView.
 let poll = setInterval(heartbeat, 5000);
-window.__TAURI__?.event?.listen("tray-state", ({payload}) => {
-  if (payload === true && poll !== null) {
+function tray(hidden) {
+  trayEvents++;
+  if (hidden && poll !== null) {
     clearInterval(poll);
     poll = null;
     visibility();
-  } else if (payload === false && poll === null) {
+  } else if (!hidden && poll === null) {
+    if (idleTimer !== null) clearTimeout(idleTimer);
+    idleTimer = idleAfterWork = null;
     poll = setInterval(heartbeat, 5000);
     visibility();
   }
-});
+}
+
+document.addEventListener("compositionstart", () => { composing = true; });
+document.addEventListener("compositionend", () => { composing = false; });
+
+function snapshot() {
+  if (poll !== null || booting || !online || busy || checking || quitPending || resumePending ||
+      composing || document.body.inert || $("discard").open || pending || $("text").value ||
+      !review.idle() || models.dirty() || $("capture-consent").checked) return null;
+  const profile = profiles.find(row => row.entry === selected);
+  if (capture() !== (profile?.capture || "off")) return null;
+  const page = Array.from(bodies).find(section => !section.hidden)?.id;
+  if (!page) return null;
+  return {page, theme:currentTheme(), selected, privacy:mode(), filter:$("review-state").value,
+    notes:sessionNotes.map(({id, privacy, at}) => ({id, privacy, at}))};
+}
+
+function armIdle(ticket) {
+  if (!Number.isInteger(ticket) || poll !== null) return;
+  if (idleTimer !== null) clearTimeout(idleTimer);
+  idleTimer = setTimeout(async () => {
+    idleTimer = null;
+    if (poll === null && (busy || checking || booting)) {
+      idleAfterWork = ticket;
+      return;
+    }
+    const view = snapshot();
+    if (!view) return;
+    // Freeze edits until the native side accepts this hide ticket or rejects
+    // it because the user has already activated the same window again.
+    document.body.inert = true;
+    try {
+      const result = await invoke({op:"release", ticket, view});
+      if (result.released) return;
+    } catch { /* The hidden WebView remains the owner on a failed handoff. */ }
+    document.body.inert = false;
+  }, 15000);
+}
+
+const registered = new Set();
+async function boot() {
+  document.body.inert = true;
+  date();
+  const event = window.__TAURI__?.event;
+  let restored = false;
+  try {
+    for (const [name, handler] of [
+      ["request-quit", requestQuit],
+      ["tray-state", ({payload}) => tray(payload)],
+      ["tray-idle", ({payload}) => armIdle(payload)]
+    ]) {
+      if (registered.has(name)) continue;
+      await event.listen(name, handler);
+      registered.add(name);
+    }
+    const before = trayEvents;
+    const {view, hidden, ticket} = await invoke({op:"ready"});
+    if (view) {
+      applyTheme(view.theme);
+      selected = view.selected;
+      $("compose").elements.privacy.value = view.privacy;
+      $("review-state").value = view.filter;
+      sessionNotes.splice(0, sessionNotes.length, ...view.notes);
+      renderRecentNotes();
+    }
+    if (hidden && trayEvents === before) {
+      tray(true);
+      armIdle(ticket);
+    }
+    edit();
+    restored = true;
+    await start();
+    if (view && view.page !== "write") page(view.page);
+  } catch (error) {
+    offline(error);
+    if (!restored) $("reason").textContent = "未能恢复窗口状态。请重新连接后再编辑。";
+  } finally {
+    booting = !restored;
+    $("rail").inert = booting;
+    for (const section of bodies) section.inert = booting;
+    document.body.inert = false;
+    afterWork();
+  }
+}
+boot();

@@ -350,5 +350,5 @@ function setupReview() {
       if (ticket === generation) await list(null, result.hidden === 2 ? "已撤回整轮问答。" : "已撤回这一条原话。");
     });
   };
-  return {list, pause, resume, dirty};
+  return {list, pause, resume, dirty, idle:() => !item && !cursor && !search.value};
 }

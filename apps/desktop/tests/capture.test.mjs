@@ -19,7 +19,7 @@ function element() {
   };
 }
 
-async function owner(mode = "off") {
+async function owner(mode = "off", view = null, onReady = null) {
   const nodes = new Map(Array.from(html.matchAll(/\sid="([^"]+)"/g), ([, id]) => [id, {...element(), id}]));
   const el = id => {
     assert.ok(nodes.has(id), "missing html element " + id);
@@ -29,6 +29,7 @@ async function owner(mode = "off") {
   sections.forEach(page => { page.hidden = page.id !== "write"; });
   el("compose").elements = {privacy:Object.assign([], {value:"normal"})};
   el("pair").elements = {capture:Object.assign([], {value:"off"})};
+  el("review-state").value = "pending";
   const document = {
     body:element(), documentElement:element(), getElementById:el,
     createElement:element, createTextNode:String, createDocumentFragment:element,
@@ -39,8 +40,10 @@ async function owner(mode = "off") {
   const mock = {mode, result:idle, choose:{...idle, running:true}};
   const core = {async invoke(cmd, {action}) {
     assert.equal(cmd, "manage");
+    if (action.op === "ready") return onReady ? onReady(listeners) : {view};
     calls.push(JSON.parse(JSON.stringify(action)));
     switch (action.op) {
+      case "release": return {released:false};
       case "start": return {root:"synthetic", port:1, version:"test"};
       case "profiles": return {profiles:[{entry:"dsh", host:"dsh", recall:"ok",
         writer:mock.mode === "off" ? "off" : "ok", capture:mock.mode, pending:0, ready:0}]};
@@ -57,24 +60,133 @@ async function owner(mode = "off") {
   const listeners = new Map();
   const event = {listen(name, handle) { listeners.set(name, handle); }};
   const timers = new Set();
+  const timeouts = new Map();
   const ctx = vm.createContext({
     document, window:{__TAURI__:{core, event}}, navigator:{}, TextEncoder, URL,
     setInterval() { const timer = {}; timers.add(timer); return timer; },
-    clearInterval(timer) { timers.delete(timer); }
+    clearInterval(timer) { timers.delete(timer); },
+    setTimeout(callback, delay) { timeouts.set(callback, delay); return callback; },
+    clearTimeout(callback) { timeouts.delete(callback); }
   });
   const run = source => vm.runInContext(source, ctx);
   for (const name of ["models.js", "review.js", "desktop.js"]) run(read(name));
   await settled();
-  run('page("agents")');
-  await settled();
   const select = name => el("host-list").children.find(button => button.value === name).click();
-  select("dsh");
+  if (!onReady) {
+    run('page("agents")');
+    await settled();
+    select("dsh");
+  }
   const consent = () => {
     el("capture-consent").checked = true;
     el("capture-consent").onchange();
   };
-  return {calls, mock, el, run, select, consent, listeners, timers};
+  return {calls, mock, el, run, select, consent, listeners, timers, timeouts};
 }
+
+test("a lost readiness response leaves the editor inert and retries the private view before editing", async () => {
+  let attempts = 0;
+  const {el, run, calls} = await owner("off", null, () => {
+    if (!attempts++) throw "response_lost";
+    return {view:{page:"write", selected:"dsh", theme:"light", filter:"pending", privacy:"private", notes:[]}};
+  });
+  assert.ok(el("write").inert && el("rail").inert);
+  assert.equal(el("failure").hidden, false);
+  assert.equal(calls.length, 0);
+  await el("retry").click();
+  assert.equal(attempts, 2);
+  assert.deepEqual(calls, [{op:"start"}, {op:"capture_status"}]);
+  assert.equal(el("write").inert, false);
+  assert.equal(run("mode()"), "private");
+});
+
+test("a later activation wins over the earlier hidden state in the ready response", async () => {
+  const {timers, timeouts} = await owner("off", null, listeners => {
+    listeners.get("tray-state")({payload:false});
+    return {hidden:true, ticket:42};
+  });
+  assert.equal(timers.size, 1);
+  assert.equal(timeouts.size, 0);
+});
+
+test("a temporary busy state delays idle release without starting a polling loop", async () => {
+  const {run, listeners, timeouts, calls} = await owner();
+  listeners.get("tray-state")({payload:true});
+  listeners.get("tray-idle")({payload:5});
+  const first = timeouts.keys().next().value;
+  timeouts.delete(first);
+  run("checking = true");
+  await first();
+  assert.equal(timeouts.size, 0);
+  assert.equal(calls.some(call => call.op === "release"), false);
+  run("checking = false; afterWork()");
+  assert.equal(timeouts.size, 1);
+  await timeouts.keys().next().value();
+  assert.equal(calls.at(-1).op, "release");
+  assert.equal(calls.at(-1).ticket, 5);
+});
+
+test("only a still hidden, idle owner offers a small view snapshot after the grace period", async () => {
+  const {calls, el, run, listeners, timeouts} = await owner();
+  const hide = ticket => {
+    listeners.get("tray-state")({payload:true});
+    listeners.get("tray-idle")({payload:ticket});
+  };
+  const wake = () => listeners.get("tray-state")({payload:false});
+  run('page("write")');
+  el("compose").elements.privacy.value = "private";
+  run('recordSessionNote({id:"receipt-id"}, "private")');
+  hide(2);
+  assert.equal(timeouts.size, 1);
+  const late = timeouts.keys().next().value;
+  wake();
+  assert.equal(timeouts.size, 0);
+  await late();
+  await settled();
+  assert.equal(calls.some(r => r.op === "release"), false);
+  hide(3);
+  const [[fire, delay]] = timeouts;
+  assert.equal(delay, 15000);
+  await fire();
+  const actual = calls.at(-1);
+  assert.equal(actual.op, "release");
+  assert.equal(actual.ticket, 3);
+  assert.deepEqual(actual.view, {page:"write", theme:"dark", selected:"dsh",
+    privacy:"private", filter:"pending", notes:[{id:"receipt-id", privacy:"private", at:actual.view.notes[0].at}]});
+  assert.equal(run("document.body.inert"), false);
+  const restored = await owner("off", actual.view);
+  assert.equal(restored.el("compose").elements.privacy.value, "private");
+  assert.equal(restored.run("sessionNotes[0].id"), "receipt-id");
+});
+
+test("edits, composition, pending work, unconfirmed choices and searches all retain the window", async () => {
+  const {run, el, listeners} = await owner();
+  assert.equal(run("snapshot()"), null);
+  listeners.get("tray-state")({payload:true});
+  assert.ok(run("snapshot()"));
+  for (const name of ["composing", "busy", "checking", "quitPending", "resumePending"]) {
+    run(name + " = true");
+    assert.equal(run("snapshot()"), null, name);
+    run(name + " = false");
+  }
+  run('pending = {text:"test"}');
+  assert.equal(run("snapshot()"), null);
+  run("pending = null");
+  for (const id of ["text", "review-search"]) {
+    el(id).value = " ";
+    assert.equal(run("snapshot()"), null);
+    el(id).value = "";
+  }
+  el("discard").open = true;
+  assert.equal(run("snapshot()"), null);
+  el("discard").open = false;
+  el("pair").elements.capture.value = "private";
+  assert.equal(run("snapshot()"), null);
+  el("pair").elements.capture.value = "off";
+  assert.ok(run("snapshot()"));
+  el("model-form").oninput({target:el("model-name")});
+  assert.equal(run("snapshot()"), null);
+});
 
 test("a fresh owner and a reconnected owner only inspect an existing follower", async () => {
   const {calls, mock, el, run} = await owner("normal");

@@ -2,8 +2,10 @@
 
 mod capture;
 mod core;
+mod owner;
 
 use crate::core::{Core, Failure, viewer_url};
+use owner::{Effect, Owner};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -40,6 +42,11 @@ enum Theme {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 enum Action {
+    Ready {},
+    Release {
+        ticket: u32,
+        view: owner::View,
+    },
     Start,
     Ping,
     Viewer {
@@ -203,20 +210,109 @@ fn set_tray_state(window: &WebviewWindow, hidden: bool) {
     let _ = window.emit_to("main", "tray-state", hidden);
 }
 
-fn show_main(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        set_tray_state(&window, false);
-        let _ = window.unminimize();
+fn create_main(app: &AppHandle) -> tauri::Result<()> {
+    let placement = app
+        .state::<Owner>()
+        .lock()
+        .ok()
+        .and_then(|state| state.placement.clone());
+    let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("忆栖 · EverNook")
+        .inner_size(1000., 700.)
+        .min_inner_size(670., 530.)
+        .background_color(Color(20, 20, 20, 255))
+        .center()
+        .visible(placement.is_none())
+        .disable_drag_drop_handler()
+        .incognito(true)
+        .on_navigation(owner_page)
+        .on_new_window(|_, _| NewWindowResponse::Deny)
+        .build()?;
+    if let Some(placement) = placement {
+        placement.restore(&window);
+        // The window already owns the main label even if Windows refuses
+        // to show it now. A later tray activation can show it again.
         let _ = window.show();
         let _ = window.set_focus();
     }
+    Ok(())
+}
+
+fn transition(app: &AppHandle, change: impl FnOnce(&mut owner::Cycle) -> Effect) {
+    // Never hold the lifecycle lock across a native call or another IPC.
+    let effect = match app.state::<Owner>().lock() {
+        Ok(mut state) => change(&mut state),
+        Err(_) => return,
+    };
+    match effect {
+        Effect::None => {}
+        Effect::Exit => app.exit(0),
+        Effect::Create => {
+            // WebView2 creation from a synchronous event callback can deadlock.
+            let handle = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                if create_main(&handle).is_err() {
+                    transition(&handle, owner::Cycle::destroyed);
+                }
+            });
+        }
+        Effect::Show | Effect::AskQuit => {
+            if let Some(window) = app.get_webview_window("main") {
+                set_tray_state(&window, false);
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+                if effect == Effect::AskQuit {
+                    let _ = window.emit_to("main", "request-quit", ());
+                }
+            }
+        }
+    }
+}
+
+fn show_main(app: &AppHandle) {
+    transition(app, |state| state.activate(false));
 }
 
 fn request_quit(app: &AppHandle) {
-    // The draft lives only in the owner window. Ask it to finish any pending
-    // operation and confirm discarding text before requesting a programmatic exit.
-    show_main(app);
-    let _ = app.emit_to("main", "request-quit", ());
+    transition(app, |state| state.activate(true));
+}
+
+fn hide_main(window: &WebviewWindow) {
+    let placement = owner::Placement::capture(window);
+    if window.hide().is_err() {
+        return;
+    }
+    let ticket = window.state::<Owner>().lock().ok().and_then(|mut state| {
+        let id = state.hide()?;
+        state.placement = placement;
+        Some(id)
+    });
+    set_tray_state(window, true);
+    if cfg!(windows)
+        && let Some(id) = ticket
+    {
+        let _ = window.emit_to("main", "tray-idle", id);
+    }
+}
+
+fn release_main(window: &WebviewWindow, ticket: u32, view: owner::View) -> Result<Value, Failure> {
+    if !cfg!(windows) || window.is_visible().unwrap_or(true) {
+        return Ok(json!({"released":false}));
+    }
+    let admitted = window
+        .state::<Owner>()
+        .lock()
+        .map_err(|_| "invalid_request")?
+        .release(ticket, view);
+    if !admitted {
+        return Ok(json!({"released":false}));
+    }
+    if window.destroy().is_err() {
+        transition(window.app_handle(), owner::Cycle::destroy_failed);
+        return Ok(json!({"released":false}));
+    }
+    Ok(json!({"released":true}))
 }
 
 fn viewer(app: &AppHandle, url: Url, theme: Option<Theme>) -> Result<(), Failure> {
@@ -353,9 +449,26 @@ async fn manage(window: WebviewWindow, action: Action) -> Result<Value, Failure>
         return Err("forbidden");
     }
     let app = window.app_handle().clone();
-    if matches!(action, Action::Quit) {
-        app.exit(0);
-        return Ok(json!({}));
+    match action {
+        Action::Ready {} => {
+            let state = app.state::<Owner>();
+            let state = state.lock().map_err(|_| "invalid_request")?;
+            let (view, ticket) = state.ready()?;
+            return Ok(
+                json!({"view":view,"hidden":ticket.is_some(),"ticket":ticket.filter(|_| cfg!(windows))}),
+            );
+        }
+        Action::Start => app
+            .state::<Owner>()
+            .lock()
+            .map_err(|_| "invalid_request")?
+            .attach()?,
+        Action::Release { ticket, view } => return release_main(&window, ticket, view),
+        Action::Quit => {
+            app.exit(0);
+            return Ok(json!({}));
+        }
+        _ => {}
     }
     tauri::async_runtime::spawn_blocking(move || execute(&app, action))
         .await
@@ -368,6 +481,7 @@ fn main() {
             show_main(app)
         }))
         .manage(Service::default())
+        .manage(Owner::default())
         .invoke_handler(tauri::generate_handler![manage])
         .setup(|app| {
             let show = MenuItem::with_id(app, "show", "打开忆栖", true, None::<&str>)?;
@@ -396,37 +510,37 @@ fn main() {
                     }
                 })
                 .build(app)?;
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                .title("忆栖 · EverNook")
-                .inner_size(1000., 700.)
-                .min_inner_size(670., 530.)
-                .background_color(Color(20, 20, 20, 255))
-                .center()
-                .disable_drag_drop_handler()
-                .incognito(true)
-                .on_navigation(owner_page)
-                .on_new_window(|_, _| NewWindowResponse::Deny)
-                .build()?;
+            create_main(app.handle())?;
             Ok(())
         })
         .on_window_event(|window, event| {
             if window.label() == "main"
                 && let WindowEvent::CloseRequested { api, .. } = event
-                && window.hide().is_ok()
             {
                 api.prevent_close();
                 if let Some(main) = window.get_webview_window("main") {
-                    set_tray_state(&main, true);
+                    hide_main(&main);
                 }
             }
         })
         .build(tauri::generate_context!())
         .expect("EverNook desktop failed to start");
     app.run(|handle, event| match event {
+        // Tauri has removed the old label from the window manager by now.
+        RunEvent::WindowEvent {
+            label,
+            event: WindowEvent::Destroyed,
+            ..
+        } if label == "main" => {
+            transition(handle, owner::Cycle::destroyed);
+        }
         RunEvent::ExitRequested {
             api, code: None, ..
-        } if handle.get_webview_window("main").is_some() => {
+        } => {
+            // Destroying the last WebView also requests an exit with no code.
+            // The main process still owns the tray, service and capture pipe.
             api.prevent_exit();
+            #[cfg(not(windows))]
             request_quit(handle);
         }
         RunEvent::Exit => {
