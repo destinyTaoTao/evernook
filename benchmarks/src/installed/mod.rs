@@ -2,6 +2,7 @@
 //! host configuration may cross the boundary. Never open the database here.
 
 mod child;
+mod hosts;
 mod http;
 mod mcp;
 
@@ -95,7 +96,11 @@ impl Sandbox<'_> {
                 .starts_with(self.root.canonicalize()?),
             "unexpected_profile",
         )?;
-        Ok(serde_json::from_slice(&fs::read(config)?)?)
+        if file == "config.toml" {
+            toml::from_str(&fs::read_to_string(config)?).map_err(|_| "invalid_codex_toml".into())
+        } else {
+            Ok(serde_json::from_slice(&fs::read(config)?)?)
+        }
     }
 
     fn one(&self, args: &[&str]) -> Result<Value> {
@@ -161,19 +166,7 @@ pub fn check_bundle(core: &Path) -> Result<()> {
 
     let generated = sandbox.profile(&desktop, "generic", "off", "mcp.json")?;
     let config = &generated["mcpServers"]["evernook"];
-    same(&reader, &config["command"])?;
-    let args = &config["args"];
-    ensure(
-        args.as_array().is_some_and(|v| v.len() == 7)
-            && args[0] == "mcp"
-            && args[1] == "--compact"
-            && args[2] == "--matched-profiles"
-            && args[3] == "--port"
-            && text(&args[4])?.parse::<u16>() == Ok(port)
-            && args[5] == "--token-file",
-        "invalid_mcp_configuration",
-    )?;
-    same(&sandbox.root.join("agent-generic/recall.token"), &args[6])?;
+    sandbox.check_reader(&reader, config, "generic", port)?;
     let writer = sandbox.profile(&desktop, "claude", "normal", "settings.json")?;
     let hooks = &writer["hooks"];
     sandbox.hook(hooks, "UserPromptSubmit", "one", QUESTION, false)?;
@@ -258,7 +251,7 @@ pub fn check_bundle(core: &Path) -> Result<()> {
         ensure(mcp.absent(hidden, true)?, "hidden_after_restart")?;
     }
     mcp.close()?;
-    next.close(None)?;
+    sandbox.cross_host(next, &reader, port)?;
     changed.closed(port)?;
     Ok(())
 }

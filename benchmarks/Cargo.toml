@@ -19,6 +19,7 @@ sha2 = "0.10"
 # Preserve recorded process durations when auditing a failed turn.
 serde_json = { version = "1", features = ["float_roundtrip"] }
 tempfile = "3"
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus"] }
