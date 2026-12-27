@@ -41,8 +41,9 @@ fn undecided() -> Regex {
         patterns.push(format!(r#"{head}[_ -]?{tail}[\s"']*"#));
     }
     patterns.extend([
-        format!(r"\b{}",prefixes("bearer")), r"\bbearer\s*".into(),
-        r"\b(?:s|sk|sk-[A-Za-z0-9_-]{0,11}|g|gh|gh[pousr]|gh[pousr]_[A-Za-z0-9]{0,11}|A|AK|AKI|AKIA[A-Z0-9]{0,15})".into(),
+        format!(r"{CREDENTIAL_EDGE}{}", prefixes("bearer")),
+        format!(r"{CREDENTIAL_EDGE}bearer\s*"),
+        [CREDENTIAL_EDGE, r"(?:s|sk|sk-[A-Za-z0-9_-]{0,11}|g|gh|gh[pousr]|gh[pousr]_[A-Za-z0-9]{0,11}|A|AK|AKI|AKIA[A-Z0-9]{0,15})"].concat(),
         prefixes("-----BEGIN "),r"-----BEGIN [A-Z]*".into(),r"-----BEGIN [A-Z]+ ".into(),
         format!(r"-----BEGIN (?:[A-Z]+ )?{}",prefixes("PRIVATE KEY-----")),
         r"[a-z][a-z0-9+.-]{0,31}(?::/?|://[^\s/@:]*(?::[^\s/@]*)?)?".into()
