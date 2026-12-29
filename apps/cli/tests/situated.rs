@@ -12,6 +12,7 @@ use std::{
 // reviewed profile: the named object is missing from the quote itself.
 enum Expected {
     Source(&'static str),
+    Meeting(Option<&'static str>),
     ProfileOnly(&'static str, &'static str),
     Empty,
 }
@@ -213,6 +214,22 @@ fn probe(book: &Ledger, cases: &[(&str, Expected)]) -> Result<()> {
             .collect::<Vec<_>>();
         let ok = match *expected {
             Source(text) => originals == [text],
+            Expected::Meeting(Some(text)) => {
+                originals == [text]
+                    && body["memories"][0]["text"] == text
+                    && body["memories"][0]["possible_destination"] == true
+                    && rendered.contains("possible_destination")
+                    && body["fact_keys"].as_array().is_some_and(|keys| {
+                        keys.len() == 1
+                            && evernook_memory::fact_key(&body["memories"][0])
+                                .is_some_and(|key| keys[0] == key)
+                    })
+            }
+            Expected::Meeting(None) => {
+                originals.is_empty()
+                    && body["memories"][0].is_null()
+                    && body["fact_keys"][0].is_null()
+            }
             ProfileOnly(summary, withheld) => {
                 originals.is_empty()
                     && body["user"][0]["text"] == summary
@@ -230,6 +247,27 @@ fn probe(book: &Ledger, cases: &[(&str, Expected)]) -> Result<()> {
         "wrong source for probe indices {missed:?}"
     );
     Ok(())
+}
+
+#[test]
+fn a_traveller_can_check_the_only_confirmed_meeting_but_not_guess_a_new_route() -> Result<()> {
+    use Expected::Meeting;
+    const PLAN: &str = "今天碰头地点定在科技馆入口。";
+    let dir = tempfile::tempdir()?;
+    let book = Ledger::create(dir.path().join("ledger"))?;
+    let writer = book.pair("seed", &["capture"])?;
+    approve(&book, &writer, "fact", PLAN, PLAN)?;
+    probe(
+        &book,
+        &[
+            ("我已经出站了，接下来朝哪边走？", Meeting(Some(PLAN))),
+            ("我下地铁了，下一步往哪走？", Meeting(Some(PLAN))),
+            ("我刚下车，应该朝哪个方向走呢？", Meeting(Some(PLAN))),
+            ("替我写一句问路的话。", Meeting(None)),
+            ("我到站了，现在去旅馆怎么走？", Meeting(None)),
+            ("大家到了吗？", Meeting(None)),
+        ],
+    )
 }
 
 // Reserved for a separate run once the matching rules had been frozen.

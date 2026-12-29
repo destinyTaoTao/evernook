@@ -1,5 +1,5 @@
 //! A fallback for implicit requests with no lexical evidence. A cue may
-//! select one approved citation. It never changes FTS or resolves a fact.
+//! select one approved citation or point at a visible, confirmed meeting.
 use super::{Originals, Source};
 use crate::{
     citations::available,
@@ -26,6 +26,7 @@ enum Cue<'a> {
         named: Option<&'a str>,
     },
     Agenda,
+    Arrival,
 }
 
 const ASK: &str = r"请|麻烦|劳驾|帮我|帮忙|替我|带我|陪我|咱们|咱俩|和我|我们|一起";
@@ -39,6 +40,7 @@ const RUN: &str = r"(?:走|练|过|试)(?:一遍|一次|一下|一轮)|练练";
 const TALK: &str = r"上台|登台|开讲|发言|讲话|演讲|致辞";
 const SPECIFIC: &str = r"试讲|演示|汇报|路演|宣讲|答辩";
 const INTERVIEW: &str = r"面试|面谈|应聘";
+const MEETING: &str = "集合 碰头 会合 汇合 见面";
 
 fn overlapping(a: &str, b: &str) -> bool {
     !han_bigrams(a, false).is_disjoint(&han_bigrams(b, false))
@@ -51,6 +53,12 @@ impl<'a> Cue<'a> {
         }
         // Match the complete request. Unexplained qualifiers, a different
         // subject, a negation or a second task should not trigger a link.
+        if re!(r"(?x) ^(?:我|我们|咱们)(?:已经|刚刚?|刚才)?(?:下了?(?:地铁|公交车?|火车|车)|到站|出了?站)了?
+            [,。\x20]*(?:然后|下一步|接下来|现在)?(?:我|我们)?(?:应该|该|要|得)?
+            (?:(?:往|朝|向)哪(?:里|儿|边|个方向)?(?:去|走)|去(?:哪里|哪儿)(?:集合|碰头|会合))
+            (?:啊|呢)?[?。]?$").is_match(query) {
+            return Some(Self::Arrival);
+        }
         if re!(TODAY).is_match(query) && re!(TASK).is_match(query) && re!(LIST).is_match(query) {
             let agenda = re!(&format!(
                 r"^(?:{TODAY}|{TASK}|{LIST}|{ASK}|{FILLER}|需要|还有|看看|列出|事情|事项|[要做办有得该把列事项件])+$"
@@ -94,7 +102,7 @@ impl<'a> Cue<'a> {
                     && re!(PRACTICE).is_match(body)
                     && named.is_none_or(|name| body.contains(name))
             }
-            Self::Agenda => false,
+            Self::Agenda | Self::Arrival => false,
         }
     }
 
@@ -107,6 +115,9 @@ impl<'a> Cue<'a> {
         }
         if matches!(self, Self::Agenda) {
             return reminder(scope);
+        }
+        if matches!(self, Self::Arrival) {
+            return meeting(scope);
         }
         let mut matches = items
             .iter()
@@ -132,6 +143,17 @@ impl<'a> Cue<'a> {
         }
         let text = normalize(&source.body);
         let cue = match self {
+            Self::Arrival => {
+                let fact = normalize(&record.body);
+                let Some(place) = destination(&fact) else {
+                    return Ok(false);
+                };
+                if destination(&text) != Some(place) {
+                    return Ok(false);
+                }
+                // In a different session a detour may omit the subject.
+                format!("{MEETING} {place} 改去 改到 改在 改为 改成 改约 换到 取消 解散")
+            }
             Self::Practice { family, .. } => {
                 // A task label alone is not an instruction. Require the
                 // activity first, then one short directive with no change
@@ -181,6 +203,50 @@ impl<'a> Cue<'a> {
         };
         Ok(!followup(scope, source, &cue)?)
     }
+}
+
+// A bare arrival does not name an event. Count competing current plans
+// before checking their wording, rather than picking the latest fact.
+fn meeting(scope: &Scope<'_>) -> Result<Option<Record>> {
+    // An update may say only "改去北门". Earlier words can identify a
+    // competing slot but only current facts may supply the destination.
+    // Pending proposals have no FTS row; check their own text too.
+    let sql = format!(
+        "{}, meetings AS (SELECT m.slot FROM memory_search s CROSS JOIN memories m
+            ON s.id=m.id WHERE memory_search MATCH ?4 AND ({}))
+        SELECT * FROM classified WHERE status IN ('current','pending') AND
+            ((kind IN ('fact','active','episode')
+               AND (instr(body,'集合') OR instr(body,'碰头') OR instr(body,'会合')
+                    OR instr(body,'汇合') OR instr(body,'见面')))
+             OR (kind='fact' AND slot IN meetings)) LIMIT 2",
+        projection(scope.db)?,
+        crate::search::alias_filter()
+    );
+    let mut stmt = scope.db.prepare_cached(&sql)?;
+    let mut rows = stmt.query((
+        scope.ceiling,
+        scope.at,
+        scope.exclude,
+        query_expression(MEETING, false),
+    ))?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let plan = Record::from_row(row)?;
+    Ok((plan.kind == "fact" && plan.state == "active" && rows.next()?.is_none()).then_some(plan))
+}
+
+fn destination(text: &str) -> Option<&str> {
+    let clause = re!(r"(?x) ^(?:安排(?:刚刚?|又)?(?:变|改|调整)了,)?
+        (?:(?:今天|今日|这次)(?:的)?)?(?:(?:我们|大家|咱们)的?)?
+        (?:集合|见面|碰头|会合|汇合)(?:地点|位置|点|处)?
+        (?:现在|目前|刚刚?)?(?:改为|改到|改在|换到|定在|在|是|为)
+        (?P<place>[\p{Han}0-9]{1,5}(?:入口|出口|广场|大厅|门|站|桥|亭|楼|馆|厅))[。.]?$");
+    let place = clause.captures(text)?.name("place")?.as_str();
+    let uncertain = re!(r"(?x) [或和与及至到往非不没再否别待家周的]
+        | 取消|原来|可能|备选|附近|还是|改[在到为]|[昨明后]天|星期|礼拜|上午|下午|晚上
+        | 门.+门$|广场.+广场$");
+    (!uncertain.is_match(place)).then_some(place)
 }
 
 // The approved plan must name the same activity and express a pending
@@ -351,7 +417,6 @@ impl Originals<'_> {
         if source.role != "user"
             || source.occurred.as_str() > scope.at
             || r.end != source.body.chars().count()
-            || available(scope, &r.id, &[])?.is_some()
             || !source_span(&source.body, 0, r.end, true).is_ok_and(|t| t == source.body)
             || !prior_codes(&normalize(&source.body)).is_empty()
             || !cue.supported(scope, packet, &row, &source)?
@@ -359,15 +424,32 @@ impl Originals<'_> {
             return Ok(());
         }
         let total = self.access.budget.min(size(packet) + 1024);
-        add(
-            packet,
-            "evidence",
-            source.item(false),
-            total,
-            total,
-            true,
-            1,
-        );
+        // A revision may confirm the new place while the wording of its
+        // original is ineligible for automatic disclosure. Keep that boundary.
+        let quotable = available(scope, &r.id, &[])?.is_none();
+        let arrival = matches!(cue, Cue::Arrival);
+        if arrival {
+            let mut item = row.item(scope.db)?;
+            item["possible_destination"] = Value::Bool(true);
+            if !add(packet, "memories", item, total, total, true, 1) {
+                return Ok(());
+            }
+        }
+        if quotable
+            && !add(
+                packet,
+                "evidence",
+                source.item(false),
+                total,
+                total,
+                true,
+                1,
+            )
+            && arrival
+        {
+            // Never spend a tight budget on just half of a suggested pair.
+            packet["memories"].as_array_mut().unwrap().pop();
+        }
         Ok(())
     }
 }

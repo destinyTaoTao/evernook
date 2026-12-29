@@ -66,6 +66,9 @@ pub fn compact_context(bundle: &Value) -> Value {
                 }
                 if let Some(key) = fact_key(row) {
                     item["fact_key"] = json!(key);
+                    if row["possible_destination"] == true {
+                        item["possible_destination"] = Value::Bool(true);
+                    }
                 }
                 if row["action"] != "assert" && row["action"].is_string() {
                     item["action"] = row["action"].clone();
@@ -193,6 +196,9 @@ impl<'a> Markdown<'a> {
 
 fn memory_line(row: &Value, prefix: &str, text: &str) -> String {
     let mut out = prefix.to_owned();
+    if row["possible_destination"] == true {
+        out.push_str(" · 可能的目的地，本次行程和路线尚未确认");
+    }
     if let Some(action) = row["action"]
         .as_str()
         .filter(|s| !s.is_empty() && *s != "assert")
