@@ -196,6 +196,10 @@ impl Session<'_> {
             }
             "read_fact" => {
                 let (rendered, truncated) = render_fact_markdown(&bundle, budget);
+                if truncated && args["previous_for"].is_string() {
+                    let (notice, _) = render_fact_markdown(&json!({"truncated":true}), budget);
+                    return Ok(tool_result(notice, None));
+                }
                 let receipt = if self.matched && !truncated {
                     history(args, &bundle)
                 } else {
@@ -254,6 +258,16 @@ impl Session<'_> {
         }
         if !keys.is_empty() {
             reply["fact_keys"] = json!(keys);
+        }
+        if general
+            && self.matched
+            && reply["truncated"] != true
+            && let [slot] = keys.as_slice()
+            && let Some(check) = evernook_memory::previous_request(query, &bundle)
+            && check["slot"] == *slot
+        {
+            reply["previous_check"] =
+                json!({"slot":slot,"query":query,"include_quotes":check["include_quotes"]});
         }
         if general
             && self.matched

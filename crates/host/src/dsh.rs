@@ -47,7 +47,71 @@ pub fn turn_prompt(safe_question: &str, memory: &Value) -> String {
         selected["evidence"] = json!([]);
     }
     let payload = json!({"current_question":safe_question,"memory":compact_context(&selected)});
-    format!("{INSTRUCTIONS}\n{payload}")
+    let history = if memory["memories"].as_array().is_some_and(|rows| {
+        rows.iter()
+            .any(|v| v["check_previous"] == true || v["historical"] == true)
+    }) {
+        " For this prior plan, a fact marked historical is the earlier arrangement. A fact marked check_previous is the current version and cannot establish the earlier one."
+    } else {
+        ""
+    };
+    format!("{INSTRUCTIONS}{history}\n{payload}")
+}
+
+/// Follow one explicit question, using only the public recall and version
+/// read contracts. The second read can revoke the entire first snapshot.
+fn with_previous(
+    question: &str,
+    context: Value,
+    exclude: Option<&str>,
+    read: impl FnOnce(&Value) -> Result<Value>,
+) -> Result<Value> {
+    let Some(mut args) = evernook_memory::previous_request(question, &context) else {
+        return Ok(context);
+    };
+    if let Some(id) = exclude {
+        args["exclude_evidence"] = json!(id);
+    }
+    let mut reply = read(&args)?;
+    let fact = reply["fact"].take();
+    if reply["truncated"] != false
+        || fact["historical"] != true
+        || evernook_memory::fact_key(&fact).is_none()
+        || fact["fact_key"] == args["slot"]
+        || !fact["text"].is_string()
+    {
+        return Ok(json!({}));
+    }
+    let current = context["memories"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|item| item["fact_key"] == args["slot"]))
+        .ok_or("invalid_response")?;
+    // No unrelated sources from the earlier snapshot. Only the current
+    // anchor and the historical value were revalidated together.
+    let mut result = json!({"memories":[current, fact],"evidence":[]});
+    if args["include_quotes"] == true {
+        let Some([quote]) = reply["quotes"].as_array().map(Vec::as_slice) else {
+            return Ok(json!({}));
+        };
+        let Some([source]) = fact["sources"].as_array().map(Vec::as_slice) else {
+            return Ok(json!({}));
+        };
+        if quote["role"] != "user"
+            || !quote["text"].is_string()
+            || !quote["id"].is_string()
+            || ["id", "start", "end"].iter().any(|k| quote[k] != source[k])
+        {
+            return Ok(json!({}));
+        }
+        result["evidence"]
+            .as_array_mut()
+            .ok_or("invalid_response")?
+            .push(quote.clone());
+    }
+    if serde_json::to_vec(&result)?.len() > 8192 {
+        return Ok(json!({}));
+    }
+    Ok(result)
 }
 
 pub fn run_turn(
@@ -87,10 +151,13 @@ pub fn run_turn(
         return Ok(json!({"user_id":user_id,"assistant_id":id,"text":text,"replayed":true}));
     }
     let memory = if recall {
-        client.call(
+        let packet = client.call(
             "context",
             &json!({"query":safe,"budget":8192,"egress":true,"exclude_evidence":user_id}),
-        )?
+        )?;
+        with_previous(&safe, packet, Some(user_id), |args| {
+            client.call("read_fact", args)
+        })?
     } else {
         json!({})
     };

@@ -31,9 +31,9 @@ fn tools() -> Value {
             json!({"budget":budget(4096)}), &[]),
         tool("read_topic","列出当前主题条目。传入条目 ID 可单独核对该记忆的引文；事实键可用于 read_fact。",
             json!({"topic":{"type":"string","examples":TOPICS},"budget":budget(8192),"memory_id":maybe}), &["topic"]),
-        tool("read_fact","读事实键或已知槽。追问改安排以前的值用 previous=true。valid_at 是生效时间，known_at 是获知截止时间。需要核对当时原话时用 include_quotes=true，读取所选版本直接引用的原句和来源位置。",
+        tool("read_fact","读事实键或已知槽。追问改安排以前的值用 previous=true。召回标记 check_previous 时，slot 用该现版键，previous_for 原样传入用户追问，只在明确要原话时附引文。valid_at 是生效时间，known_at 是获知截止时间。需要核对当时原话时用 include_quotes=true，读取所选版本直接引用的原句和来源位置。",
             json!({"slot":{"type":"string"},"valid_at":maybe,"known_at":maybe,"budget":budget(8192),
-                "previous":{"type":"boolean","default":false},"include_quotes":{"type":"boolean","default":false}}), &["slot"])
+                "previous":{"type":"boolean","default":false},"previous_for":maybe,"include_quotes":{"type":"boolean","default":false}}), &["slot"])
     ]})
 }
 
@@ -62,6 +62,7 @@ impl Session<'_> {
                 "valid_at",
                 "known_at",
                 "previous",
+                "previous_for",
                 "include_quotes",
                 "budget",
             ],

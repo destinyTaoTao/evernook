@@ -142,7 +142,75 @@ fn different_objects_and_activities_stay_separate() -> Result<()> {
     )
 }
 
-fn probe(book: &Ledger, cases: &[(&str, Expected)]) -> Result<()> {
+#[test]
+fn previous_meeting_binds_the_visible_recall_to_a_guarded_mcp_read() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let book = Ledger::create(tmp.path().join("test"))?;
+    let seed = book.pair("setup", &["capture"])?;
+    let mut key = None;
+    let mut calls = Vec::new();
+    for (idx, quote) in ["今天的集合地点在红楼。", "今天的集合地点改为玉石桥。"]
+        .iter()
+        .enumerate()
+    {
+        let source = book.capture(
+            &seed,
+            &json!({"role":"user","session":"setup","source":format!("row{idx}"),"text":quote}),
+        )?;
+        let mut plan = json!({"kind":"fact","slot":"planned","text":quote,"review_required":true,
+          "refs":[{"id":source["id"],"start":0,"end":quote.chars().count(),"quote":quote}]});
+        if let Some(before) = key {
+            plan["target"] = json!(before);
+            plan["action"] = json!("change");
+        }
+        let id = book.write(|db| propose(db, &plan))?;
+        owner(&book, "owner_decide", &json!({"id":id,"accept":true}))?;
+        key = Some(id);
+    }
+    let slot = format!("fact:{}", key.unwrap());
+    for quote in [false, true] {
+        let query = if quote {
+            "原来的集合点在哪里？请附上原句。"
+        } else {
+            "改计划之前，大家本来要去哪里？"
+        };
+        calls.push(json!({"name":"recall","arguments":{"query":query}}));
+        calls.push(json!({"name":"read_fact","arguments":{"slot":slot,"previous":true,"previous_for":query,"include_quotes":quote}}));
+    }
+    calls.push(json!({"name":"read_fact","arguments":{"slot":slot,"previous":true,"previous_for":"现在去哪里？"}}));
+    let rows = call_mcp(&book, &calls)?;
+    for (i, pair) in rows[1..5].as_chunks::<2>().0.iter().enumerate() {
+        let recall = &pair[0]["result"];
+        let previous = &pair[1]["result"];
+        assert_eq!(recall["isError"], false);
+        assert!(!recall.to_string().contains("红楼"));
+        let receipt = &recall["structuredContent"];
+        assert_eq!(receipt["fact_keys"], json!([slot]));
+        assert_eq!(receipt["memories"][0]["check_previous"], true);
+        assert_eq!(
+            receipt["previous_check"],
+            json!({"slot":slot,"query":calls[i*2]["arguments"]["query"],"include_quotes":i==1})
+        );
+        assert_eq!(previous["isError"], false);
+        assert!(
+            previous["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("变更前的安排")
+        );
+        assert!(
+            previous["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("红楼")
+        );
+        assert_eq!(previous["structuredContent"]["history"].is_object(), i == 1);
+    }
+    assert!(!rows[5].to_string().contains("红楼"));
+    Ok(())
+}
+
+fn call_mcp(book: &Ledger, calls: &[Value]) -> Result<Vec<Value>> {
     let file = book.root.join("reader");
     write_private(&file, book.pair("reader", &["recall"])?.as_bytes())?;
     let backend = book.clone();
@@ -174,12 +242,11 @@ fn probe(book: &Ledger, cases: &[(&str, Expected)]) -> Result<()> {
         input,
         r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
     )?;
-    for (i, (query, _)) in cases.iter().enumerate() {
+    for (i, params) in calls.iter().enumerate() {
         writeln!(
             input,
             "{}",
-            json!({"jsonrpc":"2.0","id":i+2,"method":"tools/call",
-           "params":{"name":"recall","arguments":{"query":query,"budget":8192}}})
+            json!({"jsonrpc":"2.0","id":i+2,"method":"tools/call","params":params})
         )?;
     }
     // Drain stdout concurrently even if either pipe only holds a few rows.
@@ -193,8 +260,17 @@ fn probe(book: &Ledger, cases: &[(&str, Expected)]) -> Result<()> {
         .lines()
         .map(serde_json::from_str::<Value>)
         .collect::<serde_json::Result<Vec<_>>>()?;
-    assert_eq!(rows.len(), cases.len() + 1);
+    assert_eq!(rows.len(), calls.len() + 1);
     assert_eq!(rows[0]["result"]["protocolVersion"], "2025-06-18");
+    Ok(rows)
+}
+
+fn probe(book: &Ledger, cases: &[(&str, Expected)]) -> Result<()> {
+    let calls = cases
+        .iter()
+        .map(|(query, _)| json!({"name":"recall","arguments":{"query":query,"budget":8192}}))
+        .collect::<Vec<_>>();
+    let rows = call_mcp(book, &calls)?;
     let mut missed = Vec::new();
     for (i, ((_, expected), reply)) in cases.iter().zip(&rows[1..]).enumerate() {
         assert_eq!(reply["id"], i + 2);

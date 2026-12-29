@@ -76,6 +76,346 @@ fn arrival_recovers_a_single_reviewed_meeting_place_and_its_visible_source() {
     assert!(direct["memories"][0].get("possible_destination").is_none());
 }
 
+fn previous_key(f: &Fixture, query: &str) -> Option<String> {
+    let packet = arrival(f, json!({"query":query}));
+    assert!(!packet.to_string().contains("灯塔广场"));
+    if packet["truncated"] != false {
+        return None;
+    }
+    let rows = packet["memories"].as_array().unwrap();
+    let [row] = rows.as_slice() else { return None };
+    (row["check_previous"] == true).then(|| evernook_memory::fact_key(row).unwrap().to_owned())
+}
+
+const BEFORE: &str = "换地点前，大家原来要去哪儿？";
+const WAS: &str = "集合地点在灯塔广场。";
+const WAS_QUOTE: &str = "集合地点原定在灯塔广场。";
+const NOW: &str = "集合地点改到银杏桥。";
+
+fn revised(f: &Fixture) -> String {
+    save(f, "fact", WAS, WAS_QUOTE, json!({}), json!({"slot":"hike"}));
+    let first = f.recall("read_fact", json!({"slot":"hike"})).unwrap()["fact"]["id"].clone();
+    f.adopt(
+        "fact",
+        "hike",
+        NOW,
+        json!({"target":first,"action":"change"}),
+    )
+}
+
+fn previous(f: &Fixture, key: &str, query: &str, quotes: bool) -> Value {
+    f.recall(
+        "read_fact",
+        json!({"slot":key,"previous":true,"previous_for":query,
+        "include_quotes":quotes,"egress":true}),
+    )
+    .unwrap()
+}
+
+#[test]
+fn history_gives_a_current_key_first_and_requires_a_separate_authorized_read() {
+    let f = Fixture::create();
+    let key = format!("fact:{}", revised(&f));
+    for query in [
+        BEFORE,
+        "改计划以前，我们原本要去哪里？",
+        "原来的集合地点是哪儿？",
+        "上一次改动前我们在哪儿碰头？",
+        "我们换地方前约在哪碰头？",
+    ] {
+        assert_eq!(
+            previous_key(&f, query).as_deref(),
+            Some(key.as_str()),
+            "{query}"
+        );
+        let item = previous(&f, &key, query, false);
+        assert_eq!(item["fact"]["text"], WAS);
+        assert_ne!(item["fact"]["fact_key"], key);
+        assert!(item.get("quotes").is_none());
+    }
+    let quoted = "原来的集合地点是哪里？请附上原话。";
+    assert_eq!(previous_key(&f, quoted), Some(key.clone()));
+    assert_eq!(
+        previous(&f, &key, quoted, true)["quotes"][0]["text"],
+        WAS_QUOTE
+    );
+    assert!(previous(&f, &key, BEFORE, true)["fact"].is_null());
+    let full = previous(&f, &key, quoted, true);
+    let exact = serde_json::to_vec(&full).unwrap().len();
+    for budget in [512, exact - 1, exact] {
+        let limited=f.recall("read_fact",json!({"slot":key,"previous":true,"previous_for":quoted,"include_quotes":true,"budget":budget})).unwrap();
+        assert!(serde_json::to_vec(&limited).unwrap().len() <= budget);
+        if budget < exact {
+            assert_eq!(limited["truncated"], true);
+            assert!(limited["fact"].is_null() && limited["quotes"] == json!([]));
+        } else {
+            assert_eq!(limited, full);
+        }
+    }
+    assert_eq!(
+        evernook_memory::rpc(
+            &f.ledger,
+            &f.writer,
+            "read_fact",
+            &json!({"slot":key,"previous":true,"previous_for":BEFORE})
+        )
+        .unwrap_err()
+        .0,
+        "permission_denied"
+    );
+    for query in [
+        "集合地点现在在哪？",
+        "不要查以前的集合地点。",
+        "原来的集合地点在哪里，现在呢？",
+        "原来的集合地点在哪里？再发消息给我。",
+        "改计划以前，他们要去哪里？",
+        "以前要去哪里？",
+        "替我写一句“原来的集合点是哪儿？”",
+        "改时间前我们几点碰头？",
+    ] {
+        assert!(previous_key(&f, query).is_none(), "{query}");
+        assert!(
+            previous(&f, &key, query, false)["fact"].is_null(),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn history_rechecks_current_identity_and_distinguishes_original_from_previous() {
+    let f = Fixture::create();
+    let id = revised(&f);
+    let stale = previous_key(&f, BEFORE).unwrap();
+    let third = "集合地点改为枫林亭。";
+    let next = f.adopt(
+        "fact",
+        "hike",
+        third,
+        json!({"target":id,"action":"change"}),
+    );
+    let latest = format!("fact:{next}");
+    assert!(previous(&f, &stale, BEFORE, false)["fact"].is_null());
+    assert!(previous(&f, &latest, BEFORE, false)["fact"].is_null());
+    let prior = "上一次改动前我们在哪里集合？";
+    assert_eq!(previous_key(&f, prior).unwrap(), latest);
+    assert_eq!(previous(&f, &latest, prior, false)["fact"]["text"], NOW);
+    let limited = f.recall(
+        "read_fact",
+        json!({"slot":latest,"previous":true,
+        "previous_for":prior,"valid_at":"2099-01-01T00:00:00Z"}),
+    );
+    assert_eq!(limited.unwrap_err().0, "invalid_arguments");
+    f.draft(
+        "fact",
+        "hike",
+        "暂定西馆。",
+        json!({"target":next,"action":"change","review_required":true}),
+    )
+    .unwrap();
+    assert!(previous_key(&f, prior).is_none());
+    assert!(previous(&f, &latest, prior, false)["fact"].is_null());
+}
+
+#[test]
+fn history_rejects_revocations_competing_and_unavailable_sources() {
+    for reason in [
+        "competing",
+        "withdrawn",
+        "private",
+        "wrong",
+        "correction",
+        "canceled",
+        "mixed",
+    ] {
+        let f = Fixture::create();
+        let source = save(
+            &f,
+            "fact",
+            WAS,
+            if reason == "wrong" {
+                "集合地点在海边亭。"
+            } else {
+                WAS_QUOTE
+            },
+            json!({}),
+            json!({"slot":"hike"}),
+        );
+        let old = f.recall("read_fact", json!({"slot":"hike"})).unwrap()["fact"]["id"].clone();
+        let key = f.adopt(
+            "fact",
+            "hike",
+            NOW,
+            json!({"target":old,
+          "action":if reason=="correction" {"correct"}else{"change"}}),
+        );
+        match reason {
+            "competing" => {
+                f.adopt("fact", "theatre", "见面地点在剧院南门。", json!({}));
+            }
+            "withdrawn" => {
+                f.ledger.hide(source.as_str().unwrap(), false).unwrap();
+            }
+            "private" => {
+                f.adopt(
+                    "fact",
+                    "hike",
+                    "集合地点改为长廊西门。",
+                    json!({"target":key,"action":"change","privacy":1}),
+                );
+            }
+            "canceled" => {
+                f.capture("取消这次活动。");
+            }
+            "mixed" => {
+                f.adopt("fact", "dinner", "餐馆原来的集合地点已经关闭。", json!({}));
+            }
+            _ => {}
+        }
+        let id = format!("fact:{key}");
+        if !matches!(reason, "wrong" | "withdrawn" | "private") {
+            assert!(previous_key(&f, BEFORE).is_none(), "{reason}");
+        }
+        assert!(
+            previous(&f, &id, BEFORE, false)["fact"].is_null(),
+            "{reason}"
+        );
+    }
+}
+
+#[test]
+fn history_cannot_confuse_meeting_time_and_place_or_bypass_the_visible_key() {
+    let f = Fixture::create();
+    let old = f.adopt("fact", "event", "碰头时间是上午十点。", json!({}));
+    let now = f.adopt(
+        "fact",
+        "event",
+        "碰头时间改为下午三点。",
+        json!({"target":old,"action":"change"}),
+    );
+    let query = "改时间前我们几点碰头？";
+    let key = previous_key(&f, query).unwrap();
+    assert_eq!(key, format!("fact:{now}"));
+    assert!(previous_key(&f, BEFORE).is_none());
+    assert_eq!(
+        previous(&f, &key, query, false)["fact"]["text"],
+        "碰头时间是上午十点。"
+    );
+    let mut context = arrival(&f, json!({"query":query}));
+    assert!(evernook_memory::previous_request(query, &context).is_some());
+    assert!(evernook_memory::previous_request("现在几点集合？", &context).is_none());
+    assert!(evernook_memory::previous_request(BEFORE, &context).is_none());
+    context["truncated"] = json!(true);
+    assert!(evernook_memory::previous_request(query, &context).is_none());
+    context["truncated"] = json!(false);
+    let other = context["memories"][0].clone();
+    context["memories"].as_array_mut().unwrap().push(other);
+    assert!(evernook_memory::previous_request(query, &context).is_none());
+    let compact = evernook_memory::compact_context(&arrival(&f, json!({"query":query})));
+    assert_eq!(compact["memories"][0]["check_previous"], true);
+}
+
+#[test]
+fn history_a_previous_event_is_not_the_previous_version() {
+    let f = Fixture::create();
+    let key = format!("fact:{}", revised(&f));
+    for query in ["上一次在哪里集合？", "之前我们在哪碰头？", "之前在哪碰头？"]
+    {
+        assert!(previous_key(&f, query).is_none(), "{query}");
+        assert!(
+            previous(&f, &key, query, false)["fact"].is_null(),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn history_a_current_time_cannot_be_supported_by_an_original_plan() {
+    let f = Fixture::create();
+    let first = f.adopt("fact", "time", "碰头时间是上午十点。", json!({}));
+    save(
+        &f,
+        "fact",
+        "碰头时间改为下午四点。",
+        "碰头时间原定在下午四点。",
+        json!({}),
+        json!({"action":"change","slot":"time","target":first}),
+    );
+    assert!(previous_key(&f, "改时间前我们几点碰头？").is_none());
+}
+
+#[test]
+fn history_declines_a_subsequent_numeric_reschedule_in_a_different_thread() {
+    let f = Fixture::create();
+    let first = f.adopt("fact", "time", "碰头时间是上午十点。", json!({}));
+    f.adopt(
+        "fact",
+        "time",
+        "碰头时间改为15:30。",
+        json!({"action":"change","target":first}),
+    );
+    let query = "改时间前我们几点碰头？";
+    let key = previous_key(&f, query).unwrap();
+    f.ledger.capture(&f.writer,&json!({"session":"separate","source":id(),"role":"user","text":"15:30不行了，推迟到16:00。"})).unwrap();
+    assert!(previous_key(&f, query).is_none());
+    assert!(previous(&f, &key, query, false)["fact"].is_null());
+}
+
+#[test]
+fn history_same_thread_questions_do_not_cancel_a_plan_but_an_answer_can_change_it() {
+    let f = Fixture::create();
+    let key = format!("fact:{}", revised(&f));
+    for query in ["集合地点现在是哪个门？", "原来的集合点在哪里？"] {
+        f.capture(query);
+        assert_eq!(previous_key(&f, BEFORE), Some(key.clone()));
+        assert_eq!(previous(&f, &key, BEFORE, false)["fact"]["text"], WAS);
+    }
+    f.capture("那就直接去老地方。");
+    assert!(previous_key(&f, BEFORE).is_none());
+}
+
+#[test]
+fn history_relative_day_in_the_earlier_quote_cannot_name_a_different_event() {
+    let f = Fixture::create();
+    let first = "今天的集合地点在星河桥。";
+    save(
+        &f,
+        "fact",
+        first,
+        first,
+        json!({"occurred_at":"2024-05-03T08:46:00+08:00"}),
+        json!({"slot":"day"}),
+    );
+    let prior = f.recall("read_fact", json!({"slot":"day"})).unwrap()["fact"]["id"].clone();
+    let key = f.adopt(
+        "fact",
+        "day",
+        NOW,
+        json!({"target":prior,"action":"change"}),
+    );
+    assert!(previous(&f, &format!("fact:{key}"), BEFORE, false)["fact"].is_null());
+}
+
+#[test]
+fn history_uses_a_corrected_first_value_and_never_the_replaced_error() {
+    let f = Fixture::create();
+    let error = f.adopt("fact", "walk", "集合地点在绿雨桥。", json!({}));
+    let fixed = f.adopt(
+        "fact",
+        "walk",
+        "集合地点在墨溪亭。",
+        json!({"target":error,"action":"correct"}),
+    );
+    let next = f.adopt(
+        "fact",
+        "walk",
+        NOW,
+        json!({"target":fixed,"action":"change"}),
+    );
+    let result = previous(&f, &format!("fact:{next}"), BEFORE, false);
+    assert!(!result.to_string().contains("绿雨桥"));
+    assert_eq!(result["fact"]["text"], "集合地点在墨溪亭。");
+}
+
 fn arrival(f: &Fixture, options: Value) -> Value {
     let mut request = json!({"query":ARRIVED, "budget":4096, "egress":true});
     request

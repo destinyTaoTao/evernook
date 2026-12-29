@@ -70,6 +70,10 @@ function historyRequest(text) {
   const request = text
     .replace(/(?:不需要|不必|不用|不要|无需|别|勿|不)\s*(?:提供|附带|附上|返回|引用|显示|包含|给出|给我|看|带)?\s*(?:原话|原句|原文|引文)/gu, "")
     .replace(/(?:原话|原句|原文|引文)\s*(?:就|也)?(?:不需要|不必|不用|不要|无需)|include_quotes\s*=\s*false/giu, "");
+  // A natural question about an earlier meeting needs the typed,
+  // question-bound receipt below, even if it also says “查上一版”.
+  if (/集合|会合|见面|汇合|碰头|安排|计划|地点|地方|位置/u.test(request)
+    && /哪|几[点时]/u.test(request) && !/事实键|\bread_fact\b|追溯/iu.test(request)) return;
   const history = historyMarker.exec(request);
   if (!history || !/事实键|\bread_fact\b|追溯|(?:查|读|找).*?(?:上一版|旧版本)/iu.test(request)) return;
   if (additionalRequest.test(request)
@@ -814,6 +818,7 @@ export function apply(ctx) {
     restrict(agent, {
       ...request(turn, browsing, multiple), history, numberEvidence, independentDesign: design,
       current: direct && !multiple && currentLookup(text),
+      exactQuestion: direct && !multiple && !clarification && !destination ? text : undefined,
       clarification, unsavedPrior, destination, seenUser: true, messageId: message.id,
     });
   });
@@ -823,7 +828,8 @@ export function apply(ctx) {
     if (!permissions(state).includes(name)) return denied;
     if (name === fact && (!state.keys.has(args?.slot) || (state.batch && !state.batch.keys.has(args.slot)))) return denied;
     if (hostHistory(state) && (callId !== state.hostCall || !toolSet || toolSet !== state.hostTools
-      || args.previous !== true || args.include_quotes !== state.history.quotes)) return denied;
+      || args.previous !== true || args.include_quotes !== state.history.quotes
+      || args.previous_for !== state.history.previousFor)) return denied;
     // Include Python's strip() whitespace so blank queries cannot list a topic's contents.
     if (name === recall && (typeof args?.query !== "string"
       || !/[^\s\p{White_Space}\u001c-\u001f]/u.test(args.query) || state.empty.has(queryId(args)))) return denied;
@@ -873,6 +879,17 @@ export function apply(ctx) {
         if (typeof key === "string" && factKey.test(key)) state.keys.add(key);
       }
     }
+    // Only the original user question may activate the server's narrow
+    // meeting check. A tool's reformulation is not a grant to read history.
+    const check = receipt.previous_check;
+    if (name === recall && check && state.exactQuestion && !state.current
+      && !priorHistory && !hadOtherResult && !previousSize && !state.batch && !state.pending.size
+      && !args.deep && args.topic == null && !receipt.truncated && !receipt.empty_reason
+      && Array.isArray(receipt.fact_keys) && receipt.fact_keys.length === 1 && state.keys.has(check.slot)
+      && state.exactQuestion === args.query && check.query === args.query
+      && check.include_quotes === /原话|原句|原文/u.test(state.exactQuestion)) {
+      state.history = { question: state.exactQuestion, previousFor: state.exactQuestion, quotes: check.include_quotes };
+    }
     if (name === recall && empty) {
       state.empty.add(queryId(args));
       // Scoped shallow search can still be deepened. Browsing can move to another topic.
@@ -907,6 +924,7 @@ export function apply(ctx) {
     state.history.started = true;
     const id = "evernook-history-" + randomUUID();
     const args = { slot: [...state.keys][0], previous: true, include_quotes: state.history.quotes };
+    if (state.history.previousFor) args.previous_for = state.history.previousFor;
     state.hostCall = id;
     restrict(agent, state);
     try {

@@ -240,6 +240,9 @@ impl<'a> Request<'a> {
             originals.situated(scope, &mut bundle)?;
         }
         originals.filter(scope, &mut bundle)?;
+        if self.access.egress && !self.deep {
+            originals.history_hint(scope, &mut bundle)?;
+        }
         // Navigation never steals space from current facts or their sources.
         bundle["topic_index"] = json!([]);
         if size(&bundle) >= self.access.budget {

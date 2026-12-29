@@ -630,3 +630,44 @@ for (const [item, prompt] of [
   const answer = output.find(frame => frame.type === "block-end").block.text;
   for (const part of fallback) assert(answer.includes(part), prompt + " " + answer);
 }
+
+// Natural phrasings can only use a server-confirmed current-key check.
+// Never upgrade a rewritten model query, truncated list, or second request.
+const beforeChange = "改计划以前，我们原本要去哪里？";
+const meetingLookup = (query, patch = {}, extra = {}) => {
+  const exec = { agent, name: recall, arguments: { query, ...extra }, token: Symbol() };
+  assert.equal(guard(exec), undefined);
+  const fields = { fact_keys: [key], previous_check: { slot: key, query, include_quotes: false }, ...patch };
+  handlers.get("tools/result")(exec, { isError: false, value: { structuredContent: fields } });
+};
+for (const [question, query, fields, args] of [
+  ["集合地点改了，现在去哪？", beforeChange],
+  [beforeChange, "改地点前我们在哪里见面？"],
+  [beforeChange, beforeChange, { truncated: true }],
+  [beforeChange, beforeChange, { fact_keys: [key, oldKey] }],
+  [beforeChange, beforeChange, { previous_check: { slot: oldKey, query: beforeChange, include_quotes: false } }],
+  [beforeChange, beforeChange, { previous_check: { slot: key, query: beforeChange, include_quotes: true } }],
+  [beforeChange, beforeChange, {}, { deep: true }],
+  [beforeChange, beforeChange, {}, { topic: "共同经历" }],
+]) {
+  begin(question);
+  meetingLookup(query, fields, args);
+  assert.equal(await step(), decision);
+}
+const ambiguousLookup = "帮我查一下上一版的集合点在哪里？";
+begin(ambiguousLookup);
+receipt({ fact_keys: [key] });
+assert.equal(await step(), decision);
+const beforeCount = calls.length;
+begin(beforeChange);
+meetingLookup(beforeChange);
+assert.deepEqual(allowed, []);
+assert.equal((await step()).messages.at(-1).source.kind, "evernook-history");
+assert.deepEqual(calls.at(-1), { slot: key, previous: true, previous_for: beforeChange, include_quotes: false });
+assert.equal(await step(), decision);
+const withQuote = "原来的集合地点在哪儿？请附上原话。";
+begin(withQuote);
+meetingLookup(withQuote, { previous_check: { slot: key, query: withQuote, include_quotes: true } });
+await step();
+assert.deepEqual(calls.at(-1), { slot: key, previous: true, previous_for: withQuote, include_quotes: true });
+assert.equal(calls.length, beforeCount + 2);

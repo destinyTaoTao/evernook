@@ -51,6 +51,7 @@ mod matching;
 mod merge;
 mod notes;
 mod originals;
+pub use originals::history::previous_request;
 mod packet;
 mod projection;
 mod proposal;

@@ -33,11 +33,11 @@ EverNook 0.6 在本机 `127.0.0.1` 提供服务。Codex、Claude Code、OpenCode
 
 开发者可运行 `cargo run --locked -p evernook-benchmarks --bin evernook-installed -- <主程序绝对路径>`。它在临时目录通过三个自动生成的配置启动独立读取进程，验证交叉召回、私密隔离和重启重投。全程使用合成内容与本机回环，不会读取个人配置或验证宿主模型是否主动选用工具。
 
-### 从 0.6.0 原位升级 dsh 配对
+### 从 0.6.0 或 0.6.1 原位升级 dsh 配对
 
-仍在使用同一账本、程序路径和端口时，普通 MCP 的入口与凭据可以沿用。0.6.1 更新了专用 dsh 守卫。旧守卫保存在账本的配对目录里，重装程序不会替换它。即使只使用普通补丁，重新生成配置时也可能因这个文件不同而提示 `agent_profile_conflict`。
+仍在使用同一账本、程序路径和端口时，普通 MCP 的入口与凭据可以沿用。0.6.2 更新了专用 dsh 守卫。旧守卫保存在账本的配对目录里，重装程序不会替换它。即使只使用普通补丁，重新生成配置时也可能因这个文件不同而提示 `agent_profile_conflict`。
 
-1. 先退出使用该配对的 dsh 会话。核对配对路径、入口名及端口。只处理生成的 `dsh_trial_guard.mjs`。用 `Get-FileHash -Algorithm SHA256` 或 `shasum -a 256` 核对原文件。0.6.0 原版的 LF 摘要为 `be5f05f15f08d5c13d1181828bdd84d0afcd32e7e9db216b23a13e6e9564d8bd`，CRLF 摘要为 `ba264764c19d4dbf885308f9bf13e870d5bfd4ccb4120336cead73859c17c5ba`。若不同，保留文件并先核对自定义修改。
+1. 先退出使用该配对的 dsh 会话。核对配对路径、入口名及端口。只处理生成的 `dsh_trial_guard.mjs`。用 `Get-FileHash -Algorithm SHA256` 或 `shasum -a 256` 核对原文件。0.6.1 原版的 LF 摘要为 `5be4ab6bb25407f14307b4878064a42313ff47c502fd92547d5a52f6076a4418`，CRLF 摘要为 `dc4108d247bdc049f990edf57ad160b594e3bf29d581d8d80f9de114e1c88c38`。0.6.0 原版的 LF 摘要为 `be5f05f15f08d5c13d1181828bdd84d0afcd32e7e9db216b23a13e6e9564d8bd`，CRLF 摘要为 `ba264764c19d4dbf885308f9bf13e870d5bfd4ccb4120336cead73859c17c5ba`。若不同，保留文件并先核对自定义修改。
 2. 确认是未定制的旧文件后，将它在原目录改为未占用的备份名。不要动 `*.token`、配对配置或发件箱。用原路径的新版核心再次执行 `connect`，沿用原入口名与端口，省略 `--capture` 以保留授权。桌面默认入口的示例为 `& $en connect $memoryRoot dsh --port 18765`。
 3. 核对生成的守卫和原来的权限，运行 `agent-status`，新建会话实际查询。若配置生成失败且没有新文件，将备份恢复原名。其他配对冲突需先核对对应配置，避免覆盖手改内容。
 
@@ -168,9 +168,13 @@ MCP 使用标准输入输出，每行一条 JSON-RPC 消息。工具只读，强
 | `recall` | 必填 `query`。可选 `topic`、`deep`、`format`、`budget`。`format` 可用 `json`（默认）或 `markdown` | 16,384 |
 | `memory_map` | 可选 `budget`，用于浏览允许查看的主题及摘录 | 4,096 |
 | `read_topic` | 必填 `topic`。可选 `memory_id`、`budget`。指定条目可按当前权限核对引文 | 8,192 |
-| `read_fact` | 必填 `slot`。可选 `valid_at`、`known_at`、`previous`、`include_quotes`、`budget` | 8,192 |
+| `read_fact` | 必填 `slot`。可选 `valid_at`、`known_at`、`previous`、`previous_for`、`include_quotes`、`budget` | 8,192 |
 
 `budget` 为 512 到 65,536 的整数，按服务端完整记忆包的 UTF-8 字节数计算。带 `topic` 的 `recall` 只返回该主题的当前匹配项，`deep=true` 可查关联原话。追查改动前的原句时，将获准的事实键原样传给 `read_fact`，设置 `previous=true` 和 `include_quotes=true`。Markdown 引文行标注角色、发生时间、来源 ID 和起止字符，换行等不可见字符按 JSON 字符串转义。
+
+当用户明确追问变更前的集合安排，例如「换地点前我们在哪儿碰头？」时，`recall` 可在唯一的现版事实上标记 `check_previous=true`。这条事实只说明现在的安排。用该键调用 `read_fact` 时，传 `previous=true` 和 `previous_for` 原问题，只有用户明确要求核对原句才用 `include_quotes=true`。绑定问题的读取只适用于普通外发、完整事实键和当前时间，不与 `valid_at`、`known_at` 混用。自动追溯是有限的中文短句能力，遇到多个安排、待审变化、多次调整后追问最初值、暂缺依据等情况应澄清。省略 `previous_for` 时保留按键或槽的原有显式读取语义。
+
+`dsh-turn` 开启召回时会在本轮追问上最多补读一次。两次结果合并仍须满足 8,192 字节，模型输入用 `historical=true` 标记上一版。已保存的答复继续直接重放。普通 MCP 由客户端决定是否调用工具。专用 dsh 守卫还要求紧凑匹配模式的 `previous_check` 回执、唯一展示键、查询与本轮用户原文完全相同、无并行或截断，才会自动代查。模型重写的问题不会触发这一自动动作。
 
 普通 `rpc context` 和默认 `mcp` 的 JSON 召回保留完整回执 ID 和原文跨度。单轮 `dsh-turn` 和 `mcp --compact` 给模型的投影省略空层，使用轮内来源编号，保留继续查询所需的事实键。`connect` 自动生成的配置同时启用 `--compact` 和 `--matched-profiles`。
 
@@ -310,7 +314,7 @@ Rust 宿主用 `evernook_host::Client::new(port, token)?` 建立客户端，调�
 | context | query，可选 topic、budget、deep、egress、remote_embedding、exclude_evidence、matched_profiles | recall |
 | memory_map | 可选 budget、egress。返回当前可见主题、数量、更新时间和摘录 | recall |
 | read_topic | topic，可选 budget、egress。列表最多返回 50 条当前记忆。带 memory_id 时按该主题的当前可见版本返回 quotes（来源 id、角色、时间、起止字符、引文）。条目失效或不可读返回空列表 | recall |
-| read_fact | slot，可用 fact_key 或已知槽。可选 valid_at、known_at、previous、include_quotes、budget、egress | recall |
+| read_fact | slot，可用 fact_key 或已知槽。可选 valid_at、known_at、previous、previous_for、include_quotes、budget、egress。单轮宿主可用 exclude_evidence 排除与追问完全相同的用户发言 | recall |
 | status | 无，返回近期任务状态与计数 | 独立 confirm 或 private_confirm |
 | evidence | evidence | recall。本地读取 Private 需要 private |
 | fact | slot，可选 valid_at、known_at | recall。本机读取 Private 需要 private |

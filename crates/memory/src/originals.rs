@@ -22,6 +22,7 @@ use rusqlite::{OptionalExtension, Row};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
+pub(crate) mod history;
 mod situated;
 
 struct Source {

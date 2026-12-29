@@ -7,7 +7,7 @@ use crate::{
     packet::{add, size},
     prior_codes,
     projection::projection,
-    record::{Record, by_id, exists, spans},
+    record::{Record, by_id, spans},
     source_span,
     visibility::Scope,
 };
@@ -151,8 +151,7 @@ impl<'a> Cue<'a> {
                 if destination(&text) != Some(place) {
                     return Ok(false);
                 }
-                // In a different session a detour may omit the subject.
-                format!("{MEETING} {place} 改去 改到 改在 改为 改成 改约 换到 取消 解散")
+                return Ok(!meeting_followup(scope, source, place)?);
             }
             Self::Practice { family, .. } => {
                 // A task label alone is not an instruction. Require the
@@ -201,13 +200,13 @@ impl<'a> Cue<'a> {
                 format!("{} {task}", &pause["action"])
             }
         };
-        Ok(!followup(scope, source, &cue)?)
+        Ok(!followup(scope, source, &cue, None)?)
     }
 }
 
 // A bare arrival does not name an event. Count competing current plans
 // before checking their wording, rather than picking the latest fact.
-fn meeting(scope: &Scope<'_>) -> Result<Option<Record>> {
+pub(super) fn meeting(scope: &Scope<'_>) -> Result<Option<Record>> {
     // An update may say only "改去北门". Earlier words can identify a
     // competing slot but only current facts may supply the destination.
     // Pending proposals have no FTS row; check their own text too.
@@ -236,7 +235,7 @@ fn meeting(scope: &Scope<'_>) -> Result<Option<Record>> {
     Ok((plan.kind == "fact" && plan.state == "active" && rows.next()?.is_none()).then_some(plan))
 }
 
-fn destination(text: &str) -> Option<&str> {
+pub(super) fn destination(text: &str) -> Option<&str> {
     let clause = re!(r"(?x) ^(?:安排(?:刚刚?|又)?(?:变|改|调整)了,)?
         (?:(?:今天|今日|这次)(?:的)?)?(?:(?:我们|大家|咱们)的?)?
         (?:集合|见面|碰头|会合|汇合)(?:地点|位置|点|处)?
@@ -278,36 +277,54 @@ fn instruction(text: &str) -> bool {
 
 // Look up only literal pairs from the cited activity or paused errand.
 // A newer instruction may name just the action, even in a different session.
-fn followup(scope: &Scope<'_>, source: &Source, cue: &str) -> Result<bool> {
+pub(super) fn meeting_followup(scope: &Scope<'_>, source: &Source, value: &str) -> Result<bool> {
+    // A detour or a reschedule may omit the subject across sessions.
+    let cue = format!(
+        "{MEETING} {value} 改去 改到 改在 改为 改成 改约 换到 取消 解散 改期 推迟 延后 提前"
+    );
+    followup(scope, source, &cue, Some(value))
+}
+
+fn followup(scope: &Scope<'_>, source: &Source, cue: &str, plan: Option<&str>) -> Result<bool> {
     let pairs = han_bigrams(cue, false);
     if pairs.is_empty() || pairs.len() > 24 {
         return Ok(true);
     }
     let words = pairs.into_iter().collect::<Vec<_>>().join(" ");
-    if exists(
-        scope.db,
-        "SELECT 1 FROM original_search s CROSS JOIN evidence e ON s.id=e.id
+    let mut expression = query_expression(&words, false);
+    if let Some(value) = plan.filter(|s| s.contains(|c: char| c.is_ascii_digit())) {
+        expression.push_str(&format!(" OR ({})", query_expression(value, true)));
+    }
+    let lookup = |s: &str| plan.is_some() && super::history::lookup(s);
+    let mut matched = scope.db.prepare_cached(
+        "SELECT CASE WHEN length(e.body)<=160 THEN e.body END
+        FROM original_search s CROSS JOIN evidence e ON s.id=e.id
         WHERE original_search MATCH ?1 AND e.role='user' AND e.hidden=0 AND e.privacy<=?2
-        AND e.id IS NOT ?3 AND e.id<>?4 AND e.occurred>=?5",
-        (
-            query_expression(&words, false),
-            scope.ceiling,
-            scope.exclude,
-            &source.id,
-            &source.occurred,
-        ),
-    )? {
-        return Ok(true);
+        AND e.id IS NOT ?3 AND e.id<>?4 AND e.occurred>=?5 LIMIT 9",
+    )?;
+    let mut hits = matched.query((
+        expression,
+        scope.ceiling,
+        scope.exclude,
+        &source.id,
+        &source.occurred,
+    ))?;
+    let mut checked = 0;
+    while let Some(row) = hits.next()? {
+        checked += 1;
+        if checked > 8 || !row.get::<_, Option<String>>(0)?.is_some_and(|s| lookup(&s)) {
+            return Ok(true);
+        }
     }
     // An update in the same thread can refer to the previous instruction
     // without naming its subject. Review as a separate episode does not
     // clear that ambiguity. Limit inspection to eight short, authorized
     // turns. A longer or unresolved tail is grounds to abstain.
     let sql = format!(
-        "{} SELECT CASE WHEN length(e.body)<=160 AND EXISTS(
+        "{} SELECT CASE WHEN length(e.body)<=160 THEN e.body END, EXISTS(
              SELECT 1 FROM refs r CROSS JOIN classified m ON m.id=r.memory
              WHERE r.evidence=e.id AND m.state='active' AND m.approval IS NOT NULL)
-           THEN e.body END FROM evidence e
+           FROM evidence e
          WHERE e.entry=?4 AND e.session=?5 AND e.branch=?6
          AND e.role='user' AND e.hidden=0 AND e.privacy<=?1 AND e.id IS NOT ?3
          AND e.id<>?7 AND e.occurred>=?8
@@ -330,10 +347,10 @@ fn followup(scope: &Scope<'_>, source: &Source, cue: &str) -> Result<bool> {
         let Some(row) = rows.next()? else {
             return Ok(false);
         };
-        if row
-            .get::<_, Option<String>>(0)?
-            .is_none_or(|body| change.is_match(&body))
-        {
+        let Some(body) = row.get::<_, Option<String>>(0)? else {
+            return Ok(true);
+        };
+        if !lookup(&body) && (!row.get::<_, bool>(1)? || change.is_match(&body)) {
             return Ok(true);
         }
     }
@@ -360,7 +377,7 @@ fn reminder(scope: &Scope<'_>) -> Result<Option<Record>> {
     Ok(rows.next()?.is_none().then_some(candidate))
 }
 
-fn same_day(scope: &Scope<'_>, source: &Source) -> Result<bool> {
+pub(super) fn same_day(scope: &Scope<'_>, source: &Source) -> Result<bool> {
     // Use the original offset if recorded. For an untimed local utterance,
     // capture used the same instant for occurrence and recording.
     let stamp = scope
@@ -385,6 +402,29 @@ fn same_day(scope: &Scope<'_>, source: &Source) -> Result<bool> {
         })
 }
 
+pub(super) fn complete_source(scope: &Scope<'_>, row: &Record) -> Result<Option<Source>> {
+    if row.approval.is_none() {
+        return Ok(None);
+    }
+    let refs = spans(scope.db, &row.id)?;
+    let [r] = refs.as_slice() else {
+        return Ok(None);
+    };
+    if r.start != 0 || r.end > 160 {
+        return Ok(None);
+    }
+    let Some(source) = Source::by_id(scope, &r.id)? else {
+        return Ok(None);
+    };
+    // An excerpt could discard a negation or change the meaning.
+    Ok((source.role == "user"
+        && source.occurred.as_str() <= scope.at
+        && r.end == source.body.chars().count()
+        && source_span(&source.body, 0, r.end, true).is_ok_and(|t| t == source.body)
+        && prior_codes(&normalize(&source.body)).is_empty())
+    .then_some(source))
+}
+
 impl Originals<'_> {
     pub fn situated(&self, scope: &Scope<'_>, packet: &mut Value) -> Result<()> {
         if !self.access.egress
@@ -401,32 +441,16 @@ impl Originals<'_> {
         let Some(row) = cue.select(scope, packet)? else {
             return Ok(());
         };
-        if row.approval.is_none() {
-            return Ok(());
-        }
-        let refs = spans(scope.db, &row.id)?;
-        let [r] = refs.as_slice() else { return Ok(()) };
-        if r.start != 0 || r.end > 160 || self.skipped.contains(&r.id) {
-            return Ok(());
-        }
-        let Some(source) = Source::by_id(scope, &r.id)? else {
+        let Some(source) = complete_source(scope, &row)? else {
             return Ok(());
         };
-        // A complete user citation only. An excerpt could discard a negation
-        // or change the meaning of the sentence. Never restore a retired span.
-        if source.role != "user"
-            || source.occurred.as_str() > scope.at
-            || r.end != source.body.chars().count()
-            || !source_span(&source.body, 0, r.end, true).is_ok_and(|t| t == source.body)
-            || !prior_codes(&normalize(&source.body)).is_empty()
-            || !cue.supported(scope, packet, &row, &source)?
-        {
+        if self.skipped.contains(&source.id) || !cue.supported(scope, packet, &row, &source)? {
             return Ok(());
         }
         let total = self.access.budget.min(size(packet) + 1024);
         // A revision may confirm the new place while the wording of its
         // original is ineligible for automatic disclosure. Keep that boundary.
-        let quotable = available(scope, &r.id, &[])?.is_none();
+        let quotable = available(scope, &source.id, &[])?.is_none();
         let arrival = matches!(cue, Cue::Arrival);
         if arrival {
             let mut item = row.item(scope.db)?;

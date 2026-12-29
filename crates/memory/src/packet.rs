@@ -206,6 +206,8 @@ pub(crate) fn read_fact(db: &Connection, token: &str, data: &Value) -> Result<Va
             "valid_at",
             "known_at",
             "previous",
+            "previous_for",
+            "exclude_evidence",
             "include_quotes",
             "budget",
             "egress",
@@ -214,13 +216,34 @@ pub(crate) fn read_fact(db: &Connection, token: &str, data: &Value) -> Result<Va
     let access = Access::read(db, token, data, 8192)?;
     let mut slot = args::key(data, "slot")?.to_owned();
     let previous = args::boolean(data, "previous", false)?;
+    let query = args::optional(data, "previous_for")?;
+    let exclude = args::optional(data, "exclude_evidence")?;
+    if query.is_some()
+        && (!access.egress
+            || !previous
+            || !is_fact_key(&slot)
+            || !data["known_at"].is_null()
+            || !data["valid_at"].is_null())
+        || exclude.is_some() && query.is_none()
+    {
+        return Err("invalid_arguments".into());
+    }
     let quotes = args::boolean(data, "include_quotes", false)?;
     let mut result = json!({"fact":null,"truncated":false});
     if quotes {
         result["quotes"] = json!([]);
     }
     let (valid, known) = times(data)?;
-    let scope = Scope::new(db, &valid, access.tier, None);
+    let scope = Scope::new(db, &valid, access.tier, exclude);
+    if let Some(id) = exclude
+        && !crate::record::exists(
+            db,
+            "SELECT 1 FROM evidence WHERE id=?1 AND role='user' AND body=?2 AND hidden=0 AND privacy<=?3",
+            (id, query, access.tier),
+        )?
+    {
+        return Ok(result);
+    }
     if is_fact_key(&slot) {
         let Some(anchor) = scope
             .readable(&slot[5..])?
@@ -245,6 +268,18 @@ pub(crate) fn read_fact(db: &Connection, token: &str, data: &Value) -> Result<Va
         if matches!(prior.action.as_str(), "dispute" | "retract") {
             return Ok(result);
         }
+        if let Some(query) = query
+            && !crate::originals::history::allows(
+                &scope,
+                query,
+                args::string(data, "slot")?,
+                &row,
+                &prior,
+                quotes,
+            )?
+        {
+            return Ok(result);
+        }
         row = prior;
     }
     if quotes {
@@ -262,6 +297,20 @@ pub(crate) fn read_fact(db: &Connection, token: &str, data: &Value) -> Result<Va
         );
         result["fact"] = frame["items"][0].clone();
         result["truncated"] = frame["truncated"].take();
+    }
+    if query.is_some() {
+        if result["fact"].is_object() {
+            result["fact"]["historical"] = Value::Bool(true);
+        }
+        // A marked value and any requested quote are one answer. Avoid
+        // presenting a partial answer as a completed history check.
+        if result["truncated"] == true || size(&result) > access.budget {
+            result["truncated"] = Value::Bool(true);
+            result["fact"] = Value::Null;
+            if quotes {
+                result["quotes"] = json!([]);
+            }
+        }
     }
     Ok(result)
 }

@@ -20,6 +20,102 @@ fn current_only_excludes_superseded_plans_without_removing_their_history() {
 }
 
 #[test]
+fn previous_meeting_uses_the_question_once_and_replays_only_the_committed_answer() {
+    use std::sync::{Arc, atomic::AtomicUsize};
+    for (question, quotes, withdraw) in [
+        ("原来的集合地点是哪里？", false, false),
+        ("换地方前我们在哪儿见面？请引用原句。", true, false),
+        ("原来的集合地点是哪里？", false, true),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger = Ledger::create(tmp.path().join("book")).unwrap();
+        let token = ledger.pair("buffered", &["capture", "recall"]).unwrap();
+        let mut last = None;
+        for (id, summary, text) in [
+            ("old", "见面地点在风车广场。", "见面地点原定在风车广场。"),
+            ("new", "见面地点改到书画馆。", "见面地点现在改到书画馆。"),
+        ] {
+            let receipt = ledger
+                .capture(
+                    &token,
+                    &json!({"session":"setup","role":"user","text":text,"source":id}),
+                )
+                .unwrap();
+            let mut args = json!({"kind":"fact","slot":"outing","text":summary,"review_required":true,
+               "refs":[{"id":receipt["id"],"quote":text,"start":0,"end":text.chars().count()}]});
+            if last.is_some() {
+                args["target"] = json!(last);
+                args["action"] = json!("change");
+            }
+            let key = ledger
+                .write(|db| evernook_memory::propose(db, &args))
+                .unwrap();
+            evernook_memory::owner(&ledger, "owner_decide", &json!({"id":key,"accept":true}))
+                .unwrap();
+            last = Some(key);
+        }
+        let service = ledger.clone();
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = count.clone();
+        let server = serve(&ledger, 0, move |token, op, args| match op {
+            "session.end" => Ok(Value::Null),
+            "context" | "read_fact" => {
+                if op == "read_fact" {
+                    assert_eq!(args["previous_for"], question);
+                    assert_eq!(args["previous"], true);
+                    assert_eq!(args["include_quotes"], quotes);
+                    assert!(args["exclude_evidence"].is_string());
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    if withdraw {
+                        let source = service.rpc(
+                            token,
+                            "capture.receipt",
+                            &json!({"session":"setup","source":"new"}),
+                        )?;
+                        service.hide(source["id"].as_str().unwrap(), false)?;
+                    }
+                }
+                evernook_memory::rpc(&service, token, op, args)
+            }
+            _ => service.rpc(token, op, args),
+        })
+        .unwrap();
+        let client = Client::new(server.port(), &token).unwrap();
+        run_turn(
+            &client,
+            "q",
+            "1",
+            question,
+            |prompt| {
+                assert_eq!(prompt.matches(question).count(), 1);
+                let data: Value = serde_json::from_str(prompt.split_once('\n').unwrap().1).unwrap();
+                if withdraw {
+                    assert!(!prompt.contains("书画馆") && !prompt.contains("风车广场"));
+                    return Ok("需要核对。".into());
+                }
+                let rows = data["memory"]["memories"].as_array().unwrap();
+                assert!(
+                    rows.iter()
+                        .any(|v| v["text"] == "见面地点在风车广场。" && v["historical"] == true)
+                );
+                assert!(
+                    rows.iter()
+                        .any(|v| v["text"] == "见面地点改到书画馆。" && v["historical"] != true)
+                );
+                assert_eq!(prompt.contains("见面地点原定在风车广场。"), quotes);
+                Ok("当时是风车广场。".into())
+            },
+            true,
+            None,
+        )
+        .unwrap();
+        let replay = run_turn(&client, "q", "1", question, |_| panic!(), true, None).unwrap();
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
 fn question_is_excluded_on_retry_and_answer_is_never_repeated_after_commit() {
     let tmp = tempfile::tempdir().unwrap();
     let ledger = Ledger::create(tmp.path().join("root")).unwrap();

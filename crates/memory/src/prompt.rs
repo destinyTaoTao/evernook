@@ -66,8 +66,10 @@ pub fn compact_context(bundle: &Value) -> Value {
                 }
                 if let Some(key) = fact_key(row) {
                     item["fact_key"] = json!(key);
-                    if row["possible_destination"] == true {
-                        item["possible_destination"] = Value::Bool(true);
+                    for flag in ["possible_destination", "check_previous", "historical"] {
+                        if row[flag] == true {
+                            item[flag] = Value::Bool(true);
+                        }
                     }
                 }
                 if row["action"] != "assert" && row["action"].is_string() {
@@ -196,6 +198,12 @@ impl<'a> Markdown<'a> {
 
 fn memory_line(row: &Value, prefix: &str, text: &str) -> String {
     let mut out = prefix.to_owned();
+    if row["historical"] == true {
+        out.push_str(" · 变更前的安排");
+    }
+    if row["check_previous"] == true {
+        out.push_str(" · 这是现版，核对上一版请用 read_fact 并传 previous_for 原问题");
+    }
     if row["possible_destination"] == true {
         out.push_str(" · 可能的目的地，本次行程和路线尚未确认");
     }
