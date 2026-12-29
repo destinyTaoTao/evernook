@@ -475,9 +475,14 @@ const templates = listing.replace("resources", "resource_templates");
 const discovery = envelope(listing, templates);
 const lookupAgain = invoke(recall, "不可信查询").replace('name="slot"', 'name="query"');
 const mixedDiscovery = envelope(lookupAgain, listing);
+const scopedListing = invoke("mcp__evernook__list_mcp_resources", "evernook").replace('name="slot"', 'name="server"');
+const scopedDiscovery = envelope(scopedListing, lookupAgain);
 for (const frames of [
   original,
   responseFrames(["\n", mixedDiscovery]),
+  responseFrames(["\n\n", scopedDiscovery]),
+  responseFrames([envelope(invoke(fact, guessedKey), scopedListing.replace("resources", "resource_templates"))
+    .replaceAll("｜", "|")], false),
   responseFrames([envelope(templates, invoke(fact, guessedKey))], false),
   responseFrames(["\n\n", discovery]),
   responseFrames([envelope(templates, listing).replaceAll("｜", "|")], false),
@@ -502,6 +507,15 @@ for (const [label, frames, context, options] of [
   ["ordinary reply", responseFrames(["最初是九点开放。"]), trusted],
   ["missing context for resource pair", responseFrames([discovery])],
   ["missing context for mixed pair", responseFrames([mixedDiscovery])],
+  ["missing context for scoped pair", responseFrames([scopedDiscovery])],
+  ["other server argument", responseFrames([scopedDiscovery.replace(">evernook<", ">other<")]), trusted],
+  ["non-string server", responseFrames([scopedDiscovery.replace('string="true"', 'string="false"')]), trusted],
+  ["wrong argument", responseFrames([scopedDiscovery.replace('name="server"', 'name="cursor"')]), trusted],
+  ["unscoped mixed listing", responseFrames([scopedDiscovery.replace("mcp__evernook__", "")]), trusted],
+  ["extra discovery", responseFrames([envelope(scopedListing, lookupAgain, listing)]), trusted],
+  ["unrecognized peer", responseFrames([envelope(scopedListing, invoke("mcp__evernook__other", key))]), trusted],
+  ["scoped mixed example", responseFrames(["示例：", scopedDiscovery]), trusted],
+  ["cancelled scoped pair", responseFrames([scopedDiscovery]), trusted, { signal: aborted.signal }],
   ["other service", responseFrames([envelope(lookupAgain, listing.replace("evernook", "other"))]), trusted],
   ["unscoped discovery", responseFrames([envelope(lookupAgain, listing.replace("mcp__evernook__", ""))]), trusted],
   ["untrusted discovery argument", responseFrames([envelope(lookupAgain,

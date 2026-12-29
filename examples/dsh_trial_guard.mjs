@@ -149,12 +149,15 @@ function shortAnswer(lookup, item) {
 
   if (lookup.formatting.length > 1) return;
   const format = lookup.formatting[0];
+  let concise;
   if (format) {
     const only = /^只(?:给|报|回|说)(.+)$/u.exec(format)?.[1];
     if (only !== field && !(only && (label === only || location === only || (location && only === "地点")))
       && !unconfirmedFormat.test(format)) return;
+    if (label) concise = "identifier";
+    else if (only) concise = "place";
   }
-  return { answer: value, concise: Boolean(label && format) };
+  return { answer: value, concise };
 }
 
 function restatesIdentifier(text, [subject, field], value) {
@@ -409,11 +412,12 @@ function isCallText(text, { verified = false, memoryNamespace = false, empty = f
       const args = tag.slice(opening[0].length).trim();
       return !args || args === server;
     }
-    // In an authorized history reply a single, argument-free listing can
-    // accompany one known memory operation. Listing pairs were checked above.
+    // In an authorized history reply a scoped listing can accompany one
+    // known memory operation. Listing pairs were checked above.
     if (verified && names === memoryTools && calls.length === 2
       && /^mcp__evernook__list_mcp_resource(?:s|_templates)$/u.test(name)) {
-      return !tag.slice(opening[0].length).trim();
+      const args = tag.slice(opening[0].length).trim();
+      return !args || args === server;
     }
     if (!(single && verified) && !names.includes(name)
       && !(memoryNamespace && /^mcp__evernook__[A-Za-z0-9_-]+$/u.test(name))) return false;
@@ -998,8 +1002,9 @@ export function apply(ctx) {
           && hasCurrentReply(options.messages, state.messageId, state.current.question, currentReply);
         const { answer, concise } = currentReply;
         if (current()) return filterAnswer(next(), current, text => {
-          if (isCallText(text, { memoryNamespace: true })
-            || (concise && restatesIdentifier(text, state.current.parts, answer))) return answer;
+          if (isCallText(text, { memoryNamespace: true })) return answer;
+          if (concise === "identifier" && restatesIdentifier(text, state.current.parts, answer)) return answer;
+          if (concise === "place" && /^在 *(.+?)。?$/u.exec(text.trim())?.[1] === answer) return answer;
         }, !concise);
       }
       if (state.stopped && !state.otherResult && !state.keys.size) {

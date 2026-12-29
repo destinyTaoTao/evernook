@@ -363,6 +363,27 @@ for (const [question, text, kind, value] of positiveCases) {
   assert.deepEqual(await runStream(response(["已有正常答复。"]), options), response(["已有正常答复。"]));
   a.end(40);
 }
+for (const [question, text, kind, value] of positiveCases.slice(0, 2)) {
+  start(43, question);
+  const { options, proposal, receipt } = positiveRecall({ kind, text });
+  const short = response(["在", value, "。"]);
+  assert.deepEqual(await runStream(short, options), response([value]));
+  assert.deepEqual(await runStream(response(["在 " + value], { deltas: false }), options), response([value]));
+  for (const answer of [
+    "可能在" + value, "不在" + value, "在" + value + "附近。", "在" + value + "，请确认。",
+    "在" + value + " 或东馆 A08。", "曾在" + value, "在东馆 A08。", "在" + value + "？",
+  ]) assert.deepEqual(await runStream(response([answer]), options), response([answer]));
+  assert.deepEqual(await runStream(short, { messages: [currentUser, proposal, { ...receipt, toolCallId: "other" }] }), short);
+  const failed = response(["在" + value], { finish: { type: "finish", reason: { kind: "error" } } });
+  assert.deepEqual(await runStream(failed, options), failed);
+  a.end(43);
+  for (const tail of ["。", "，如无确认则说未确认。"]) {
+    start(44, question.replace("，只给地点。", tail));
+    const normal = positiveRecall({ kind, text });
+    assert.deepEqual(await runStream(short, normal.options), short);
+    a.end(44);
+  }
+}
 const identifierItem = { kind: "fact", text: "清漪书社确认保管编号为 CT-450。" };
 const plainNumber = "清漪书社保管编号是 CT-450。";
 for (const question of ["查清漪书社当前的保管编号，只给编号。",
