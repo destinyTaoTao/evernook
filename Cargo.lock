@@ -1211,7 +1211,7 @@ dependencies = [
 
 [[package]]
 name = "evernook"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1233,7 +1233,7 @@ dependencies = [
 
 [[package]]
 name = "evernook-benchmarks"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "evernook-host",
  "evernook-memory",
@@ -1249,7 +1249,7 @@ dependencies = [
 
 [[package]]
 name = "evernook-desktop"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "rfd",
  "serde",
@@ -1264,7 +1264,7 @@ dependencies = [
 
 [[package]]
 name = "evernook-host"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "base64 0.22.1",
  "blake2",
@@ -1289,7 +1289,7 @@ dependencies = [
 
 [[package]]
 name = "evernook-memory"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1307,7 +1307,7 @@ dependencies = [
 
 [[package]]
 name = "evernook-models"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "chrono",
  "evernook-memory",
@@ -1325,7 +1325,7 @@ dependencies = [
 
 [[package]]
 name = "evernook-package"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "evernook-storage",
  "serde_json",
@@ -1335,7 +1335,7 @@ dependencies = [
 
 [[package]]
 name = "evernook-storage"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -1361,7 +1361,7 @@ dependencies = [
 
 [[package]]
 name = "evernook-transfer"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "crypto_box",
  "curve25519-dalek",
@@ -1374,7 +1374,7 @@ dependencies = [
 
 [[package]]
 name = "evernook-trial"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "chrono",
  "ctrlc",

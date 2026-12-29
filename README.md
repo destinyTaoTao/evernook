@@ -2,7 +2,7 @@
 
 忆栖为个人助理、桌宠和开发工具提供共享的本地记忆。不同宿主可按权限查询同一条原话。用户可以在桌面引用它提出事实，也可以让整理任务生成草稿，再由本人决定是否采纳。改错、从今天起变化和撤回依据会产生不同的查询结果。
 
-**0.6.1** 使用 Rust 与 Tauri。桌面版面向 Windows x64 和 Apple Silicon，内含本机服务和只读 MCP。日常使用只需启动 **EverNook Desktop**，无需保留命令窗口。模型和采集默认关闭。dsh 仍是单独安装的可选宿主。
+**0.6.2** 使用 Rust 与 Tauri。桌面版面向 Windows x64 和 Apple Silicon，内含本机服务和只读 MCP。日常使用只需启动 **EverNook Desktop**，无需保留命令窗口。模型和采集默认关闭。dsh 仍是单独安装的可选宿主。
 
 [安装和备份](docs/desktop.md) · [接入助手](docs/hosts.md) · [终端和试用](docs/trial.md) · [从源码构建](CONTRIBUTING.md) · [记忆质量实测](docs/quality-0.6.1.md)
 
