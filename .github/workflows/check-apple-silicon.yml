@@ -3,6 +3,10 @@ name: Check desktop on Apple Silicon
 on:
   workflow_dispatch:
     inputs:
+      macos_26:
+        description: Use the macOS 26 arm64 runner
+        type: boolean
+        default: false
       recipient:
         description: Optional one-time receiver public key (64 hex characters)
         required: false
@@ -17,7 +21,7 @@ permissions:
 
 jobs:
   desktop:
-    runs-on: macos-15
+    runs-on: ${{ inputs.macos_26 && 'macos-26' || 'macos-15' }}
     timeout-minutes: 50
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.0"

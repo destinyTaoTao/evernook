@@ -27,6 +27,8 @@ cargo run --locked --bin evernook-eval -- profile
 
 若设置了 `CARGO_TARGET_DIR`，请按实际构建目录填写绝对路径。macOS 使用 `"$PWD/target/debug/evernook"`。CI 每次推送至 main 时验证 Windows，手动触发 [Native regression](.github/workflows/native-regression.yml) 同时运行两个原生平台。
 
+原生回归和 [Apple Silicon 打包检查](.github/workflows/check-apple-silicon.yml)默认使用 `macos-15`。遇到 ARM 运行机分配超时，可在手动触发两项工作流时都勾选 `macos_26`（命令行加 `-f macos_26=true`），使用 `macos-26`。两者均要求原生 arm64，部署目标仍是 macOS 14。记录实际使用的运行系统和提交。
+
 | 改动 | 重点核对 |
 | --- | --- |
 | 原话与回执 | [存储回归](crates/storage/tests)、[提交后回执丢失](crates/host/tests/capture_recovery.rs)与重投，包含隐私等级和已删除来源 |
