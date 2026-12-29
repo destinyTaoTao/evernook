@@ -21,6 +21,7 @@ impl Drop for Session {
     }
 }
 impl Session {
+    #[track_caller]
     fn start(d: &TempDir, port: u16) -> Self {
         let mut s = Self::spawn(
             Command::new(env!("CARGO_BIN_EXE_evernook"))
@@ -28,7 +29,7 @@ impl Session {
                 .arg(d.path().join("book"))
                 .args(["--port", &port.to_string()]),
         );
-        s.ready = s.receive();
+        s.ready = s.receive("desktop startup");
         s
     }
     fn spawn(command: &mut Command) -> Self {
@@ -54,17 +55,30 @@ impl Session {
             ready: Value::Null,
         }
     }
-    fn receive(&self) -> Value {
-        serde_json::from_str(&self.rx.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap()
+    #[track_caller]
+    fn receive(&self, operation: &str) -> Value {
+        match self.rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(line) => serde_json::from_str(&line).unwrap(),
+            Err(error) => panic!(
+                "child {} waiting for {operation}: {error:?}",
+                self.child.id()
+            ),
+        }
     }
     fn raw(&mut self, bytes: &[u8]) {
         let input = self.child.stdin.as_mut().unwrap();
         input.write_all(bytes).unwrap();
         input.flush().unwrap();
     }
+    #[track_caller]
     fn send(&mut self, msg: Value) -> Value {
         self.raw(format!("{msg}\n").as_bytes());
-        self.receive()
+        // Report only the command or MCP tool name. Frames can contain private notes.
+        let operation = msg["op"]
+            .as_str()
+            .or_else(|| msg["params"]["name"].as_str())
+            .unwrap_or("command");
+        self.receive(operation)
     }
     fn url(&self) -> (&str, &str) {
         self.ready["viewer"]
@@ -110,6 +124,7 @@ impl Session {
     }
 }
 
+#[track_caller]
 fn activity(app: &mut Session, op: &str, entry: &str) -> Value {
     let rows = app.send(json!({"op":op}));
     let row = rows["profiles"]
@@ -305,8 +320,8 @@ fn private_pipe_rejects_malformed_and_oversized_frames_and_releases_both_ports()
     let mut large = vec![b' '; 32768];
     large.extend_from_slice(b"{\"op\":\"note\",\"id\":\"should-not-exist\",\"text\":\"ignored\",\"privacy\":\"normal\"}\n{\"op\":\"ping\"}\n");
     app.raw(&large);
-    assert_eq!(app.receive()["error"], "invalid_request");
-    assert_eq!(app.receive()["ok"], true);
+    assert_eq!(app.receive("oversized frame")["error"], "invalid_request");
+    assert_eq!(app.receive("ping")["ok"], true);
     for msg in [
         json!({"op":"note","id":"x","text":"missing privacy"}),
         json!({"op":"note","id":"x","text":"unsafe","privacy":0}),
