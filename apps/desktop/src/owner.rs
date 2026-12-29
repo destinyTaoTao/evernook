@@ -85,15 +85,79 @@ pub enum Effect {
     Exit,
 }
 
+#[derive(Clone, PartialEq)]
+struct WorkArea {
+    name: Option<String>,
+    position: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+    scale: f64,
+}
+
+impl From<&Monitor> for WorkArea {
+    fn from(display: &Monitor) -> Self {
+        Self {
+            name: display.name().cloned(),
+            position: display.work_area().position,
+            size: display.work_area().size,
+            scale: display.scale_factor(),
+        }
+    }
+}
+
+pub const DEFAULT_SIZE: tauri::LogicalSize<f64> = tauri::LogicalSize::new(1000., 700.);
+
+pub enum Initial {
+    Window(tauri::LogicalPosition<f64>, tauri::LogicalSize<f64>),
+    Maximized(tauri::LogicalPosition<f64>),
+}
+
 #[derive(Clone)]
 pub struct Placement {
     position: PhysicalPosition<i32>,
     size: PhysicalSize<u32>,
-    monitor: Monitor,
+    monitor: WorkArea,
     maximized: bool,
 }
 
 impl Placement {
+    // Tao converts logical builder coordinates against each display.
+    // Mixed scaling can select the wrong monitor. In that case retain
+    // the post-build physical restore, out of sight of the user.
+    fn initial(&self, screens: &[WorkArea]) -> Option<Initial> {
+        let monitor = &self.monitor;
+        if !screens.contains(monitor)
+            || screens.iter().any(|display| display.scale != monitor.scale)
+        {
+            return None;
+        }
+        if self.maximized {
+            // The maximized frame can start outside the work area. Use
+            // a normal-size restore rectangle on the same screen. Inset
+            // by at least one unit to avoid a shared monitor edge.
+            let mut anchor = monitor.position.to_logical::<f64>(monitor.scale);
+            let size = monitor.size.to_logical::<f64>(monitor.scale);
+            anchor.x += ((size.width - DEFAULT_SIZE.width) / 2.).max(1.);
+            anchor.y += ((size.height - DEFAULT_SIZE.height) / 2.).max(1.);
+            return Some(Initial::Maximized(anchor));
+        }
+        let x = self.position.x.checked_sub(monitor.position.x)?;
+        let y = self.position.y.checked_sub(monitor.position.y)?;
+        if !(0..i64::from(monitor.size.width)).contains(&i64::from(x))
+            || !(0..i64::from(monitor.size.height)).contains(&i64::from(y))
+        {
+            return None;
+        }
+        Some(Initial::Window(
+            self.position.to_logical(monitor.scale),
+            self.size.to_logical(monitor.scale),
+        ))
+    }
+
+    pub fn prepare(&self, app: &tauri::AppHandle) -> Option<Initial> {
+        let displays = app.available_monitors().ok()?;
+        self.initial(&displays.iter().map(WorkArea::from).collect::<Vec<_>>())
+    }
+
     pub fn capture(window: &WebviewWindow) -> Option<Self> {
         if window.is_minimized().ok()? {
             return None;
@@ -101,7 +165,7 @@ impl Placement {
         Some(Self {
             position: window.outer_position().ok()?,
             size: window.inner_size().ok()?,
-            monitor: window.current_monitor().ok()??,
+            monitor: WorkArea::from(&window.current_monitor().ok()??),
             maximized: window.is_maximized().ok()?,
         })
     }
@@ -110,12 +174,9 @@ impl Placement {
         // A laptop can wake without its earlier display. Keep the centered
         // default when the work area or DPI has changed.
         let matches = window.available_monitors().is_ok_and(|displays| {
-            displays.iter().any(|display| {
-                display.name() == self.monitor.name()
-                    && display.work_area().position == self.monitor.work_area().position
-                    && display.work_area().size == self.monitor.work_area().size
-                    && display.scale_factor() == self.monitor.scale_factor()
-            })
+            displays
+                .iter()
+                .any(|display| WorkArea::from(display) == self.monitor)
         });
         if matches {
             let _ = window.set_position(self.position);
@@ -241,6 +302,62 @@ mod tests {
             "filter":"current","notes":[{"id":"a0123abcd","privacy":"private","at":"02:34"}]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn initial_window_preserves_physical_bounds_and_rejects_ambiguous_displays() {
+        let primary = WorkArea {
+            name: Some("display".into()),
+            position: PhysicalPosition::new(0, 0),
+            size: PhysicalSize::new(1920, 1040),
+            scale: 1.25,
+        };
+        let secondary = WorkArea {
+            name: Some("second".into()),
+            position: PhysicalPosition::new(-1920, 0),
+            ..primary.clone()
+        };
+        let mut old = Placement {
+            position: PhysicalPosition::new(-1603, 70),
+            size: PhysicalSize::new(1201, 850),
+            monitor: secondary.clone(),
+            maximized: false,
+        };
+        let screens = [primary.clone(), secondary.clone()];
+        let Some(Initial::Window(position, size)) = old.initial(&screens) else {
+            panic!("missing initial placement")
+        };
+        assert_eq!(position.to_physical::<i32>(secondary.scale), old.position);
+        assert_eq!(size.to_physical::<u32>(secondary.scale), old.size);
+        assert!(old.initial(std::slice::from_ref(&primary)).is_none());
+        assert!(
+            old.initial(&[
+                WorkArea {
+                    scale: 1.5,
+                    ..primary.clone()
+                },
+                secondary.clone()
+            ])
+            .is_none()
+        );
+        assert!(
+            old.initial(&[WorkArea {
+                size: PhysicalSize::new(1920, 1000),
+                ..secondary.clone()
+            }])
+            .is_none()
+        );
+        old.position.x = -1960;
+        assert!(old.initial(&screens).is_none());
+        old.maximized = true;
+        let Some(Initial::Maximized(pos)) = old.initial(&screens) else {
+            panic!("lost monitor")
+        };
+        assert!(pos.x < 0. && pos.x > -1920. / secondary.scale && pos.y > 0.);
+        assert!(matches!(
+            old.initial(&[secondary]),
+            Some(Initial::Maximized(_))
+        ));
     }
 
     #[test]

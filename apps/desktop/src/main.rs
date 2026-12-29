@@ -216,19 +216,28 @@ fn create_main(app: &AppHandle) -> tauri::Result<()> {
         .lock()
         .ok()
         .and_then(|state| state.placement.clone());
-    let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("忆栖 · EverNook")
-        .inner_size(1000., 700.)
+        .inner_size(owner::DEFAULT_SIZE.width, owner::DEFAULT_SIZE.height)
         .min_inner_size(670., 530.)
         .background_color(Color(20, 20, 20, 255))
-        .center()
-        .visible(placement.is_none())
         .disable_drag_drop_handler()
         .incognito(true)
         .on_navigation(owner_page)
-        .on_new_window(|_, _| NewWindowResponse::Deny)
-        .build()?;
-    if let Some(placement) = placement {
+        .on_new_window(|_, _| NewWindowResponse::Deny);
+    // A visible native window lets WebView2 paint during construction.
+    // Use the final geometry on the first frame, not a centered flash.
+    let initial = placement.as_ref().and_then(|p| p.prepare(app));
+    let deferred = placement.is_some() && initial.is_none();
+    let window = match initial {
+        Some(owner::Initial::Window(pos, size)) => builder
+            .position(pos.x, pos.y)
+            .inner_size(size.width, size.height),
+        Some(owner::Initial::Maximized(pos)) => builder.position(pos.x, pos.y).maximized(true),
+        None => builder.center().visible(!deferred),
+    }
+    .build()?;
+    if deferred && let Some(placement) = placement {
         placement.restore(&window);
         // The window already owns the main label even if Windows refuses
         // to show it now. A later tray activation can show it again.
