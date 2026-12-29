@@ -632,6 +632,7 @@ function date() {
 }
 const platform = navigator.userAgentData?.platform || navigator.platform || "";
 if (/Mac/i.test(platform)) $("shortcut").textContent = "⌘ + Enter";
+if (/^Win/i.test(platform)) document.documentElement.dataset.platform = "windows";
 
 async function heartbeat() {
   if (poll === null || document.hidden) return;
@@ -654,7 +655,20 @@ async function heartbeat() {
   finally { checking = false; afterWork(); }
 }
 
+// A restored WebView can finish booting while its native parent is hidden.
+// Consume this intent on the first visible pass only, even if focus moved.
+let focusOnShow = false;
+function focusEditor() {
+  if (!focusOnShow || document.hidden || poll === null) return;
+  focusOnShow = false;
+  if (online && !busy && !quitPending && !$("write").hidden &&
+      !$("discard").open && document.activeElement === document.body) {
+    $("text").focus({preventScroll:true});
+  }
+}
+
 function visibility() {
+  focusEditor();
   if (document.hidden || poll === null) {
     models.pause();
     $("capture-consent").checked = false;
@@ -763,6 +777,8 @@ async function boot() {
     for (const section of bodies) section.inert = booting;
     document.body.inert = false;
     afterWork();
+    focusOnShow = restored && online && !busy && !quitPending && !$("write").hidden;
+    focusEditor();
   }
 }
 boot();

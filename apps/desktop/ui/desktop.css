@@ -33,6 +33,12 @@
   --font-mono: "JetBrains Mono", "Cascadia Mono", "SF Mono", "Menlo", Consolas, ui-monospace, monospace;
 }
 
+/* Avoid resolving optional typefaces during WebView2's first layout. */
+:root[data-platform="windows"] {
+  --font-sans: system-ui, "Microsoft YaHei UI", sans-serif;
+  --font-mono: ui-monospace, Consolas, monospace;
+}
+
 :root[data-theme="light"] {
   color-scheme: light;
   --bg-rail: #f4f4f5;

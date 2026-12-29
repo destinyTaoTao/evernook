@@ -36,11 +36,18 @@ async function owner(mode = "off", view = null, onReady = null) {
     querySelectorAll:selector => selector === "main section" ? sections : [],
     addEventListener(){}
   };
+  document.activeElement = document.body;
+  el("text").focus = () => {
+    assert.equal(document.body.inert, false);
+    assert.equal(el("write").inert, false);
+    assert.equal(el("health").textContent, "本机运行中");
+    document.activeElement = el("text");
+  };
   const calls = [];
   const mock = {mode, result:idle, choose:{...idle, running:true}};
   const core = {async invoke(cmd, {action}) {
     assert.equal(cmd, "manage");
-    if (action.op === "ready") return onReady ? onReady(listeners) : {view};
+    if (action.op === "ready") return onReady ? onReady(listeners, document, mock) : {view};
     calls.push(JSON.parse(JSON.stringify(action)));
     switch (action.op) {
       case "release": return {released:false};
@@ -52,7 +59,10 @@ async function owner(mode = "off", view = null, onReady = null) {
         if (typeof mock.choose.running === "boolean") mock.result = mock.choose;
         return mock.choose;
       case "capture_stop": return mock.result = {...mock.result, running:false};
-      case "capture_status": return mock.pending || mock.result;
+      case "capture_status":
+        mock.onStatus?.();
+        return mock.pending || mock.result;
+      case "quit": return {};
       case "ping": return {ok:true};
       default: throw new Error("unexpected command " + action.op);
     }
@@ -125,6 +135,51 @@ test("read-only activity shows zero separately from an unpaired or old core", as
   assert.equal(el("activity-read").textContent, "");
 });
 
+test("a restored note takes keyboard input as soon as its privacy and service are ready", async () => {
+  const view = {page:"write", selected:"dsh", theme:"light", filter:"current", privacy:"private", notes:[]};
+  const app = await owner("off", null, () => ({view}));
+  assert.equal(app.run("mode()"), "private");
+  assert.equal(app.run('document.activeElement === $("text")'), true);
+  assert.equal(app.el("text").value, "");
+});
+
+test("restoring never steals focus from other pages, existing controls or a hidden window", async () => {
+  const view = {page:"write", selected:"dsh", theme:"dark", filter:"pending", privacy:"normal", notes:[]};
+  for (const scenario of ["other", "hidden", "focused", "dialog"]) {
+    const app = await owner("off", null, (_, document) => {
+      if (scenario === "other") return {view:{...view, page:"device"}};
+      if (scenario === "hidden") return {view, hidden:true, ticket:1};
+      if (scenario === "focused") document.activeElement = document.getElementById("theme-toggle");
+      if (scenario === "dialog") document.getElementById("discard").open = true;
+      return {view};
+    });
+    assert.equal(app.run('document.activeElement === $("text")'), false, scenario);
+    if (scenario === "focused") assert.equal(app.run('document.activeElement === $("theme-toggle")'), true);
+  }
+});
+
+test("a note restored while hidden focuses once on first show", async () => {
+  const {listeners, run} = await owner("off", null, () => ({hidden:true, ticket:2}));
+  const tray = hidden => listeners.get("tray-state")({payload:hidden});
+  assert.equal(run('document.activeElement === $("text")'), false);
+  tray(false);
+  assert.equal(run('document.activeElement === $("text")'), true);
+  await settled();
+  run("document.activeElement = document.body");
+  tray(true);
+  tray(false);
+  assert.equal(run('document.activeElement === $("text")'), false);
+});
+
+test("an exit requested during startup takes precedence over note focus", async () => {
+  const {calls, run} = await owner("off", null, (listeners, _, mock) => {
+    mock.onStatus = () => listeners.get("request-quit")();
+    return {};
+  });
+  assert.equal(calls.at(-1).op, "quit");
+  assert.equal(run('document.activeElement === $("text")'), false);
+});
+
 test("a lost readiness response leaves the editor inert and retries the private view before editing", async () => {
   let attempts = 0;
   const {el, run, calls} = await owner("off", null, () => {
@@ -133,6 +188,7 @@ test("a lost readiness response leaves the editor inert and retries the private 
   });
   assert.ok(el("write").inert && el("rail").inert);
   assert.equal(el("failure").hidden, false);
+  assert.equal(run('document.activeElement === $("text")'), false);
   assert.equal(calls.length, 0);
   await el("retry").click();
   assert.equal(attempts, 2);
