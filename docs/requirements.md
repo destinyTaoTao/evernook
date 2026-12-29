@@ -15,6 +15,23 @@ EverNook 为同一个 AI 的不同宿主提供人员画像、核心人设及共�
 
 断言与路径详见[重构设计](superpowers/specs/2026-11-30-evernook-repositioning.md)。
 
+## 0.6.1 原生版核验
+
+[产品提交 0cc68cb](https://github.com/destinyTaoTao/evernook/commit/0cc68cbef93a684e4223f54972f5a91546e74f21) 通过[双平台回归](https://github.com/destinyTaoTao/evernook/actions/runs/52569904071)。Windows x64 通过 307 项 Rust 测试，Apple Silicon 通过 309 项，两端各通过 49 项 Node 测试。两端均通过格式、严格 Clippy、独立进程和隔离账本场景。随后补充的[配对与离线重投测试](../crates/host/tests/agents.rs)已在 [Windows 回归](https://github.com/destinyTaoTao/evernook/actions/runs/52572614603)中通过，共 308 项 Rust 测试。以上各轮均无忽略项。
+
+[真实模型复核](quality-0.6.1.md)保留首批未通过的记录，修复后用第二批独立会话通过 #329 的全部十项。下表来自两端打包任务中对交付程序的各一次测试。每端按第 7 项规模预热 20 次，计时并校验 100 次。内存各列取空闲采样最大值。合计取同一时刻六个进程工作集之和的最大值。版本间的三轮本机对照、桌面整棵进程树和唤回耗时见[架构决策](adr/0001-rust-workspace.md)。
+
+| 打包任务 | 核心 MiB | 单个 MCP MiB | 核心加五个 MCP MiB | 召回 P95 ms |
+| --- | ---: | ---: | ---: | ---: |
+| 目标上限 | 20 | 8 | 60 | 200 |
+| [Windows x64](https://github.com/destinyTaoTao/evernook/actions/runs/52569919764) | 14.02 | 5.33 | 40.64 | 27.31 |
+| [Apple Silicon](https://github.com/destinyTaoTao/evernook/actions/runs/52569887185) | 13.64 | 3.58 | 31.38 | 26.34 |
+
+- Windows 任务核对安装、独立读取、黑盒、卸载和外置账本保留。本机另构建普通版、离线版和终端 ZIP，三份核心和读取程序均与第二批质量复核封存的程序逐字节相同。本机与 CI 各自构建，二者的程序摘要不同。离线包内 WebView2 安装器的微软签名有效，未在缺少该组件的干净离线机器上安装。
+- Apple Silicon 任务校验并挂载 DMG，核对应用、核心和读取程序的 arm64 架构与临时签名，实测启动、配对读取和退出。终端 ZIP 解压后另做架构和黑盒检查。通过加密传输取回两份交付包后，复核摘要和包内程序。Windows 包未签名，macOS 应用未公证，未公开发布。
+- Windows 从 0.6.0 原位升级，沿用原账本和三端授权。按[配对升级步骤](hosts.md#从-060-原位升级-dsh-配对)确认旧版 dsh 守卫未经修改后单独更新。安装与重连前后核对主库、三个发件箱及 18 个配对文件的摘要。实测开始菜单与桌面快捷方式指向新版、正常退出释放端口、重启后收起至托盘，三端均能调用 `memory_map`，写入端状态正常。旧会话的 stdio 连接在读取进程退出后失效，需重连或新开会话。
+- 隔离账本实测 Codex、Claude Code 和 dsh 客户端，使用本机模拟模型和合成原话。核对四个只读工具、实际调用、回答与回执、普通记录命中和私密记录隔离。Codex 另测工具搜索后调用。日用环境核对 Codex 桌面内置版与独立 CLI 新线程、Claude Code 已信任目录的连接和 dsh 的 Web、Headless、ACP 生效配置。未覆盖 dsh 桌面专属配置、三个订阅模型的自主选择或连续两周日用。
+
 ## 0.6.0 原生版核验
 
 产品提交 [da64d59](https://github.com/destinyTaoTao/evernook/commit/da64d5977cdf026883c145098bdc8de903b61af1) 的[双平台回归](https://github.com/destinyTaoTao/evernook/actions/runs/52090178807)在 Windows x64 通过 284 项 Rust 测试，Apple Silicon 通过 286 项，两端均无忽略项，各另有 34 项 Node 测试。平台差异包含文件权限检查。均通过格式检查、严格 Clippy、独立进程与隔离账本场景。
