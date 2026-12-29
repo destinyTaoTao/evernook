@@ -33,6 +33,16 @@ EverNook 0.6 在本机 `127.0.0.1` 提供服务。Codex、Claude Code、OpenCode
 
 开发者可运行 `cargo run --locked -p evernook-benchmarks --bin evernook-installed -- <主程序绝对路径>`。它在临时目录通过三个自动生成的配置启动独立读取进程，验证交叉召回、私密隔离和重启重投。全程使用合成内容与本机回环，不会读取个人配置或验证宿主模型是否主动选用工具。
 
+### 从 0.6.0 原位升级 dsh 配对
+
+仍在使用同一账本、程序路径和端口时，普通 MCP 的入口与凭据可以沿用。0.6.1 更新了专用 dsh 守卫。旧守卫保存在账本的配对目录里，重装程序不会替换它。即使只使用普通补丁，重新生成配置时也可能因这个文件不同而提示 `agent_profile_conflict`。
+
+1. 先退出使用该配对的 dsh 会话。核对配对路径、入口名及端口。只处理生成的 `dsh_trial_guard.mjs`。用 `Get-FileHash -Algorithm SHA256` 或 `shasum -a 256` 核对原文件。0.6.0 原版的 LF 摘要为 `be5f05f15f08d5c13d1181828bdd84d0afcd32e7e9db216b23a13e6e9564d8bd`，CRLF 摘要为 `ba264764c19d4dbf885308f9bf13e870d5bfd4ccb4120336cead73859c17c5ba`。若不同，保留文件并先核对自定义修改。
+2. 确认是未定制的旧文件后，将它在原目录改为未占用的备份名。不要动 `*.token`、配对配置或发件箱。用原路径的新版核心再次执行 `connect`，沿用原入口名与端口，省略 `--capture` 以保留授权。桌面默认入口的示例为 `& $en connect $memoryRoot dsh --port 18765`。
+3. 核对生成的守卫和原来的权限，运行 `agent-status`，新建会话实际查询。若配置生成失败且没有新文件，将备份恢复原名。其他配对冲突需先核对对应配置，避免覆盖手改内容。
+
+此步骤只更新专用补丁加载的脚本。普通 dsh 不会因此自动启用专用守卫。
+
 ### 用独立账本验证接入
 
 以下 PowerShell 7 示例从 Windows 终端包解压后含有三个程序的 `terminal` 子目录运行。环境变量 `$env:LOCALAPPDATA` 下的示例目录须是未使用的新目录。这里选用 18764 以便和默认服务区分。`init` 只在首次建库时执行。`serve` 占用当前终端，按 Ctrl+C 停止。

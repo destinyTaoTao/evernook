@@ -85,6 +85,55 @@ fn host(ledger: &Ledger, port: u16) -> evernook_host::Server {
 }
 
 #[test]
+fn replacing_only_a_retired_dsh_guard_keeps_the_pairing_and_queued_turn() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ledger = Ledger::create(tmp.path().join("离线升级")).unwrap();
+    let port = host(&ledger, 0).port();
+    let config = connect(&ledger, "dsh", None, port, "private").unwrap();
+    let folder = Path::new(config["profile"].as_str().unwrap());
+    let turn = json!({"session":"fixture","turn":"1","user":"合成图纸","assistant":"已收到"});
+    assert_eq!(
+        Agent::open(folder).unwrap().submit(&turn).unwrap_err().0,
+        "turn_queued:service_unavailable"
+    );
+    let keep = [
+        "recall.token",
+        "capture.token",
+        "capture.json",
+        "profile.json",
+        "dsh.json",
+        "dsh-trial.json",
+        "outbox.sqlite3",
+    ];
+    let snapshot = || keep.map(|name| fs::read(folder.join(name)).unwrap());
+    let before = snapshot();
+    let guard = folder.join("dsh_trial_guard.mjs");
+    let backup = folder.join("guard.previous");
+    let different = "// Previous or user-edited guard";
+    fs::write(&guard, different).unwrap();
+    let reconnect = || connect(&ledger, "dsh", None, port, "");
+    assert_eq!(reconnect().unwrap_err().0, "agent_profile_conflict");
+    assert_eq!(fs::read_to_string(&guard).unwrap(), different);
+    assert!(snapshot() == before);
+
+    // Only the operator can decide to retire the old script.
+    fs::rename(&guard, &backup).unwrap();
+    assert_eq!(reconnect().unwrap(), config);
+    assert_eq!(reconnect().unwrap(), config);
+    assert_eq!(fs::read_to_string(backup).unwrap(), different);
+    assert_eq!(
+        fs::read_to_string(guard).unwrap(),
+        evernook_host::DSH_TRIAL_GUARD
+    );
+    assert!(snapshot() == before);
+    let _server = host(&ledger, port);
+    let agent = Agent::open(folder).unwrap();
+    assert_eq!(agent.flush().unwrap()["delivered"], 1);
+    assert_eq!(agent.flush().unwrap()["delivered"], 0);
+    assert_eq!(agent.submit(&turn).unwrap()["created"], false);
+}
+
+#[test]
 fn encrypted_turn_survives_an_outage_and_preserves_privacy_and_deleted_sources() {
     let tmp = tempfile::tempdir().unwrap();
     let ledger = Ledger::create(tmp.path().join("重试")).unwrap();
