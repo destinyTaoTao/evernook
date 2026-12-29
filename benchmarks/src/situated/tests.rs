@@ -373,3 +373,33 @@ fn generation_failure_keeps_both_validated_inputs_and_other_answer() -> Result<(
     assert_eq!(summary(&rows)?["probes"], 1);
     Ok(())
 }
+#[test]
+fn host_turn_retrieves_a_previous_fact_only_for_the_history_question() -> Result<()> {
+    let data = super::host_turns(None, None)?;
+    assert_eq!(data.len(), 9);
+    for row in &data {
+        assert_eq!(row["arm"], "host");
+        assert_eq!(row["context_reads"], 1);
+        let history = row["scene"] == "venue" && row["kind"] == "history";
+        let memory = &row["memory"];
+        assert_eq!(row["previous_reads"], u8::from(history));
+        assert_eq!(memory.to_string().contains("东门"), history);
+        assert!(!memory.to_string().contains("集合地点原定在东门。"));
+        assert!(!row.to_string().contains("薄荷色旋钮"));
+        assert!(!row.to_string().contains("栗色旋钮"));
+        assert!(row.get("answer").is_none());
+        assert!(row.get("answer_error").is_none());
+        if row["scene"] == "venue" {
+            assert!(memory.to_string().contains("西门"));
+            assert_eq!(
+                memory["memories"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|fact| fact["historical"] == true && fact["text"] == "集合地点在东门。"),
+                history
+            );
+        }
+    }
+    Ok(())
+}

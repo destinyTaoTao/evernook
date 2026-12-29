@@ -19,7 +19,7 @@ fn run(args: &[String]) -> Result<()> {
             words,
             0,
             &["--probe", "--dsh-entry"],
-            &["--linked", "--summary"],
+            &["--linked", "--summary", "--host"],
         )?,
         "profile" => Options::parse(
             words,
@@ -46,6 +46,11 @@ fn run(args: &[String]) -> Result<()> {
                 .extend(fields);
         }
         rows
+    } else if opts.get("--host").is_some() {
+        if opts.get("--linked").is_some() || opts.get("--summary").is_some() {
+            return Err("invalid_host_options".into());
+        }
+        situated::host_turns(probe, entry)?
     } else {
         let mut rows = situated::run(probe, entry, opts.get("--linked").is_some())?;
         if opts.get("--summary").is_some() {
