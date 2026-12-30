@@ -2,6 +2,7 @@
 use crate::{
     arguments as args,
     packet::{Access, Packet, add_quotes},
+    pipeline::VectorHit,
     projection::{cached_topic_index, projection},
     record::{Record, exists, items, rows},
     redact_for_egress,
@@ -10,6 +11,7 @@ use crate::{
 use evernook_storage::{Result, now};
 use rusqlite::Connection;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 pub(crate) fn index(scope: &Scope<'_>, preview: bool, egress: bool) -> Result<Vec<Value>> {
     cached_topic_index(scope, preview, egress, || {
@@ -128,6 +130,7 @@ pub(crate) fn read(db: &Connection, token: &str, data: &Value) -> Result<Value> 
 
 /// Rank inside a topic before applying the 48-row context cap. Lexical,
 /// quoted-source and vector hits form independent lists with shared visibility.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ranked(
     scope: &Scope<'_>,
     topic: &str,
@@ -135,9 +138,19 @@ pub(crate) fn ranked(
     expression: &str,
     codes: &crate::codes::Codes,
     deep: bool,
-    vectors: &[String],
+    vectors: &[VectorHit],
+    similarity_floor: Option<f32>,
 ) -> Result<Vec<Record>> {
-    if expression.is_empty() && vectors.is_empty() {
+    let floor = similarity_floor.unwrap_or(0.0);
+    let mut seen = HashSet::new();
+    let filtered_vectors: Vec<&str> = vectors
+        .iter()
+        .filter(|h| h.similarity.is_finite() && h.similarity >= floor)
+        .filter(|h| seen.insert(h.id.as_str()))
+        .take(24)
+        .map(|h| h.id.as_str())
+        .collect();
+    if expression.is_empty() && filtered_vectors.is_empty() {
         return if query.trim().is_empty() {
             latest(scope, topic, 49)
         } else {
@@ -191,7 +204,7 @@ pub(crate) fn ranked(
             SELECT id,min(pos) AS best FROM hits GROUP BY id)
         SELECT m.*,s.topic FROM topic_rank r JOIN scoped s ON s.id=r.id JOIN memories m ON m.id=s.id
         ORDER BY {priority}(instr(lower(m.body),lower(?7))>0) DESC,r.best,m.decided DESC,m.seq DESC LIMIT 49"));
-    let selected = serde_json::to_string(&vectors[..vectors.len().min(24)])?;
+    let selected = serde_json::to_string(&filtered_vectors)?;
     Ok(db
         .prepare_cached(&sql)?
         .query_map(
