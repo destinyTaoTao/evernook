@@ -44,7 +44,12 @@ mod codes;
 mod dashboard;
 mod decision;
 mod desktop;
+pub mod entities;
 pub use dashboard::{dashboard, dashboard_in};
+pub use entities::{
+    EntityExtractor, ExtractedEdge, ExtractedEntity, Extraction, NoopEntityExtractor, entity,
+    entity_timeline, rebuild_graph, rebuild_graph_with,
+};
 mod graph;
 mod heat;
 mod matching;
@@ -90,6 +95,8 @@ pub fn rpc(ledger: &Ledger, token: &str, op: &str, args: &Value) -> Result<Value
         "read_topic" => ledger.read(|db| topics::read(db, token, args)),
         "context" => context(ledger, token, args, &[]),
         "read_items" => ledger.read(|db| pipeline::disclosure::read_items_in(db, token, args)),
+        "entity" => ledger.read(|db| entities::query::read_entity_in(db, token, args)),
+        "entity_timeline" => ledger.read(|db| entities::query::entity_timeline_in(db, token, args)),
         "fact" => ledger.read(|db| packet::local_fact(db, token, args)),
         "read_fact" => ledger.read(|db| packet::read_fact(db, token, args)),
         _ => Err("unknown_operation".into()),
@@ -110,6 +117,10 @@ pub fn owner(ledger: &Ledger, op: &str, args: &Value) -> Result<Value> {
         "inspect" => ledger.read(|db| desktop::inspect(db, args)),
         "export" => views::export(ledger, args),
         "import" => views::import(ledger, args),
+        "rebuild_graph" => {
+            arguments::fields(args, &[], &[])?;
+            entities::rebuild_graph(ledger)
+        }
         "revise" => ledger.write(|db| desktop::revise(db, args)),
         "withdraw" => ledger.write(|db| desktop::withdraw(db, args)),
         "note" => ledger.write(|db| notes::save(db, args)),

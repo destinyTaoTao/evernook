@@ -52,6 +52,7 @@ pub enum Lane {
     ExactCode,
     Lexical,
     Vector,
+    Graph,
     Recent,
     Profile,
 }
@@ -63,6 +64,12 @@ pub(crate) struct ScoredVector {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct ScoredGraph {
+    pub record: Record,
+    pub score: f64,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct FusedCandidate {
     pub record: Record,
     pub score: f64,
@@ -71,6 +78,7 @@ pub(crate) struct FusedCandidate {
 
 pub(crate) struct RetrievalContext<'a> {
     pub scope: &'a Scope<'a>,
+    pub query: &'a str,
     pub expression: &'a str,
     pub codes: &'a Codes,
     pub vectors: &'a [VectorHit],
@@ -85,6 +93,7 @@ pub(crate) enum LaneOutput {
     },
     Lexical(Vec<Record>),
     Vector(Vec<ScoredVector>),
+    Graph(Vec<ScoredGraph>),
     Recent(HashMap<String, Vec<Record>>),
     Profile(Vec<Record>),
 }
@@ -105,6 +114,7 @@ pub(crate) fn run_retriever(
             LaneOutput::ExactCode { .. } => Lane::ExactCode,
             LaneOutput::Lexical(_) => Lane::Lexical,
             LaneOutput::Vector(_) => Lane::Vector,
+            LaneOutput::Graph(_) => Lane::Graph,
             LaneOutput::Recent(_) => Lane::Recent,
             LaneOutput::Profile(_) => Lane::Profile,
         }
@@ -118,6 +128,7 @@ pub(crate) trait Fusion {
         exact: &[Record],
         lexical: &[Record],
         vector: &[ScoredVector],
+        graph: &[ScoredGraph],
     ) -> Vec<FusedCandidate>;
 }
 

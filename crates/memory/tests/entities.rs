@@ -1,0 +1,489 @@
+mod common;
+use common::Fixture;
+use evernook_memory::{
+    EntityExtractor, ExtractedEdge, ExtractedEntity, Extraction, entity, entity_timeline,
+    rebuild_graph, rebuild_graph_with, rpc,
+};
+use evernook_storage::{Ledger, Result, capture_local};
+use serde_json::{Value, json};
+use std::time::Instant;
+
+struct StaticExtractor;
+
+impl EntityExtractor for StaticExtractor {
+    fn extract(&self, body: &str, _kind: &str, _slot: &str) -> Result<Extraction> {
+        if body.contains("星海计划") {
+            let start = body
+                .find("星海计划")
+                .map(|b| body[..b].chars().count())
+                .unwrap();
+            return Ok(Extraction {
+                entities: vec![ExtractedEntity {
+                    canonical: "星海计划".to_owned(),
+                    surface: "星海计划".to_owned(),
+                    kind: "project".to_owned(),
+                    start,
+                    end: start + 4,
+                    aliases: vec!["star-sea".to_owned()],
+                }],
+                edges: vec![ExtractedEdge {
+                    src_canonical: "星海计划".to_owned(),
+                    src_kind: "project".to_owned(),
+                    predicate: "owned_by".to_owned(),
+                    dst_canonical: "@captain".to_owned(),
+                    dst_kind: "handle".to_owned(),
+                }],
+            });
+        }
+        Ok(Extraction::default())
+    }
+}
+
+#[test]
+fn graph_lane_expands_two_hops_and_ppr_into_weighted_rrf_recall() {
+    let f = Fixture::create();
+    let hop0 = f.adopt(
+        "fact",
+        "aurora_db",
+        "Project Aurora depends on RiverDB.",
+        json!({}),
+    );
+    let hop1 = f.adopt(
+        "fact",
+        "river_port",
+        "RiverDB binds to PortConfig JM-808.",
+        json!({}),
+    );
+    let hop2 = f.adopt(
+        "episode",
+        "port_calib",
+        "PortConfig JM-808 requires quarterly calibration.",
+        json!({}),
+    );
+    let unrelated = f.adopt("episode", "weather", "周日晴朗适合郊游。", json!({}));
+
+    let packet = f
+        .recall("context", json!({"query": "Project Aurora"}))
+        .unwrap();
+    let ids: Vec<&str> = packet["memories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&hop0.as_str()), "missing hop0 in {ids:?}");
+    assert!(ids.contains(&hop1.as_str()), "missing hop1 in {ids:?}");
+    assert!(ids.contains(&hop2.as_str()), "missing hop2 in {ids:?}");
+    assert!(!ids.contains(&unrelated.as_str()));
+    assert_eq!(ids[0], hop0);
+
+    // Direct entity lookup by canonical name and alias.
+    let res = rpc(
+        &f.ledger,
+        &f.reader,
+        "entity",
+        &json!({"name": "Project Aurora"}),
+    )
+    .unwrap();
+    let ents = res["entities"].as_array().unwrap();
+    assert_eq!(ents.len(), 1);
+    assert_eq!(ents[0]["canonical"], "project aurora");
+    assert_eq!(ents[0]["mentions"].as_array().unwrap().len(), 1);
+    assert!(
+        ents[0]["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["dst_name"] == "riverdb" || e["src_name"] == "riverdb")
+    );
+}
+
+#[test]
+fn privacy_isolation_keeps_private_and_secret_entities_edges_and_topology_hidden_from_normal() {
+    let f = Fixture::create();
+    let normal = f.adopt(
+        "fact",
+        "orion_pub",
+        "Project Orion uses SqliteCore.",
+        json!({}),
+    );
+    let priv_note_1 = f
+        .owner(
+            "note",
+            json!({"text": "Project Orion connects to PrivateVaultX.", "privacy": "private"}),
+        )
+        .unwrap();
+    let priv_note_2 = f
+        .owner(
+            "note",
+            json!({"text": "PrivateVaultX stores SecretPlanY.", "privacy": "private"}),
+        )
+        .unwrap();
+    let priv_only = f
+        .owner(
+            "note",
+            json!({"text": "PersonalDiaryZ belongs to @privateuser.", "privacy": "private"}),
+        )
+        .unwrap();
+
+    // Seal a Secret (privacy = 2) record into the vault; Secret must never enter entity tables.
+    f.ledger.init_vault("test-passphrase-123").unwrap();
+    let secret_writer = f.ledger.pair("secret-writer", &["capture"]).unwrap();
+    f.ledger
+        .capture(
+            &secret_writer,
+            &json!({
+                "session": "s",
+                "source": "sec-1",
+                "role": "user",
+                "privacy": 2,
+                "text": "VaultCode VZ-999 belongs to SecretOnlyCorp."
+            }),
+        )
+        .unwrap();
+    let secret_rows: i64 = f
+        .ledger
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM entities WHERE canonical IN ('vz-999', 'secretonlycorp')",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(secret_rows, 0);
+
+    // Normal recall for "Project Orion" must NEVER traverse or leak PrivateVaultX or SecretPlanY.
+    let normal_ctx = f
+        .recall("context", json!({"query": "Project Orion"}))
+        .unwrap();
+    let normal_str = normal_ctx.to_string();
+    assert!(normal_str.contains(&normal));
+    assert!(!normal_str.contains("PrivateVaultX"));
+    assert!(!normal_str.contains("SecretPlanY"));
+    assert!(!normal_str.contains(priv_note_1["memory"].as_str().unwrap()));
+    assert!(!normal_str.contains(priv_note_2["memory"].as_str().unwrap()));
+
+    // Normal `entity` lookup on private-only entity returns empty (no existence leak).
+    for hidden_name in ["PrivateVaultX", "PersonalDiaryZ", "@privateuser"] {
+        let r = entity(&f.ledger, &f.reader, &json!({"name": hidden_name})).unwrap();
+        assert_eq!(r["entities"], json!([]), "leaked {hidden_name}");
+    }
+
+    // Normal `entity` and `entity_timeline` on shared name "Project Orion" show ONLY Normal data.
+    let norm_ent = entity(&f.ledger, &f.reader, &json!({"name": "Project Orion"})).unwrap();
+    assert_eq!(norm_ent["entities"].as_array().unwrap().len(), 1);
+    assert_eq!(norm_ent["entities"][0]["privacy"], 0);
+    assert!(!norm_ent.to_string().contains("privatevaultx"));
+
+    let norm_tl = entity_timeline(&f.ledger, &f.reader, &json!({"name": "Project Orion"})).unwrap();
+    assert_eq!(norm_tl["events"].as_array().unwrap().len(), 1);
+    assert_eq!(norm_tl["events"][0]["id"], normal);
+    assert!(!norm_tl.to_string().contains("PrivateVaultX"));
+
+    // Even a token with `private` scope MUST NOT see private entities when egress=true (default).
+    let priv_token = f
+        .ledger
+        .pair("priv-reader", &["recall", "private"])
+        .unwrap();
+    let egress_priv = entity(&f.ledger, &priv_token, &json!({"name": "PersonalDiaryZ"})).unwrap();
+    assert_eq!(egress_priv["entities"], json!([]));
+
+    // Local private reader with egress=false sees both Normal and Private entities and edges.
+    let local_ent = entity(
+        &f.ledger,
+        &priv_token,
+        &json!({"name": "PersonalDiaryZ", "egress": false}),
+    )
+    .unwrap();
+    assert_eq!(local_ent["entities"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        local_ent["entities"][0]["mentions"][0]["memory_id"],
+        priv_only["memory"]
+    );
+    let local_tl = entity_timeline(
+        &f.ledger,
+        &priv_token,
+        &json!({"name": "Project Orion", "egress": false}),
+    )
+    .unwrap();
+    assert_eq!(local_tl["events"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn retraction_change_hide_and_purge_cascade_cleanly_through_entity_graph() {
+    let f = Fixture::create();
+    // 1. Bi-temporal change updates current `entity` view and keeps full history in `entity_timeline`.
+    let v1 = f.adopt(
+        "fact",
+        "ticket",
+        "星桥展馆的门票编号是 AB-101。",
+        json!({"valid_at": "2024-01-01T00:00:00Z"}),
+    );
+    let v2 = f.adopt(
+        "fact",
+        "ticket",
+        "星桥展馆的门票编号改为 AB-202。",
+        json!({"action": "change", "target": v1, "valid_at": "2024-06-01T00:00:00Z"}),
+    );
+    let cur = entity(&f.ledger, &f.reader, &json!({"name": "星桥展馆"})).unwrap();
+    let edges = cur["entities"][0]["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0]["dst_name"], "ab-202");
+    assert_eq!(edges[0]["memory_id"], v2);
+
+    let tl = entity_timeline(&f.ledger, &f.reader, &json!({"name": "星桥展馆"})).unwrap();
+    let events = tl["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["id"], v1);
+    assert_eq!(events[0]["current"], false);
+    assert_eq!(events[1]["id"], v2);
+    assert_eq!(events[1]["current"], true);
+    let tl_edges = tl["edges"].as_array().unwrap();
+    assert_eq!(tl_edges.len(), 2);
+    assert_eq!(tl_edges[0]["dst_name"], "ab-101");
+    assert_eq!(tl_edges[0]["current"], false);
+    assert!(tl_edges[0]["invalid_at"].is_string());
+    assert_eq!(tl_edges[1]["dst_name"], "ab-202");
+    assert_eq!(tl_edges[1]["current"], true);
+
+    // 2. Retracting a bridging fact immediately stops multi-hop traversal across that edge!
+    let bridge = f.adopt(
+        "fact",
+        "bridge",
+        "Project Bridge uses GatewayX.",
+        json!({"valid_at": "2024-02-01T00:00:00Z"}),
+    );
+    let target = f.adopt(
+        "episode",
+        "gw_backup",
+        "GatewayX routes to BackupNode.",
+        json!({}),
+    );
+    let before_retract = f
+        .recall("context", json!({"query": "Project Bridge"}))
+        .unwrap();
+    assert!(before_retract.to_string().contains(&target));
+
+    f.adopt(
+        "fact",
+        "bridge",
+        "不再使用 GatewayX。",
+        json!({"action": "retract", "target": bridge, "valid_at": "2024-07-01T00:00:00Z"}),
+    );
+    let after_retract = f
+        .recall("context", json!({"query": "Project Bridge"}))
+        .unwrap();
+    assert!(!after_retract.to_string().contains(&target));
+    assert_eq!(
+        entity(&f.ledger, &f.reader, &json!({"name": "Project Bridge"})).unwrap()["entities"],
+        json!([])
+    );
+
+    // 3. Hiding and purging evidence cascade immediately.
+    let note = f
+        .owner(
+            "note",
+            json!({"text": "《清风手册》记录了 HarborGate 节点。"}),
+        )
+        .unwrap();
+    let note_ev = note["id"].as_str().unwrap();
+    let note_mem = note["memory"].as_str().unwrap();
+    assert_eq!(
+        entity(&f.ledger, &f.reader, &json!({"name": "清风手册"})).unwrap()["entities"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    f.ledger.hide(note_ev, false).unwrap();
+    assert_eq!(
+        entity(&f.ledger, &f.reader, &json!({"name": "清风手册"})).unwrap()["entities"],
+        json!([])
+    );
+    assert_eq!(
+        entity_timeline(&f.ledger, &f.reader, &json!({"name": "清风手册"})).unwrap()["events"],
+        json!([])
+    );
+
+    // Purge cascades DELETE to entity_mentions, entity_edges, entity_aliases, memory_links.
+    f.ledger.hide(note_ev, true).unwrap();
+    let remaining_mentions: i64 = f
+        .ledger
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM entity_mentions WHERE memory=?",
+                [note_mem],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(remaining_mentions, 0);
+}
+
+#[test]
+fn rebuild_graph_is_idempotent_and_supports_custom_entity_extractor_hook() {
+    let f = Fixture::create();
+    f.adopt(
+        "fact",
+        "m1",
+        "陶艺教室的预约编号是 JM-735，负责人 @alice。",
+        json!({}),
+    );
+    f.adopt(
+        "episode",
+        "m2",
+        "星海计划由 @captain 主持，参考《星桥手册》。",
+        json!({}),
+    );
+
+    let snapshot_tables = |ledger: &Ledger| -> Value {
+        ledger
+            .read(|db| {
+                let dump = |sql: &str| -> Result<Vec<String>> {
+                    let mut stmt = db.prepare(sql)?;
+                    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+                };
+                Ok(json!({
+                    "entities": dump("SELECT id||'|'||canonical||'|'||kind||'|'||privacy FROM entities ORDER BY id")?,
+                    "mentions": dump("SELECT entity||'|'||memory||'|'||start||'|'||end FROM entity_mentions ORDER BY entity,memory,start,end")?,
+                    "edges": dump("SELECT src||'|'||predicate||'|'||dst||'|'||memory FROM entity_edges ORDER BY src,predicate,dst,memory")?,
+                    "links": dump("SELECT src||'|'||dst||'|'||relation||'|'||origin FROM memory_links ORDER BY src,dst,relation,origin")?,
+                }))
+            })
+            .unwrap()
+    };
+
+    let stats1 = f.owner("rebuild_graph", json!({})).unwrap();
+    let snap1 = snapshot_tables(&f.ledger);
+    let stats2 = rebuild_graph(&f.ledger).unwrap();
+    let snap2 = snapshot_tables(&f.ledger);
+    assert_eq!(stats1, stats2);
+    assert_eq!(snap1, snap2);
+    assert!(stats1["entities"].as_u64().unwrap() >= 4);
+
+    // Custom EntityExtractor hook adds model-extracted entities, aliases, and edges.
+    rebuild_graph_with(&f.ledger, &StaticExtractor).unwrap();
+    let custom = entity(&f.ledger, &f.reader, &json!({"name": "star-sea"})).unwrap();
+    assert_eq!(custom["entities"].as_array().unwrap().len(), 1);
+    assert_eq!(custom["entities"][0]["canonical"], "星海计划");
+    assert_eq!(custom["entities"][0]["kind"], "project");
+    assert!(
+        custom["entities"][0]["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["predicate"] == "owned_by" && e["dst_name"] == "@captain")
+    );
+}
+
+#[test]
+fn graph_retriever_and_entity_ops_scale_cleanly_at_ten_thousand_memories() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Ledger::create(dir.path().join("scale10k")).unwrap();
+    let reader = ledger.pair("reader", &["recall"]).unwrap();
+
+    // Seed 10,000 active Normal memories (2-hop target pair + 9,998 background memories).
+    let (m_seed, m_hop2) = ledger
+        .write(|db| {
+            let (ev_a, _) = capture_local(
+                db,
+                "@notes",
+                &json!({"session":"s","source":"target-a","role":"user","text":"Project Zenith uses RelayCore."}),
+            )?;
+            let (ev_b, _) = capture_local(
+                db,
+                "@notes",
+                &json!({"session":"s","source":"target-b","role":"user","text":"RelayCore exports ArchiveCode ZK-909."}),
+            )?;
+            let (ev_bg, _) = capture_local(
+                db,
+                "@notes",
+                &json!({"session":"s","source":"bg-base","role":"user","text":"日常巡检记录"}),
+            )?;
+            let m_a = evernook_memory::propose(
+                db,
+                &json!({
+                    "kind": "episode",
+                    "slot": "target.a",
+                    "text": "Project Zenith uses RelayCore.",
+                    "materialize": true,
+                    "refs": [{"id": ev_a, "start": 0, "end": 30, "quote": "Project Zenith uses RelayCore."}]
+                }),
+            )?;
+            let m_b = evernook_memory::propose(
+                db,
+                &json!({
+                    "kind": "episode",
+                    "slot": "target.b",
+                    "text": "RelayCore exports ArchiveCode ZK-909.",
+                    "materialize": true,
+                    "refs": [{"id": ev_b, "start": 0, "end": 37, "quote": "RelayCore exports ArchiveCode ZK-909."}]
+                }),
+            )?;
+            let at = "2026-01-01T00:00:00.000000+00:00";
+            let mut ins_mem = db.prepare(
+                "INSERT INTO memories(id,kind,slot,body,action,privacy,valid,known,state,decided)
+                 VALUES (?1,'episode',?2,?3,'assert',0,?4,?4,'active',?4)",
+            )?;
+            let mut ins_ref =
+                db.prepare("INSERT INTO refs(memory,evidence,start,end) VALUES (?1,?2,0,6)")?;
+            let mut ins_fts = db.prepare("INSERT INTO memory_search VALUES (?1,?2)")?;
+            let bg_terms = evernook_storage::lexical::index_terms("日常巡检记录");
+            for i in 0..9998usize {
+                let id = format!("bgmem{:027}", i);
+                let slot = format!("bg.{i}");
+                let body = format!("日常巡检记录 站点{} 批次 BT-{:04}", i % 50, i % 200);
+                ins_mem.execute((&id, &slot, &body, at))?;
+                ins_ref.execute((&id, &ev_bg))?;
+                ins_fts.execute((&id, &bg_terms))?;
+            }
+            Ok((m_a, m_b))
+        })
+        .unwrap();
+
+    let rebuild_start = Instant::now();
+    let stats = rebuild_graph(&ledger).unwrap();
+    let rebuild_ms = rebuild_start.elapsed().as_millis();
+    assert_eq!(stats["memories"], 10_000);
+    // Bounded O(N) memory_links: capped per entity so shared codes never explode quadratically.
+    assert!(
+        stats["links"].as_u64().unwrap() <= 200_000,
+        "unexpected link explosion: {stats}"
+    );
+
+    // Measure 10k-scale recall + entity lookup latency.
+    let recall_start = Instant::now();
+    let packet = rpc(
+        &ledger,
+        &reader,
+        "context",
+        &json!({"query": "Project Zenith", "budget": 8192}),
+    )
+    .unwrap();
+    let recall_ms = recall_start.elapsed().as_millis();
+    let ids: Vec<&str> = packet["memories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&m_seed.as_str()));
+    assert!(ids.contains(&m_hop2.as_str()));
+
+    let entity_start = Instant::now();
+    let ent = entity(&ledger, &reader, &json!({"name": "Project Zenith"})).unwrap();
+    let entity_ms = entity_start.elapsed().as_millis();
+    assert_eq!(ent["entities"].as_array().unwrap().len(), 1);
+
+    eprintln!(
+        "10k-memory graph timings (debug): rebuild={rebuild_ms}ms, context={recall_ms}ms, entity={entity_ms}ms, stats={stats}"
+    );
+    // Generous debug-mode bounds to avoid CI flake while catching O(N^2) regressions.
+    assert!(
+        recall_ms < 2000,
+        "10k context recall too slow: {recall_ms}ms"
+    );
+    assert!(entity_ms < 500, "10k entity lookup too slow: {entity_ms}ms");
+}

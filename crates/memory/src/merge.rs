@@ -117,5 +117,6 @@ pub(crate) fn publish(db: &Connection, mut draft: Draft, key: &str, merge: Merge
             (&parent.kind, &parent.slot, parent.seq),
         )?;
     }
+    crate::entities::index_memory(db, key)?;
     Ok(())
 }

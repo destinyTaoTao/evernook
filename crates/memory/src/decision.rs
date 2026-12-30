@@ -97,6 +97,7 @@ fn decide(db: &Connection, m: &Record, approval: &str, accept: bool, tier: i64) 
         if m.kind == "fact" {
             link_citations(db, None, Some(&m.id))?;
         }
+        crate::entities::index_memory(db, &m.id)?;
     }
     Ok(())
 }

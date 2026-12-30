@@ -300,6 +300,7 @@ impl Draft {
         }
         if publish {
             index(db, key, &self.text)?;
+            crate::entities::index_memory(db, key)?;
         }
         Ok(())
     }

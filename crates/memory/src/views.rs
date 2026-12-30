@@ -406,6 +406,7 @@ pub(crate) fn import(ledger: &Ledger, data: &Value) -> Result<Value> {
             (id(), &key, &at),
         )?;
         index(db, &key, text)?;
+        crate::entities::index_memory(db, &key)?;
         remember(db, name, &before)?;
         Ok(json!({"id":key}))
     })

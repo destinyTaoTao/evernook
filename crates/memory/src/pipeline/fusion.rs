@@ -1,6 +1,6 @@
 //! Weighted Reciprocal Rank Fusion (RRF) with hard exact-code priority and
 //! calibrated similarity-floor filtering for vector-only candidates.
-use super::{FusedCandidate, Fusion, ScoredVector};
+use super::{FusedCandidate, Fusion, ScoredGraph, ScoredVector};
 use crate::record::Record;
 use std::collections::{HashMap, HashSet};
 
@@ -13,6 +13,7 @@ pub struct WeightedRrfFusion {
     pub k: f64,
     pub lexical_weight: f64,
     pub vector_weight: f64,
+    pub graph_weight: f64,
 }
 
 impl Default for WeightedRrfFusion {
@@ -21,6 +22,7 @@ impl Default for WeightedRrfFusion {
             k: DEFAULT_RRF_K,
             lexical_weight: 1.01,
             vector_weight: 1.0,
+            graph_weight: 0.75,
         }
     }
 }
@@ -31,6 +33,7 @@ impl Fusion for WeightedRrfFusion {
         exact: &[Record],
         lexical: &[Record],
         vector: &[ScoredVector],
+        graph: &[ScoredGraph],
     ) -> Vec<FusedCandidate> {
         let mut out = Vec::with_capacity(exact.len() + lexical.len().min(MAX_FUSED));
         let mut exact_ids = HashSet::with_capacity(exact.len());
@@ -78,6 +81,24 @@ impl Fusion for WeightedRrfFusion {
             // while borderline hits sit behind top lexical matches.
             let sim_scale = 0.95 + 0.05 * f64::from(hit.similarity.clamp(0.0, 1.0));
             let contrib = self.vector_weight * sim_scale / (self.k + (pos + 1) as f64);
+            merged
+                .entry(hit.record.id.clone())
+                .and_modify(|acc| {
+                    acc.score += contrib;
+                    acc.best_rank = acc.best_rank.min(pos);
+                })
+                .or_insert_with(|| Acc {
+                    record: hit.record.clone(),
+                    score: contrib,
+                    best_rank: pos,
+                });
+        }
+
+        for (pos, hit) in graph.iter().enumerate() {
+            if exact_ids.contains(hit.record.id.as_str()) {
+                continue;
+            }
+            let contrib = self.graph_weight / (self.k + (pos + 1) as f64);
             merged
                 .entry(hit.record.id.clone())
                 .and_modify(|acc| {
@@ -154,7 +175,7 @@ mod tests {
                 similarity: 0.88,
             },
         ];
-        let fused = fusion.fuse(&exact, &lexical, &vector);
+        let fused = fusion.fuse(&exact, &lexical, &vector, &[]);
         let ids: Vec<&str> = fused.iter().map(|c| c.record.id.as_str()).collect();
         // Exact-code stays first, then dual-lane consensus beats single-lane hits.
         assert_eq!(ids[0], "exact1");
@@ -169,8 +190,27 @@ mod tests {
     fn weighted_rrf_is_exact_order_preserving_for_lexical_only() {
         let fusion = WeightedRrfFusion::default();
         let lexical = vec![rec("a", 5, "a"), rec("b", 9, "b"), rec("c", 1, "c")];
-        let fused = fusion.fuse(&[], &lexical, &[]);
+        let fused = fusion.fuse(&[], &lexical, &[], &[]);
         let ids: Vec<&str> = fused.iter().map(|c| c.record.id.as_str()).collect();
         assert_eq!(ids, vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn weighted_rrf_integrates_graph_lane_for_multihop_recall_and_consensus() {
+        let fusion = WeightedRrfFusion::default();
+        let lexical = vec![rec("lex1", 1, "a"), rec("shared", 2, "b")];
+        let graph = vec![
+            ScoredGraph {
+                record: rec("shared", 2, "b"),
+                score: 0.6,
+            },
+            ScoredGraph {
+                record: rec("hop2", 3, "c"),
+                score: 0.3,
+            },
+        ];
+        let fused = fusion.fuse(&[], &lexical, &[], &graph);
+        let ids: Vec<&str> = fused.iter().map(|c| c.record.id.as_str()).collect();
+        assert_eq!(ids, vec!["shared", "lex1", "hop2"]);
     }
 }

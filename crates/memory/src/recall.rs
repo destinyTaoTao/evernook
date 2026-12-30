@@ -277,7 +277,20 @@ impl<'a> Request<'a> {
             None
         };
         let floor = self.similarity_floor.unwrap_or(DEFAULT_SIMILARITY_FLOOR);
-        let fused = search::fuse_scored(scope, &matching.exact, &matching.lexical, vectors, floor)?;
+        let graph_hits = if self.matched {
+            // Directed lookup mode relies on strict lexical/object filters.
+            Vec::new()
+        } else {
+            search::graph(scope, self.query)?
+        };
+        let fused = search::fuse_scored(
+            scope,
+            &matching.exact,
+            &matching.lexical,
+            vectors,
+            &graph_hits,
+            floor,
+        )?;
         let (leading, trailing): (Vec<FusedCandidate>, Vec<FusedCandidate>) =
             fused.into_iter().partition(|c| c.exact);
         let mut can_pack_trailing = true;
@@ -338,6 +351,7 @@ impl<'a> Request<'a> {
             && !self.deep
             && matching.records.is_empty()
             && vectors.is_empty()
+            && graph_hits.is_empty()
         {
             originals.situated(scope, &mut packet)?;
         }

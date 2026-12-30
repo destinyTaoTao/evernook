@@ -2,9 +2,10 @@
 //! `pipeline::fusion`). Keeps fact-alias resolution and visibility checks intact.
 use crate::{
     codes::Codes,
+    entities::graph_lane::GraphRetriever,
     pipeline::{
-        DEFAULT_SIMILARITY_FLOOR, FusedCandidate, Fusion, LaneOutput, RetrievalContext, VectorHit,
-        WeightedRrfFusion,
+        DEFAULT_SIMILARITY_FLOOR, FusedCandidate, Fusion, LaneOutput, RetrievalContext,
+        ScoredGraph, VectorHit, WeightedRrfFusion,
         retriever::{
             ExactCodeRetriever, LexicalRetriever, ProfileRetriever, RecentRetriever,
             VectorRetriever,
@@ -34,6 +35,7 @@ pub(crate) fn recent(scope: &Scope<'_>) -> Result<HashMap<String, Vec<Record>>> 
     let empty_codes = Codes::new("", false)?;
     let ctx = RetrievalContext {
         scope,
+        query: "",
         expression: "",
         codes: &empty_codes,
         vectors: &[],
@@ -52,6 +54,7 @@ pub(crate) fn profiles(scope: &Scope<'_>, expression: &str) -> Result<Vec<Record
     let empty_codes = Codes::new("", false)?;
     let ctx = RetrievalContext {
         scope,
+        query: "",
         expression,
         codes: &empty_codes,
         vectors: &[],
@@ -78,6 +81,7 @@ pub(crate) fn lexical(scope: &Scope<'_>, expression: &str, codes: &Codes) -> Res
     }
     let ctx = RetrievalContext {
         scope,
+        query: "",
         expression,
         codes,
         vectors: &[],
@@ -119,11 +123,31 @@ pub(crate) fn lexical(scope: &Scope<'_>, expression: &str, codes: &Codes) -> Res
     })
 }
 
+pub(crate) fn graph(scope: &Scope<'_>, query: &str) -> Result<Vec<ScoredGraph>> {
+    if query.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let empty_codes = Codes::new("", false)?;
+    let ctx = RetrievalContext {
+        scope,
+        query,
+        expression: "",
+        codes: &empty_codes,
+        vectors: &[],
+        similarity_floor: DEFAULT_SIMILARITY_FLOOR,
+    };
+    match run_retriever(&GraphRetriever, &ctx)? {
+        LaneOutput::Graph(rows) => Ok(rows),
+        _ => unreachable!("GraphRetriever always returns LaneOutput::Graph"),
+    }
+}
+
 pub(crate) fn fuse_scored(
     scope: &Scope<'_>,
     exact: &[Record],
     lexical: &[Record],
     vectors: &[VectorHit],
+    graph: &[ScoredGraph],
     similarity_floor: f32,
 ) -> Result<Vec<FusedCandidate>> {
     let scored_vectors = if vectors.is_empty() {
@@ -132,6 +156,7 @@ pub(crate) fn fuse_scored(
         let empty_codes = Codes::new("", false)?;
         let ctx = RetrievalContext {
             scope,
+            query: "",
             expression: "",
             codes: &empty_codes,
             vectors,
@@ -142,5 +167,5 @@ pub(crate) fn fuse_scored(
             _ => unreachable!("VectorRetriever always returns LaneOutput::Vector"),
         }
     };
-    Ok(WeightedRrfFusion::default().fuse(exact, lexical, &scored_vectors))
+    Ok(WeightedRrfFusion::default().fuse(exact, lexical, &scored_vectors, graph))
 }
