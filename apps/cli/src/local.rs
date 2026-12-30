@@ -3,7 +3,7 @@ use crate::{
     terminal::{line, quoted, trusted},
     viewer::Viewer,
 };
-use evernook_host::{connect, profiles};
+use evernook_host::{adapters, connect, profiles};
 use evernook_memory::owner;
 use evernook_models::Models;
 use evernook_storage::{Ledger, Result, turn_partner};
@@ -88,25 +88,43 @@ fn original(book: &Ledger, hide: bool) -> Result<()> {
 }
 
 fn pair(book: &Ledger, port: u16) -> Result<()> {
-    let host = match line("1 Codex  2 Claude Code  3 OpenCode  4 dsh  5 通用  回车取消 > ")?.trim()
+    let all = adapters::all();
+    let mut prompt = String::new();
+    for (idx, adapter) in all.iter().enumerate() {
+        if idx > 0 {
+            prompt.push_str("  ");
+        }
+        prompt.push_str(&format!("{} {}", idx + 1, adapter.display_name()));
+    }
+    prompt.push_str("  回车取消 > ");
+    let choice = line(&prompt)?;
+    let trimmed = choice.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let adapter = if let Ok(index) = trimmed.parse::<usize>()
+        && (1..=all.len()).contains(&index)
     {
-        "1" => "codex",
-        "2" => "claude",
-        "3" => "opencode",
-        "4" => "dsh",
-        "5" => "generic",
-        _ => return Ok(()),
+        all[index - 1]
+    } else if let Some(found) = adapters::find(trimmed) {
+        found
+    } else {
+        return Ok(());
     };
-    let mode = match line("新入口回车只读，1 采集 Normal，2 采集 Private > ")?.trim() {
-        "" => "",
-        "1" => "normal",
-        "2" => "private",
-        _ => return Ok(()),
+    let mode = if adapter.capture_modes().is_empty() {
+        ""
+    } else {
+        match line("新入口回车只读，1 采集 Normal，2 采集 Private > ")?.trim() {
+            "" => "",
+            "1" => "normal",
+            "2" => "private",
+            _ => return Ok(()),
+        }
     };
     let name = line("入口名可留空，已有同名入口沿用其权限 > ")?;
     let info = connect(
         book,
-        host,
+        adapter.id(),
         (!name.trim().is_empty()).then_some(name.trim()),
         port,
         mode,

@@ -1,6 +1,10 @@
 //! Trusted desktop pipe. The renderer has a narrower command surface than the CLI.
 use crate::{service::Service, viewer::Viewer};
-use evernook_host::{DshFollower, connect, follow_dsh, profiles};
+use evernook_host::{
+    DshFollower,
+    adapters::{self, CaptureMode},
+    connect, follow_dsh, profiles,
+};
 use evernook_memory::owner;
 use evernook_models::Models;
 use evernook_storage::{Error, Ledger, Result, identifier};
@@ -50,15 +54,17 @@ impl Owner<'_> {
             "profiles" | "flush" if empty => {
                 Ok(json!({"profiles":self.service.profiles(op=="flush")?}))
             }
+            "hosts" if empty => Ok(json!({"hosts": adapters::catalog()})),
             "connect" if count == 2 => {
                 let host = field("host")?;
                 let capture = field("capture")?;
-                if !matches!(host, "codex" | "claude" | "opencode" | "dsh" | "generic")
-                    || !matches!(capture, "off" | "normal" | "private")
-                {
+                let Some(adapter) = adapters::find(host) else {
+                    return Err("invalid_request".into());
+                };
+                if !matches!(capture, "off" | "normal" | "private") {
                     return Err("invalid_request".into());
                 }
-                if host == "dsh"
+                if adapter.supports(CaptureMode::LogSync)
                     && self
                         .follower
                         .as_ref()

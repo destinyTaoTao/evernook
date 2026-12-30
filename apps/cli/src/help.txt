@@ -21,7 +21,8 @@
 
 接入和采集
   pair <目录> <入口名> <权限...>  输出含凭据，请勿分享
-  connect <目录> codex|claude|opencode|dsh|generic [--port 8764] [--name 名称] [--capture normal|private]
+  connect <目录> <宿主> [--port 8764] [--name 名称] [--capture normal|private]
+    宿主支持: codex|claude|opencode|dsh|generic|cursor|windsurf|vscode|cline|roo|claude-desktop|zed|openclaw|gemini-cli
   serve [目录] [--port 8764] [--models 配置文件]
   mcp [--port 8764] [--token-file 文件] [--compact] [--matched-profiles]
   rpc <操作> [--port 8764]  从标准输入读取 JSON，凭据来自 EVERNOOK_TOKEN

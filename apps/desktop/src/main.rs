@@ -23,13 +23,22 @@ use tauri::{
 };
 
 #[derive(Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 enum Host {
     Codex,
     Claude,
     Opencode,
     Dsh,
     Generic,
+    Cursor,
+    Windsurf,
+    Vscode,
+    Cline,
+    Roo,
+    ClaudeDesktop,
+    Zed,
+    Openclaw,
+    GeminiCli,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -58,6 +67,7 @@ enum Action {
         host: Option<Host>,
     },
     Profiles,
+    Hosts {},
     Flush,
     Connect {
         host: Host,

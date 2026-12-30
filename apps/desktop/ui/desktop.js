@@ -47,6 +47,7 @@ const errors = {
   local_fixed_ntfs_required: "请选择本机固定 NTFS 磁盘上的日志。",
   local_volume_required: "请选择本机磁盘上的日志。",
   capture_already_enabled: "此入口已开启采集。重新生成只读配置不会撤销既有权限。",
+  capture_not_supported: "该宿主当前仅支持只读 MCP，不支持自动采集。",
   agent_profile_conflict: "此入口已有不同配置。为保护现有接入，未覆盖文件。",
   pairing_conflict: "已有的配对凭据不匹配，请核对助手使用的配置。",
   invalid_provider_config: "请核对服务地址、模型名称和环境变量名。不要输入密钥。",
