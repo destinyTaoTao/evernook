@@ -7,7 +7,7 @@ use evernook::service;
 use evernook_host::{Options, run_cli};
 use evernook_memory::owner;
 use evernook_models::Models;
-use evernook_storage::{Error, Ledger, Result};
+use evernook_storage::{DEFAULT_POOL_READERS, Error, Ledger, Result};
 use serde_json::{Value, json};
 use std::{
     env,
@@ -106,8 +106,15 @@ fn run(args: &[String]) -> Result<Option<Value>> {
     } else {
         options.port()?
     };
+    let pooled_service = matches!(op, "serve" | "local" | "desktop" | "watch");
     let book = if initialize && !root.try_exists()? {
-        Ledger::create(&root)?
+        let created = Ledger::create(&root)?;
+        if pooled_service {
+            created.enable_pool(DEFAULT_POOL_READERS)?;
+        }
+        created
+    } else if pooled_service {
+        Ledger::open_pooled(&root, DEFAULT_POOL_READERS)?
     } else {
         Ledger::open(&root)?
     };

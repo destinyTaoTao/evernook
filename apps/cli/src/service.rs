@@ -2,7 +2,7 @@
 use evernook_host::{Server, profiles, serve};
 use evernook_memory::{self as memory, checkpoint};
 use evernook_models::{Models, job_status, query_runs};
-use evernook_storage::{Ledger, Result, authorize, now, token_hash};
+use evernook_storage::{DEFAULT_POOL_READERS, Ledger, Result, authorize, now, token_hash};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -108,13 +108,14 @@ fn refresh_local_views(book: &Ledger) {
     if memory::flush_heat(book).is_err() {
         eprintln!("heat_save_failed");
     }
-    if memory::owner(book, "export", &serde_json::json!({"automatic":true})).is_err() {
+    if memory::export_if_changed(book).is_err() {
         eprintln!("view_refresh_failed");
     }
 }
 
 pub struct Service {
     book: Ledger,
+    owned_pool: bool,
     models: Arc<Models>,
     activity: Option<Arc<Activity>>,
     listener: Option<Server>,
@@ -134,20 +135,32 @@ impl Service {
         models: Arc<Models>,
         activity: Option<Arc<Activity>>,
     ) -> Result<Self> {
+        let owned_pool = !book.is_pooled();
+        if owned_pool {
+            book.enable_pool(DEFAULT_POOL_READERS)?;
+        }
         let ledger = book.clone();
         let rpc = models.clone();
         let observer = activity.clone();
-        let listener = serve(book, port, move |token, op, args| {
+        let listener = match serve(book, port, move |token, op, args| {
             let reply = dispatch(&ledger, &rpc, token, op, args)?;
             if let Some(observer) = &observer {
                 observer.record(token, op, &reply);
             }
             Ok(reply)
-        })?;
+        }) {
+            Ok(listener) => listener,
+            Err(err) => {
+                if owned_pool {
+                    book.close_pool();
+                }
+                return Err(err);
+            }
+        };
         let ledger = book.clone();
         let (stop, stopped) = mpsc::channel();
         let scheduler = Arc::clone(&models);
-        let worker = thread::Builder::new()
+        let worker = match thread::Builder::new()
             .name("organize".into())
             .spawn(move || {
                 let mut tick = 0;
@@ -165,9 +178,19 @@ impl Service {
                         _ => break,
                     }
                 }
-            })?;
+            }) {
+            Ok(worker) => worker,
+            Err(err) => {
+                drop(listener);
+                if owned_pool {
+                    book.close_pool();
+                }
+                return Err(err.into());
+            }
+        };
         Ok(Self {
             book: book.clone(),
+            owned_pool,
             models,
             activity,
             listener: Some(listener),
@@ -210,6 +233,9 @@ impl Drop for Service {
             let _ = thread.join();
         }
         refresh_local_views(&self.book);
+        if self.owned_pool {
+            self.book.close_pool();
+        }
     }
 }
 
