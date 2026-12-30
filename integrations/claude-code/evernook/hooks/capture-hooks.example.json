@@ -1,0 +1,49 @@
+{
+  "description": "OPT-IN TEMPLATE. Not loaded by default. Enable only after `evernook connect <ledger> claude --capture normal|private` created a capture pairing, by copying this file to hooks/hooks.json.",
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${EVERNOOK_BIN}\" agent-hook \"${EVERNOOK_CAPTURE_PROFILE}\"",
+            "timeout": 8
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${EVERNOOK_BIN}\" agent-hook \"${EVERNOOK_CAPTURE_PROFILE}\"",
+            "timeout": 8
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${EVERNOOK_BIN}\" agent-hook \"${EVERNOOK_CAPTURE_PROFILE}\"",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${EVERNOOK_BIN}\" agent-hook \"${EVERNOOK_CAPTURE_PROFILE}\"",
+            "timeout": 8
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,49 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "args": [
+              "agent-hook",
+              "/opt/book/agent-claude"
+            ],
+            "command": "/opt/Ever Nook/核心/evernook",
+            "timeout": 8,
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "args": [
+              "agent-hook",
+              "/opt/book/agent-claude"
+            ],
+            "command": "/opt/Ever Nook/核心/evernook",
+            "timeout": 3,
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "args": [
+              "agent-hook",
+              "/opt/book/agent-claude"
+            ],
+            "command": "/opt/Ever Nook/核心/evernook",
+            "timeout": 8,
+            "type": "command"
+          }
+        ]
+      }
+    ]
+  }
+}

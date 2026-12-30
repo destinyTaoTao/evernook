@@ -1,0 +1,19 @@
+{
+  "mcp": {
+    "servers": {
+      "evernook": {
+        "command": [
+          "/opt/Ever Nook/核心/evernook-mcp",
+          "mcp",
+          "--compact",
+          "--matched-profiles",
+          "--port",
+          "18765",
+          "--token-file",
+          "/opt/book/agent-opencode/recall.token"
+        ],
+        "type": "local"
+      }
+    }
+  }
+}

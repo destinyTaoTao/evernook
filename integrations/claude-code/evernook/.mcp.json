@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "evernook": {
+      "command": "${EVERNOOK_MCP_BIN}",
+      "args": [
+        "mcp",
+        "--compact",
+        "--matched-profiles",
+        "--port",
+        "${EVERNOOK_PORT:-18765}",
+        "--token-file",
+        "${EVERNOOK_RECALL_TOKEN_FILE}"
+      ]
+    }
+  }
+}

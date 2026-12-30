@@ -1,0 +1,29 @@
+[
+  {
+    "insert": [
+      {
+        "id": "trial-text-tools",
+        "name": "C:/book/agent-dsh/dsh_trial_guard.mjs"
+      },
+      {
+        "config": {
+          "args": [
+            "mcp",
+            "--compact",
+            "--matched-profiles",
+            "--port",
+            "18765",
+            "--token-file",
+            "C:/book/agent-dsh/recall.token"
+          ],
+          "command": "C:/Ever Nook/核心/evernook-mcp.exe",
+          "failOnStartupError": true,
+          "serverName": "evernook",
+          "transport": "stdio"
+        },
+        "id": "evernook-recall",
+        "name": "@deepseek-ai/dsh-mcp-client"
+      }
+    ]
+  }
+]

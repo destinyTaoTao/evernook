@@ -1,4 +1,5 @@
 //! Loopback transport and host adapters.
+pub mod adapters;
 mod agent;
 mod cli;
 mod connections;
