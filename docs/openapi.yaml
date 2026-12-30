@@ -1,0 +1,615 @@
+openapi: 3.1.0
+info:
+  title: EverNook Local Loopback API
+  version: "0.7.0"
+  description: >
+    Standardized loopback-only (127.0.0.1) REST v1 and MCP Streamable HTTP surface for EverNook.
+    All endpoints enforce strict loopback Host/Origin checks (rejecting browser cross-origin and
+    DNS-rebinding requests) and authenticate with paired `clients` Bearer tokens sharing identical
+    scopes (`recall`, `capture`, `private`, `confirm`, `private_confirm`, `browse`, `browse_jobs`)
+    as the encrypted `POST /rpc` endpoint.
+servers:
+  - url: http://127.0.0.1:8764
+    description: Default EverNook CLI service
+  - url: http://127.0.0.1:18765
+    description: Default EverNook Desktop / local service
+security:
+  - BearerAuth: []
+paths:
+  /v1/health:
+    get:
+      operationId: getHealth
+      summary: Check loopback service health and caller scopes
+      description: >
+        Verifies the Bearer token against the active `clients` table and returns service health,
+        version, authenticated entry name, and granted scopes.
+      responses:
+        "200":
+          description: Service is healthy and token is valid
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, version, entry, scopes]
+                properties:
+                  status:
+                    type: string
+                    const: ok
+                  version:
+                    type: string
+                  entry:
+                    type: string
+                  scopes:
+                    type: array
+                    items:
+                      type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /v1/openapi.json:
+    get:
+      operationId: getOpenApiSpec
+      summary: Retrieve the OpenAPI 3.1 specification as JSON
+      description: >
+        Returns the checked-in OpenAPI 3.1 specification (`docs/openapi.yaml`) rendered as JSON.
+        Requires valid loopback `Host` and rejects browser `Origin` headers.
+      security: []
+      responses:
+        "200":
+          description: OpenAPI 3.1 JSON document
+          content:
+            application/json:
+              schema:
+                type: object
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /v1/recall:
+    post:
+      operationId: recall
+      summary: Recall memories and verbatim evidence for a query
+      description: >
+        Dispatches to the `context` operation with `egress=true` by default. Requires `recall` scope.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [query]
+              properties:
+                query:
+                  type: string
+                topic:
+                  type: [string, "null"]
+                deep:
+                  type: boolean
+                  default: false
+                budget:
+                  type: integer
+                  minimum: 512
+                  maximum: 65536
+                  default: 16384
+                egress:
+                  type: boolean
+                  default: true
+                remote_embedding:
+                  type: boolean
+                  default: false
+                exclude_evidence:
+                  type: [string, "null"]
+                matched_profiles:
+                  type: boolean
+                  default: false
+      responses:
+        "200":
+          description: Memory recall packet
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /v1/map:
+    get:
+      operationId: getMemoryMap
+      summary: Get visible topic directory and recent previews
+      description: Dispatches to `memory_map` (`egress=true` by default). Requires `recall` scope.
+      parameters:
+        - name: budget
+          in: query
+          schema:
+            type: integer
+            minimum: 512
+            maximum: 65536
+            default: 4096
+        - name: egress
+          in: query
+          schema:
+            type: boolean
+            default: true
+      responses:
+        "200":
+          description: Topic directory packet
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /v1/topics/{topic}:
+    get:
+      operationId: readTopic
+      summary: List active memories in a topic or read quotes for one memory
+      description: Dispatches to `read_topic` (`egress=true` by default). Requires `recall` scope.
+      parameters:
+        - name: topic
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: memory_id
+          in: query
+          schema:
+            type: string
+        - name: budget
+          in: query
+          schema:
+            type: integer
+            minimum: 512
+            maximum: 65536
+            default: 8192
+        - name: egress
+          in: query
+          schema:
+            type: boolean
+            default: true
+      responses:
+        "200":
+          description: Topic items or quotes packet
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /v1/facts/{slot}:
+    get:
+      operationId: readFact
+      summary: Read a bitemporal fact by slot or fact key
+      description: Dispatches to `read_fact` (`egress=true` by default). Requires `recall` scope.
+      parameters:
+        - name: slot
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: valid_at
+          in: query
+          schema:
+            type: string
+        - name: known_at
+          in: query
+          schema:
+            type: string
+        - name: previous
+          in: query
+          schema:
+            type: boolean
+            default: false
+        - name: previous_for
+          in: query
+          schema:
+            type: string
+        - name: exclude_evidence
+          in: query
+          schema:
+            type: string
+        - name: include_quotes
+          in: query
+          schema:
+            type: boolean
+            default: false
+        - name: budget
+          in: query
+          schema:
+            type: integer
+            minimum: 512
+            maximum: 65536
+            default: 8192
+        - name: egress
+          in: query
+          schema:
+            type: boolean
+            default: true
+      responses:
+        "200":
+          description: Fact packet with optional verbatim quotes
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /v1/turns:
+    post:
+      operationId: captureTurn
+      summary: Atomically capture a user/assistant dialogue turn
+      description: Dispatches to `capture.turn`. Requires `capture` scope.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [session, turn, user, assistant]
+              properties:
+                session:
+                  type: string
+                turn:
+                  type: string
+                user:
+                  type: string
+                assistant:
+                  type: string
+                branch:
+                  type: string
+                  default: main
+                privacy:
+                  type: integer
+                  enum: [0, 1]
+                  default: 0
+                queued_at:
+                  oneOf:
+                    - type: string
+                    - type: integer
+                    - type: "null"
+      responses:
+        "200":
+          description: Turn capture receipt
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /v1/evidence:
+    post:
+      operationId: captureEvidence
+      summary: Capture a single raw evidence record
+      description: Dispatches to `capture`. Requires `capture` scope.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [session, source, role, text]
+              properties:
+                session:
+                  type: string
+                source:
+                  type: string
+                role:
+                  type: string
+                  enum: [user, assistant, tool]
+                text:
+                  type: string
+                occurred_at:
+                  oneOf:
+                    - type: string
+                    - type: integer
+                    - type: "null"
+                branch:
+                  type: string
+                  default: main
+                privacy:
+                  type: integer
+                  enum: [0, 1, 2]
+                  default: 0
+                stream:
+                  type: boolean
+                  default: false
+                receipt_details:
+                  type: boolean
+                  default: false
+                proposal:
+                  type: [string, "null"]
+                approve:
+                  type: [boolean, "null"]
+      responses:
+        "200":
+          description: Evidence capture receipt
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /v1/evidence/{id}:
+    get:
+      operationId: getEvidence
+      summary: Read one visible evidence record by ID
+      description: Dispatches to `evidence`. Requires `recall` scope (and `private` for Private tier).
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Evidence record
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /v1/proposals:
+    get:
+      operationId: listProposals
+      summary: List pending proposals awaiting confirmation
+      description: Dispatches to `proposal.list`. Requires isolated `confirm` (or `private_confirm`) scope.
+      responses:
+        "200":
+          description: Pending proposals array
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /v1/proposals/{id}/decision:
+    post:
+      operationId: decideProposal
+      summary: Accept or reject a pending proposal with an approval receipt
+      description: Dispatches to `proposal.decide`. Requires isolated `confirm` (or `private_confirm`) scope.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [approval_id]
+              properties:
+                approval_id:
+                  type: string
+                accept:
+                  type: boolean
+                  default: true
+      responses:
+        "200":
+          description: Proposal decision recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  decided:
+                    type: boolean
+                  memory_id:
+                    type: string
+                  accept:
+                    type: boolean
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /v1/changes:
+    get:
+      operationId: getChanges
+      summary: Poll incremental catalog changes using a signed cursor
+      description: Dispatches to `browse` with `resource=changes`. Requires `browse` scope.
+      parameters:
+        - name: cursor
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+      responses:
+        "200":
+          description: Incremental change feed page
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /mcp:
+    post:
+      operationId: mcpPost
+      summary: MCP Streamable HTTP JSON-RPC endpoint
+      description: >
+        Handles JSON-RPC 2.0 MCP requests (`initialize`, `server/discover`, `ping`, `tools/list`,
+        `tools/call`, `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list`)
+        over Streamable HTTP with `Authorization: Bearer <token>` and `Mcp-Session-Id`.
+      parameters:
+        - name: Mcp-Session-Id
+          in: header
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: JSON-RPC 2.0 response message
+          content:
+            application/json:
+              schema:
+                type: object
+        "202":
+          description: JSON-RPC notification accepted
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    get:
+      operationId: mcpGet
+      summary: MCP Streamable HTTP capability / SSE endpoint probe
+      description: >
+        Validates session and Bearer auth for Streamable HTTP MCP clients. Returns `405 Method Not Allowed`
+        when SSE streaming is not requested, or a short-lived empty SSE stream header when `Accept: text/event-stream`
+        is sent with a valid `Mcp-Session-Id`.
+      parameters:
+        - name: Mcp-Session-Id
+          in: header
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Server-Sent Events stream (optional)
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+    delete:
+      operationId: mcpDelete
+      summary: Terminate an MCP Streamable HTTP session
+      parameters:
+        - name: Mcp-Session-Id
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Session closed
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      description: Paired EverNook client token from `evernook pair` or `evernook connect`.
+  schemas:
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+  responses:
+    BadRequest:
+      description: Malformed request or invalid arguments
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    Unauthorized:
+      description: Missing or invalid Bearer token
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    Forbidden:
+      description: Forbidden origin/host or insufficient token scope
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    NotFound:
+      description: Resource or route not found
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    MethodNotAllowed:
+      description: HTTP method not allowed for this route
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    Conflict:
+      description: Conflict with an existing source or proposal revision
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"

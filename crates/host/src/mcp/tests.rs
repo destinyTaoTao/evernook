@@ -60,6 +60,41 @@ fn stdio_lists_only_read_tools_without_querying_the_ledger() {
         replies[4]["result"]["supportedVersions"],
         json!(["2026-07-28"])
     );
+    // Bilingual descriptions must carry both English and Chinese guidance.
+    assert!(tools[0]["description"].as_str().unwrap().contains("Recall"));
+    assert!(
+        tools[0]["description"]
+            .as_str()
+            .unwrap()
+            .contains("按问题召回")
+    );
+    // Stdio exposes read-only resources list without querying the ledger.
+    let res = exchange(
+        &client,
+        vec![
+            json!({"jsonrpc":"2.0","id":"r1","method":"resources/list"}),
+            json!({"jsonrpc":"2.0","id":"r2","method":"resources/templates/list"}),
+            json!({"jsonrpc":"2.0","id":"w1","method":"tools/call","params":{"name":"remember","arguments":{"text":"denied"}}}),
+        ],
+    );
+    let uris: Vec<&str> = res[0]["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["uri"].as_str().unwrap())
+        .collect();
+    assert!(uris.contains(&"evernook://views/soul"));
+    assert!(uris.contains(&"evernook://views/user"));
+    assert!(uris.contains(&"evernook://views/active"));
+    assert!(uris.contains(&"evernook://views/memory"));
+    assert_eq!(
+        res[1]["result"]["resourceTemplates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(res[2]["error"]["code"], -32602);
 }
 
 fn call(name: &str, arguments: Value) -> Value {
