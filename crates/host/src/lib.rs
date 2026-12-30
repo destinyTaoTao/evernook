@@ -8,6 +8,7 @@ mod headless;
 mod maneki;
 mod mcp;
 mod rpc;
+mod server;
 mod wire;
 
 pub use agent::{Agent, profiles};

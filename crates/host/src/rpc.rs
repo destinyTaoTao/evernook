@@ -19,7 +19,10 @@ use serde_json::{Value, json};
 use socket2::{Domain, Socket, Type};
 use subtle::ConstantTimeEq;
 
-use crate::wire::{Ciphers, NONCE, TAG};
+use crate::{
+    server::{self, HttpResponse, mcp_http::McpSessions},
+    wire::{Ciphers, NONCE, TAG},
+};
 
 pub(crate) const MAX_REQUEST: usize = 512 * 1024;
 const MAX_HEAD: usize = 16 * 1024;
@@ -207,8 +210,32 @@ impl<S: Borrow<TcpStream>> Reader<S> {
         })
     }
 
-    fn body(&mut self, headers: &[httparse::Header<'_>]) -> Result<Vec<u8>> {
-        self.fixed_body(headers, MAX_REQUEST)
+    fn optional_body(
+        &mut self,
+        headers: &[httparse::Header<'_>],
+        limit: usize,
+    ) -> std::result::Result<Option<Vec<u8>>, &'static str> {
+        if has_header(headers, "Transfer-Encoding") {
+            return Err("invalid_request");
+        }
+        let Some(raw_len) = header(headers, "Content-Length") else {
+            return Ok(None);
+        };
+        let length: usize = raw_len.trim().parse().map_err(|_| "invalid_request")?;
+        if length == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        if length > limit {
+            return Err("payload_too_large");
+        }
+        let mut body = Vec::with_capacity(length);
+        while body.len() < length {
+            let data = self.available().map_err(|_| UNAVAILABLE)?;
+            let n = data.len().min(length - body.len());
+            body.extend_from_slice(&data[..n]);
+            self.input.consume(n);
+        }
+        Ok(Some(body))
     }
 
     fn fixed_body(&mut self, headers: &[httparse::Header<'_>], limit: usize) -> Result<Vec<u8>> {
@@ -226,6 +253,10 @@ impl<S: Borrow<TcpStream>> Reader<S> {
             self.input.consume(n);
         }
         Ok(body)
+    }
+
+    fn body(&mut self, headers: &[httparse::Header<'_>]) -> Result<Vec<u8>> {
+        self.fixed_body(headers, MAX_REQUEST)
     }
 
     fn chunks(&mut self, limit: usize) -> Result<Vec<u8>> {
@@ -735,7 +766,8 @@ fn serve_with_idle(
         .name("evernook-rpc".into())
         .spawn(move || {
             let queue = Arc::new(ConnectionQueue::new());
-            let key_cache = Arc::new(KeyCache::new(ledger));
+            let key_cache = Arc::new(KeyCache::new(ledger.clone()));
+            let mcp_sessions = Arc::new(McpSessions::default());
             let host = address(port).to_string();
             let mut workers: Vec<JoinHandle<()>> = Vec::with_capacity(WORKER_POOL_SIZE);
 
@@ -752,6 +784,8 @@ fn serve_with_idle(
                     let cancel = Arc::clone(&shutdown);
                     let dispatch = Arc::clone(&dispatch);
                     let cache = Arc::clone(&key_cache);
+                    let ledger = ledger.clone();
+                    let sessions = Arc::clone(&mcp_sessions);
                     let expected_host = host.clone();
                     if let Ok(worker) = thread::Builder::new()
                         .name("evernook-rpc-worker".into())
@@ -761,7 +795,9 @@ fn serve_with_idle(
                                 serve_connection(
                                     stream,
                                     &expected_host,
+                                    &ledger,
                                     &cache,
+                                    &sessions,
                                     &*dispatch,
                                     &cancel,
                                     &q.queued,
@@ -788,10 +824,13 @@ fn serve_with_idle(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_connection(
     stream: TcpStream,
     expected_host: &str,
+    ledger: &Ledger,
     key_cache: &KeyCache,
+    mcp_sessions: &McpSessions,
     dispatch: &Dispatch,
     stop: &Arc<AtomicBool>,
     queued: &Arc<AtomicUsize>,
@@ -818,67 +857,196 @@ fn serve_connection(
         }
         first = false;
 
-        let (status, body, keep_alive) =
-            match handle_request(&mut reader, expected_host, key_cache, dispatch) {
-                Ok((body, client_keep_alive)) => {
-                    let keep = client_keep_alive
-                        && !stop.load(Ordering::Acquire)
-                        && queued.load(Ordering::Acquire) == 0;
-                    ("200 OK", body, keep)
-                }
-                Err(Error(e)) if e == "storage_unavailable" => {
-                    ("503 Service Unavailable", vec![], false)
-                }
-                Err(Error(e)) if e == UNAVAILABLE => break,
-                Err(_) => ("403 Forbidden", vec![], false),
-            };
+        let Some(response) = handle_http_request(
+            &mut reader,
+            expected_host,
+            ledger,
+            key_cache,
+            mcp_sessions,
+            dispatch,
+            stop,
+            queued,
+        ) else {
+            break;
+        };
         // Commit may precede a disconnect. The caller can replay by source.
-        if reply(reader.stream(), status, &body, keep_alive).is_err() || !keep_alive {
+        if write_http_response(reader.stream(), &response).is_err() || !response.keep_alive {
             break;
         }
     }
 }
 
-fn reply(mut stream: &TcpStream, status: &str, body: &[u8], keep_alive: bool) -> io::Result<()> {
-    let connection = if keep_alive { "keep-alive" } else { "close" };
-    let mut packet = Vec::with_capacity(160 + body.len());
+fn write_http_response(mut stream: &TcpStream, resp: &HttpResponse) -> io::Result<()> {
+    let connection = if resp.keep_alive {
+        "keep-alive"
+    } else {
+        "close"
+    };
+    let mut packet = Vec::with_capacity(224 + resp.body.len());
     write!(
         packet,
-        "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n",
-        body.len()
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: {connection}\r\n",
+        resp.status,
+        resp.content_type,
+        resp.body.len()
     )?;
-    packet.extend_from_slice(body);
+    for (name, value) in &resp.extra_headers {
+        write!(packet, "{name}: {value}\r\n")?;
+    }
+    packet.extend_from_slice(b"\r\n");
+    packet.extend_from_slice(&resp.body);
     stream.write_all(&packet)
 }
 
-fn handle_request(
+#[allow(clippy::too_many_arguments)]
+fn handle_http_request(
     reader: &mut Reader<TcpStream>,
     expected_host: &str,
+    ledger: &Ledger,
     key_cache: &KeyCache,
+    mcp_sessions: &McpSessions,
     dispatch: &Dispatch,
-) -> Result<(Vec<u8>, bool)> {
-    let head = reader.head()?;
+    stop: &Arc<AtomicBool>,
+    queued: &Arc<AtomicUsize>,
+) -> Option<HttpResponse> {
+    let head = match reader.head() {
+        Ok(head) => head,
+        Err(Error(e)) if e == UNAVAILABLE => return None,
+        Err(_) => {
+            return Some(HttpResponse {
+                status: "403 Forbidden",
+                content_type: "application/octet-stream",
+                body: Vec::new(),
+                extra_headers: Vec::new(),
+                keep_alive: false,
+            });
+        }
+    };
     let mut fields = [httparse::EMPTY_HEADER; 64];
     let mut request = httparse::Request::new(&mut fields);
-    if !request.parse(&head).is_ok_and(|s| s.is_complete())
-        || request.method != Some("POST")
-        || request.path != Some("/rpc")
-        || header(request.headers, "Host") != Some(expected_host)
-        || has_header(request.headers, "Origin")
-        || !header(request.headers, "Content-Type")
-            .is_some_and(|v| v.eq_ignore_ascii_case("application/octet-stream"))
-    {
-        return Err(AUTH.into());
+    if !request.parse(&head).is_ok_and(|s| s.is_complete()) {
+        return Some(HttpResponse {
+            status: "403 Forbidden",
+            content_type: "application/octet-stream",
+            body: Vec::new(),
+            extra_headers: Vec::new(),
+            keep_alive: false,
+        });
     }
-    let client_keep_alive = wants_keep_alive(request.version, request.headers);
-    let client = header(request.headers, "X-Evernook-Client").ok_or(AUTH)?;
+    let method = request.method.unwrap_or_default();
+    let raw_target = request.path.unwrap_or_default();
+    let path_only = raw_target.split_once('?').map_or(raw_target, |(p, _)| p);
+    let headers = request.headers;
+    let is_standard_api = path_only == "/mcp" || path_only.starts_with("/v1/");
+
+    // Reject DNS rebinding (wrong Host) and browser cross-origin requests (any Origin)
+    // across ALL routes on this loopback listener.
+    if header(headers, "Host") != Some(expected_host) || has_header(headers, "Origin") {
+        if is_standard_api {
+            return Some(HttpResponse::error(
+                "403 Forbidden",
+                "forbidden_origin",
+                "Loopback Host required and browser Origin headers are rejected",
+                false,
+            ));
+        }
+        return Some(HttpResponse {
+            status: "403 Forbidden",
+            content_type: "application/octet-stream",
+            body: Vec::new(),
+            extra_headers: Vec::new(),
+            keep_alive: false,
+        });
+    }
+
+    let can_keep_alive = wants_keep_alive(request.version, headers)
+        && !stop.load(Ordering::Acquire)
+        && queued.load(Ordering::Acquire) == 0;
+
+    if path_only == "/rpc" {
+        if method != "POST"
+            || !header(headers, "Content-Type")
+                .is_some_and(|v| v.eq_ignore_ascii_case("application/octet-stream"))
+        {
+            return Some(HttpResponse {
+                status: "403 Forbidden",
+                content_type: "application/octet-stream",
+                body: Vec::new(),
+                extra_headers: Vec::new(),
+                keep_alive: false,
+            });
+        }
+        let (status, body, keep_alive) =
+            match handle_rpc_request(reader, headers, key_cache, dispatch) {
+                Ok(body) => ("200 OK", body, can_keep_alive),
+                Err(Error(e)) if e == "storage_unavailable" => {
+                    ("503 Service Unavailable", vec![], false)
+                }
+                Err(Error(e)) if e == UNAVAILABLE => return None,
+                Err(_) => ("403 Forbidden", vec![], false),
+            };
+        return Some(HttpResponse {
+            status,
+            content_type: "application/octet-stream",
+            body,
+            extra_headers: Vec::new(),
+            keep_alive,
+        });
+    }
+
+    if is_standard_api {
+        let body = match reader.optional_body(headers, MAX_REQUEST) {
+            Ok(body) => body,
+            Err(code) if code == UNAVAILABLE => return None,
+            Err(code) => return Some(server::error_response(Error::from(code), false)),
+        };
+        let resp = if path_only == "/mcp" {
+            server::mcp_http::handle(
+                method,
+                headers,
+                body.as_deref(),
+                ledger,
+                dispatch,
+                mcp_sessions,
+                can_keep_alive,
+            )
+        } else {
+            server::rest::handle(
+                method,
+                raw_target,
+                headers,
+                body.as_deref(),
+                ledger,
+                dispatch,
+                can_keep_alive,
+            )
+        };
+        return Some(resp);
+    }
+
+    Some(HttpResponse {
+        status: "403 Forbidden",
+        content_type: "application/octet-stream",
+        body: Vec::new(),
+        extra_headers: Vec::new(),
+        keep_alive: false,
+    })
+}
+
+fn handle_rpc_request(
+    reader: &mut Reader<TcpStream>,
+    headers: &[httparse::Header<'_>],
+    key_cache: &KeyCache,
+    dispatch: &Dispatch,
+) -> Result<Vec<u8>> {
+    let client = header(headers, "X-Evernook-Client").ok_or(AUTH)?;
     let mut id = [0u8; 32];
     if client.bytes().any(|b| b.is_ascii_uppercase())
         || hex::decode_to_slice(client, &mut id).is_err()
     {
         return Err(AUTH.into());
     }
-    let message = reader.body(request.headers)?;
+    let message = reader.body(headers)?;
     let ciphers = key_cache
         .get(&id)
         .map_err(|_| "storage_unavailable")?
@@ -901,8 +1069,7 @@ fn handle_request(
     if bytes.len() + NONCE + TAG > MAX_REQUEST {
         bytes = br#"{"error":"invalid_response"}"#.to_vec();
     }
-    let sealed = ciphers.seal_response(&id, &message[..NONCE], &bytes)?;
-    Ok((sealed, client_keep_alive))
+    ciphers.seal_response(&id, &message[..NONCE], &bytes)
 }
 
 #[cfg(test)]
