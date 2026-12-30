@@ -63,6 +63,7 @@ mod views;
 mod visibility;
 pub use heat::flush_heat;
 pub use recall::{context, validate_context};
+pub use views::export_if_changed;
 
 pub use projection::{current_kind, history_candidates, projection};
 pub use proposal::propose;

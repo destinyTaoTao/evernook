@@ -631,3 +631,104 @@ fn graph_merge_links_are_resolved_from_the_derived_memory_and_its_parents() {
     let detail = v.read("memory_detail", json!({"id":merged})).unwrap();
     assert_eq!(detail["merge_of"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn evidence_search_fts_prefilter_matches_ascii_cjk_mixed_and_punctuation_identically() {
+    let v = View::new();
+    let f = &v.f;
+    let samples = [
+        "Alpha-Beta_99 记录完成",
+        "alpha beta 空格分隔",
+        "编号 JM-735 在东楼",
+        "编号 JM 735 仅空格",
+        "桂花茶会准备两盒乌龙茶叶",
+        "单字纸测试样本",
+        "纯符号样本 ---///### 结尾",
+        "特殊混合 AR_%🧭纸张说明",
+    ];
+    let mut ids = Vec::new();
+    for (i, body) in samples.iter().enumerate() {
+        let id = f.capture(body);
+        // Pin distinct descending recording times for deterministic ordering checks.
+        f.ledger
+            .write(|db| {
+                db.execute(
+                    "UPDATE evidence SET recorded=?1 WHERE id=?2",
+                    (
+                        format!("2026-01-01T00:00:{i:02}.000000+00:00"),
+                        id.as_str().unwrap(),
+                    ),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        ids.push((id.as_str().unwrap().to_owned(), (*body).to_owned()));
+    }
+    // Hidden and private evidence must never leak into Normal search results.
+    let hidden = f.capture("Alpha-Beta_99 已隐藏");
+    f.ledger.hide(hidden.as_str().unwrap(), false).unwrap();
+    f.owner(
+        "note",
+        json!({"text":"Alpha-Beta_99 私密","privacy":"private"}),
+    )
+    .unwrap();
+
+    for query in [
+        "alpha-beta_99",
+        "ALPHA",
+        "JM-735",
+        "jm 735",
+        "桂花茶会",
+        "乌龙",
+        "纸",
+        "ar_%🧭",
+        "---///###",
+        "不存在的短语",
+    ] {
+        let expected: Vec<String> = ids
+            .iter()
+            .rev()
+            .filter(|(_, body)| {
+                body.to_ascii_lowercase()
+                    .contains(&query.to_ascii_lowercase())
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let res = v
+            .read("evidence", json!({"search": query, "limit": 25}))
+            .unwrap();
+        let actual: Vec<String> = res["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            res["total"].as_u64().unwrap() as usize,
+            expected.len(),
+            "query={query}"
+        );
+        assert_eq!(actual, expected, "query={query}");
+        for item in res["items"].as_array().unwrap() {
+            let start = item["match_start"].as_u64().unwrap() as usize;
+            let end = item["match_end"].as_u64().unwrap() as usize;
+            assert_eq!(end - start, query.chars().count(), "query={query}");
+        }
+    }
+
+    // Verify cursor pagination across FTS-prefiltered evidence search.
+    let page1 = v
+        .read("evidence", json!({"search": "编号", "limit": 1}))
+        .unwrap();
+    assert_eq!(page1["total"], 2);
+    assert_eq!(page1["items"][0]["id"], ids[3].0);
+    let page2 = v
+        .read(
+            "evidence",
+            json!({"search": "编号", "limit": 1, "cursor": page1["next_cursor"]}),
+        )
+        .unwrap();
+    assert_eq!(page2["total"], 2);
+    assert_eq!(page2["items"][0]["id"], ids[2].0);
+    assert!(page2["next_cursor"].is_null());
+}

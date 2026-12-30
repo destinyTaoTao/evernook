@@ -3,6 +3,7 @@ use evernook_storage::{Result, lexical::index_terms};
 use rusqlite::{Connection, OptionalExtension, Params, Row, types::ValueRef};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 pub(crate) const KINDS: &[&str] = &[
     "soul",
@@ -98,17 +99,59 @@ impl Record {
         })
     }
 
+    pub fn item_with_sources(&self, sources: Vec<Value>) -> Value {
+        json!({"id":self.id,"kind":self.kind,"slot":self.slot,"text":self.body,
+            "valid_at":self.valid,"known_at":self.decided,"expires_at":self.expires,
+            "action":self.action,"privacy":self.privacy,"sources":sources})
+    }
+
     pub fn item(&self, db: &Connection) -> Result<Value> {
         let sources = rows(
             db,
             "SELECT evidence AS id,start,end FROM refs WHERE memory=? ORDER BY evidence,start,end",
             [&self.id],
         )?;
-        Ok(
-            json!({"id":self.id,"kind":self.kind,"slot":self.slot,"text":self.body,
-            "valid_at":self.valid,"known_at":self.decided,"expires_at":self.expires,
-            "action":self.action,"privacy":self.privacy,"sources":sources}),
-        )
+        Ok(self.item_with_sources(sources))
+    }
+}
+
+pub(crate) fn fetch_refs(db: &Connection, keys: &[&str]) -> Result<HashMap<String, Vec<Value>>> {
+    let mut grouped: HashMap<String, Vec<Value>> = HashMap::new();
+    if keys.is_empty() {
+        return Ok(grouped);
+    }
+    let encoded = serde_json::to_string(keys)?;
+    let mut stmt = db.prepare_cached(
+        "SELECT memory,evidence,start,end FROM refs
+        WHERE memory IN (SELECT value FROM json_each(?))
+        ORDER BY memory,evidence,start,end",
+    )?;
+    let mut cursor = stmt.query([encoded])?;
+    while let Some(row) = cursor.next()? {
+        let memory: String = row.get(0)?;
+        let evidence: String = row.get(1)?;
+        let start: i64 = row.get(2)?;
+        let end: i64 = row.get(3)?;
+        grouped
+            .entry(memory)
+            .or_default()
+            .push(json!({"id":evidence,"start":start,"end":end}));
+    }
+    Ok(grouped)
+}
+
+pub(crate) fn items(db: &Connection, records: &[Record]) -> Result<Vec<Value>> {
+    match records {
+        [] => Ok(Vec::new()),
+        [single] => Ok(vec![single.item(db)?]),
+        _ => {
+            let keys: Vec<&str> = records.iter().map(|r| r.id.as_str()).collect();
+            let refs = fetch_refs(db, &keys)?;
+            Ok(records
+                .iter()
+                .map(|row| row.item_with_sources(refs.get(&row.id).cloned().unwrap_or_default()))
+                .collect())
+        }
     }
 }
 

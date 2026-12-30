@@ -4,12 +4,7 @@ use super::{
     Originals, Source,
     situated::{complete_source, destination, meeting, meeting_followup, same_day},
 };
-use crate::{
-    fact_key,
-    packet::{add, size},
-    record::Record,
-    visibility::Scope,
-};
+use crate::{fact_key, packet::Packet, record::Record, visibility::Scope};
 use evernook_storage::{Result, lexical::normalize};
 use serde_json::{Value, json};
 
@@ -124,8 +119,8 @@ pub(super) fn lookup(text: &str) -> bool {
 }
 
 impl Originals<'_> {
-    pub fn history_hint(&self, scope: &Scope<'_>, packet: &mut Value) -> Result<()> {
-        if packet["truncated"] != false {
+    pub fn history_hint(&self, scope: &Scope<'_>, packet: &mut Packet) -> Result<()> {
+        if packet.value()["truncated"] != false {
             return Ok(());
         }
         let Some(request) = Request::parse(self.query) else {
@@ -137,27 +132,26 @@ impl Originals<'_> {
         if self.skipped.contains(&source.id) {
             return Ok(());
         }
-        let mut facts = packet["memories"]
-            .as_array()
-            .ok_or("invalid_context")?
+        let mut facts = packet
+            .layer("memories")
             .iter()
             .enumerate()
             .filter(|(_, row)| row["kind"] == "fact");
         if let Some((i, shown)) = facts.next() {
             if shown["id"] == row.id && facts.next().is_none() {
-                packet["memories"][i]["check_previous"] = Value::Bool(true);
-                if size(packet) > self.access.budget {
-                    packet["memories"][i]
-                        .as_object_mut()
-                        .unwrap()
-                        .remove("check_previous");
-                }
+                packet.try_set_bool_field(
+                    "memories",
+                    i,
+                    "check_previous",
+                    true,
+                    self.access.budget,
+                );
             }
         } else {
             let mut item = row.item(scope.db)?;
             item["check_previous"] = Value::Bool(true);
-            let limit = self.access.budget.min(size(packet) + 1024);
-            add(packet, "memories", item, limit, limit, true, 1);
+            let limit = self.access.budget.min(packet.bytes() + 1024);
+            packet.add("memories", item, limit, limit, true, 1);
         }
         Ok(())
     }

@@ -2,9 +2,9 @@
 //! select one approved citation or point at a visible, confirmed meeting.
 use super::{Originals, Source};
 use crate::{
-    citations::available,
+    citations::available_with_body,
     han_bigrams,
-    packet::{add, size},
+    packet::Packet,
     prior_codes,
     projection::projection,
     record::{Record, by_id, spans},
@@ -290,7 +290,14 @@ fn followup(scope: &Scope<'_>, source: &Source, cue: &str, plan: Option<&str>) -
     if pairs.is_empty() || pairs.len() > 24 {
         return Ok(true);
     }
-    let words = pairs.into_iter().collect::<Vec<_>>().join(" ");
+    let mut words = String::with_capacity(pairs.len() * 7);
+    for (i, (a, b)) in pairs.into_iter().enumerate() {
+        if i > 0 {
+            words.push(' ');
+        }
+        words.push(a);
+        words.push(b);
+    }
     let mut expression = query_expression(&words, false);
     if let Some(value) = plan.filter(|s| s.contains(|c: char| c.is_ascii_digit())) {
         expression.push_str(&format!(" OR ({})", query_expression(value, true)));
@@ -426,10 +433,10 @@ pub(super) fn complete_source(scope: &Scope<'_>, row: &Record) -> Result<Option<
 }
 
 impl Originals<'_> {
-    pub fn situated(&self, scope: &Scope<'_>, packet: &mut Value) -> Result<()> {
+    pub fn situated(&self, scope: &Scope<'_>, packet: &mut Packet) -> Result<()> {
         if !self.access.egress
-            || packet["truncated"] != false
-            || !packet["evidence"].as_array().is_some_and(Vec::is_empty)
+            || packet.value()["truncated"] != false
+            || !packet.layer("evidence").is_empty()
             || !self.originals.is_empty()
         {
             return Ok(());
@@ -438,41 +445,33 @@ impl Originals<'_> {
         let Some(cue) = Cue::detect(&query) else {
             return Ok(());
         };
-        let Some(row) = cue.select(scope, packet)? else {
+        let Some(row) = cue.select(scope, packet.value())? else {
             return Ok(());
         };
         let Some(source) = complete_source(scope, &row)? else {
             return Ok(());
         };
-        if self.skipped.contains(&source.id) || !cue.supported(scope, packet, &row, &source)? {
+        if self.skipped.contains(&source.id)
+            || !cue.supported(scope, packet.value(), &row, &source)?
+        {
             return Ok(());
         }
-        let total = self.access.budget.min(size(packet) + 1024);
+        let total = self.access.budget.min(packet.bytes() + 1024);
         // A revision may confirm the new place while the wording of its
         // original is ineligible for automatic disclosure. Keep that boundary.
-        let quotable = available(scope, &source.id, &[])?.is_none();
+        let quotable = available_with_body(scope, &source.id, Some(&source.body), &[])?.is_none();
         let arrival = matches!(cue, Cue::Arrival);
         if arrival {
             let mut item = row.item(scope.db)?;
             item["possible_destination"] = Value::Bool(true);
-            if !add(packet, "memories", item, total, total, true, 1) {
+            if !packet.add("memories", item, total, total, true, 1) {
                 return Ok(());
             }
         }
-        if quotable
-            && !add(
-                packet,
-                "evidence",
-                source.item(false),
-                total,
-                total,
-                true,
-                1,
-            )
-            && arrival
+        if quotable && !packet.add("evidence", source.item(false), total, total, true, 1) && arrival
         {
             // Never spend a tight budget on just half of a suggested pair.
-            packet["memories"].as_array_mut().unwrap().pop();
+            packet.pop("memories");
         }
         Ok(())
     }

@@ -1,9 +1,9 @@
 //! Navigation shares the same authorized snapshot and projection as retrieval.
 use crate::{
     arguments as args,
-    packet::{Access, add, add_quotes, size},
-    projection::projection,
-    record::{Record, exists, rows},
+    packet::{Access, Packet, add_quotes},
+    projection::{cached_topic_index, projection},
+    record::{Record, exists, items, rows},
     redact_for_egress,
     visibility::Scope,
 };
@@ -12,41 +12,43 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 
 pub(crate) fn index(scope: &Scope<'_>, preview: bool, egress: bool) -> Result<Vec<Value>> {
-    let columns = if preview {
-        ", latest AS (
+    cached_topic_index(scope, preview, egress, || {
+        let columns = if preview {
+            ", latest AS (
           SELECT topic,id,decided,count(*) OVER (PARTITION BY topic) AS count,
                  row_number() OVER (PARTITION BY topic ORDER BY decided DESC,seq DESC) AS pos FROM visible)
           SELECT l.topic,l.count,l.decided AS updated_at,m.body FROM latest l JOIN memories m ON m.id=l.id
           WHERE l.pos=1 ORDER BY l.decided DESC,l.topic"
-    } else {
-        "SELECT topic,count(*) AS count,max(decided) AS updated_at
+        } else {
+            "SELECT topic,count(*) AS count,max(decided) AS updated_at
          FROM visible GROUP BY topic ORDER BY updated_at DESC,topic"
-    };
-    let mut entries = rows(
-        scope.db,
-        &format!("{}{columns}", projection(scope.db)?),
-        (scope.ceiling, scope.at, scope.exclude),
-    )?;
-    if preview {
-        for entry in &mut entries {
-            let body = entry.as_object_mut().unwrap().remove("body").unwrap();
-            let body = body.as_str().unwrap_or_default();
-            let text = if egress {
-                redact_for_egress(body).unwrap_or_default()
-            } else {
-                body.to_owned()
-            };
-            entry["overview"] = json!(
-                text.split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(72)
-                    .collect::<String>()
-            );
+        };
+        let mut entries = rows(
+            scope.db,
+            &format!("{}{columns}", projection(scope.db)?),
+            (scope.ceiling, scope.at, scope.exclude),
+        )?;
+        if preview {
+            for entry in &mut entries {
+                let body = entry.as_object_mut().unwrap().remove("body").unwrap();
+                let body = body.as_str().unwrap_or_default();
+                let text = if egress {
+                    redact_for_egress(body).unwrap_or_default()
+                } else {
+                    body.to_owned()
+                };
+                entry["overview"] = json!(
+                    text.split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(72)
+                        .collect::<String>()
+                );
+            }
         }
-    }
-    Ok(entries)
+        Ok(entries)
+    })
 }
 
 pub(crate) fn map(db: &Connection, token: &str, data: &Value) -> Result<Value> {
@@ -54,16 +56,17 @@ pub(crate) fn map(db: &Connection, token: &str, data: &Value) -> Result<Value> {
     let access = Access::read(db, token, data, 4096)?;
     let at = now();
     let scope = Scope::new(db, &at, access.tier, None);
-    let mut result = json!({"topic_index":[],"truncated":false});
+    let mut packet = Packet::new(
+        json!({"topic_index":[],"truncated":false}),
+        &["topic_index"],
+    );
     for entry in index(&scope, true, access.egress)? {
-        result["topic_index"].as_array_mut().unwrap().push(entry);
-        if size(&result) > access.budget {
-            result["topic_index"].as_array_mut().unwrap().pop();
-            result["truncated"] = json!(true);
+        if !packet.try_push_raw("topic_index", entry, access.budget) {
+            packet.set_truncated(true);
             break;
         }
     }
-    Ok(result)
+    Ok(packet.into_value())
 }
 
 pub(crate) fn latest(scope: &Scope<'_>, topic: &str, limit: i64) -> Result<Vec<Record>> {
@@ -88,33 +91,39 @@ pub(crate) fn read(db: &Connection, token: &str, data: &Value) -> Result<Value> 
     let access = Access::read(db, token, data, 8192)?;
     let at = now();
     let scope = Scope::new(db, &at, access.tier, None);
-    let mut result = json!({"topic":topic,"items":[],"truncated":false});
     if !data["memory_id"].is_null() {
         let id = args::key(data, "memory_id")?;
-        result["quotes"] = json!([]);
+        let mut packet = Packet::new(
+            json!({"topic":topic,"items":[],"quotes":[],"truncated":false}),
+            &["items", "quotes"],
+        );
         let sql = format!(
             "{} SELECT 1 FROM visible WHERE topic=?4 AND id=?5",
             projection(db)?
         );
         if exists(db, &sql, (access.tier, &at, None::<&str>, topic, id))? {
-            add_quotes(db, &mut result, id, access, 1)?;
+            add_quotes(db, &mut packet, id, access, 1)?;
         }
+        Ok(packet.into_value())
     } else {
         let records = latest(&scope, topic, 51)?;
-        result["truncated"] = json!(records.len() > 50);
-        for row in records.iter().take(50) {
-            add(
-                &mut result,
+        let mut packet = Packet::new(
+            json!({"topic":topic,"items":[],"truncated":records.len() > 50}),
+            &["items"],
+        );
+        let limit = records.len().min(50);
+        for item in items(db, &records[..limit])? {
+            packet.add(
                 "items",
-                row.item(db)?,
+                item,
                 access.budget,
                 access.budget,
                 access.egress,
                 1,
             );
         }
+        Ok(packet.into_value())
     }
-    Ok(result)
 }
 
 /// Rank inside a topic before applying the 48-row context cap. Lexical,

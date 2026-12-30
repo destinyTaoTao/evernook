@@ -3,7 +3,7 @@
 //! must never surface that wording as a current answer.
 use crate::{
     codes::Codes,
-    projection::projection,
+    projection::{cached_recent, non_summary_projection, user_projection},
     record::{Record, by_id, exists},
     visibility::{SOURCE_VISIBLE, Scope},
 };
@@ -25,17 +25,22 @@ pub(crate) fn alias_filter() -> String {
 }
 
 pub(crate) fn recent(scope: &Scope<'_>) -> Result<HashMap<String, Vec<Record>>> {
-    let sql=format!("{},
+    cached_recent(scope, || {
+        let sql = format!(
+            "{},
         recent AS (SELECT *,row_number() OVER(PARTITION BY kind ORDER BY seq DESC) AS pos FROM visible
            WHERE kind IN ('soul','user','active','care'))
-        SELECT * FROM recent WHERE pos<=40 ORDER BY seq DESC",projection(scope.db)?);
-    let mut groups: HashMap<String, Vec<Record>> = HashMap::new();
-    let mut stmt = scope.db.prepare_cached(&sql)?;
-    for result in stmt.query_map((scope.ceiling, scope.at, scope.exclude), Record::from_row)? {
-        let row = result?;
-        groups.entry(row.kind.clone()).or_default().push(row);
-    }
-    Ok(groups)
+        SELECT * FROM recent WHERE pos<=40 ORDER BY seq DESC",
+            non_summary_projection(scope.db)?
+        );
+        let mut groups: HashMap<String, Vec<Record>> = HashMap::new();
+        let mut stmt = scope.db.prepare_cached(&sql)?;
+        for result in stmt.query_map((scope.ceiling, scope.at, scope.exclude), Record::from_row)? {
+            let row = result?;
+            groups.entry(row.kind.clone()).or_default().push(row);
+        }
+        Ok(groups)
+    })
 }
 
 pub(crate) fn profiles(scope: &Scope<'_>, expression: &str) -> Result<Vec<Record>> {
@@ -45,7 +50,7 @@ pub(crate) fn profiles(scope: &Scope<'_>, expression: &str) -> Result<Vec<Record
     let sql = format!(
         "{} SELECT m.* FROM memory_search s CROSS JOIN visible m ON m.id=s.id
         WHERE memory_search MATCH ?4 AND m.kind='user' ORDER BY rank,m.seq DESC LIMIT 32",
-        projection(scope.db)?
+        user_projection()
     );
     Ok(scope
         .db
@@ -81,9 +86,17 @@ pub(crate) fn lexical(scope: &Scope<'_>, expression: &str, codes: &Codes) -> Res
         ..Default::default()
     };
     if !codes.all.is_empty() {
+        struct CodeCandidate {
+            id: String,
+            kind: String,
+            slot: String,
+            seq: i64,
+            expires: Option<String>,
+            body: String,
+        }
         let sql = format!(
-            "SELECT m.id,m.kind,m.slot,m.seq,m.expires,m.body {selection}
-            AND code_match(m.body) ORDER BY rank,m.seq DESC"
+            "SELECT m.id,m.kind,m.slot,m.seq,m.expires,m.body,s.rank {selection}
+            AND code_match(m.body) ORDER BY s.rank"
         );
         let mut stmt = scope.db.prepare_cached(&sql)?;
         let mut cursor = stmt.query(params![
@@ -93,56 +106,80 @@ pub(crate) fn lexical(scope: &Scope<'_>, expression: &str, codes: &Codes) -> Res
             codes.expression
         ])?;
         let mut aliases: Vec<Record> = Vec::new();
-        while let Some(row) = cursor.next()? {
-            let kind = row.get::<_, String>("kind")?;
-            let slot = row.get::<_, String>("slot")?;
-            let key = row.get::<_, String>("id")?;
-            let head = scope.current(&kind, &slot)?;
-            if kind == "fact"
-                && head.as_ref().is_none_or(|r| r.id != key)
-                && result.blocked_echoes != codes.all
-            {
-                // Never let an assistant reply revive obsolete or unverified codes.
-                let old = codes.matched(&row.get::<_, String>("body")?, (0, usize::MAX));
-                let live = head
-                    .as_ref()
-                    .map(|r| codes.matched(&r.body, (0, usize::MAX)))
-                    .unwrap_or_default();
-                result.blocked_echoes.extend(old.difference(&live).cloned());
+        let mut group: Vec<CodeCandidate> = Vec::new();
+        let mut current_rank: Option<u64> = None;
+        let mut process = |batch: &mut Vec<CodeCandidate>| -> Result<bool> {
+            if batch.len() > 1 {
+                batch.sort_by_key(|a| std::cmp::Reverse(a.seq));
             }
-            let Some(head) = head else { continue };
-            if seen.contains(&head.id) {
-                continue;
-            }
-            if head.id != key {
-                let seq = row.get::<_, i64>("seq")?;
-                if kind == "fact"
-                    && aliases.len() < 32
-                    && seq < head.seq
-                    && !aliases.iter().any(|r| r.id == head.id)
-                    && row
-                        .get::<_, Option<String>>("expires")?
-                        .as_deref()
-                        .is_none_or(|end| end > scope.at)
-                    && !exists(
-                        scope.db,
-                        "SELECT 1 FROM memories WHERE kind='fact' AND slot=?1
-                          AND state='active' AND seq>?2 AND seq<?3 AND action='retract'
-                          AND valid<=?4 AND decided<=?4",
-                        (&slot, seq, head.seq, scope.at),
-                    )?
+            for item in batch.drain(..) {
+                let head = scope.current(&item.kind, &item.slot)?;
+                if item.kind == "fact"
+                    && head.as_ref().is_none_or(|r| r.id != item.id)
+                    && result.blocked_echoes != codes.all
                 {
-                    aliases.push(head);
+                    // Never let an assistant reply revive obsolete or unverified codes.
+                    let old = codes.matched(&item.body, (0, usize::MAX));
+                    let live = head
+                        .as_ref()
+                        .map(|r| codes.matched(&r.body, (0, usize::MAX)))
+                        .unwrap_or_default();
+                    result.blocked_echoes.extend(old.difference(&live).cloned());
                 }
-                continue;
+                let Some(head) = head else { continue };
+                if seen.contains(&head.id) {
+                    continue;
+                }
+                if head.id != item.id {
+                    if item.kind == "fact"
+                        && aliases.len() < 32
+                        && item.seq < head.seq
+                        && !aliases.iter().any(|r| r.id == head.id)
+                        && item.expires.as_deref().is_none_or(|end| end > scope.at)
+                        && !exists(
+                            scope.db,
+                            "SELECT 1 FROM memories WHERE kind='fact' AND slot=?1
+                              AND state='active' AND seq>?2 AND seq<?3 AND action='retract'
+                              AND valid<=?4 AND decided<=?4",
+                            (&item.slot, item.seq, head.seq, scope.at),
+                        )?
+                    {
+                        aliases.push(head);
+                    }
+                    continue;
+                }
+                seen.insert(head.id.clone());
+                result.records.push(head);
+                if result.records.len() == 32 {
+                    result.priority = 32;
+                    result.blocked_echoes = codes.all.clone();
+                    return Ok(true);
+                }
             }
-            seen.insert(head.id.clone());
-            result.records.push(head);
-            if result.records.len() == 32 {
-                result.priority = 32;
-                result.blocked_echoes = codes.all.clone();
+            Ok(false)
+        };
+        while let Some(row) = cursor.next()? {
+            let raw_rank = row.get::<_, f64>("rank")?;
+            let rank = if raw_rank == 0.0 {
+                0.0f64.to_bits()
+            } else {
+                raw_rank.to_bits()
+            };
+            if current_rank.is_some_and(|prev| prev != rank) && process(&mut group)? {
                 return Ok(result);
             }
+            current_rank = Some(rank);
+            group.push(CodeCandidate {
+                id: row.get("id")?,
+                kind: row.get("kind")?,
+                slot: row.get("slot")?,
+                seq: row.get("seq")?,
+                expires: row.get("expires")?,
+                body: row.get("body")?,
+            });
+        }
+        if process(&mut group)? {
+            return Ok(result);
         }
         for head in aliases {
             if seen.insert(head.id.clone()) {
@@ -155,24 +192,56 @@ pub(crate) fn lexical(scope: &Scope<'_>, expression: &str, codes: &Codes) -> Res
         }
     }
     result.priority = result.records.len();
-    let sql = format!("SELECT m.id,m.kind,m.slot {selection} ORDER BY rank,m.seq DESC");
+    struct LexicalCandidate {
+        id: String,
+        kind: String,
+        slot: String,
+        seq: i64,
+    }
+    let sql = format!("SELECT m.id,m.kind,m.slot,m.seq,s.rank {selection} ORDER BY s.rank");
     let mut stmt = scope.db.prepare_cached(&sql)?;
     let mut cursor = stmt.query(params![scope.ceiling, scope.at, scope.exclude, expression])?;
-    while let Some(row) = cursor.next()? {
-        let kind = row.get::<_, String>("kind")?;
-        let slot = row.get::<_, String>("slot")?;
-        let Some(head) = scope.current(&kind, &slot)? else {
-            continue;
-        };
-        if (kind == "fact" || head.id == row.get::<_, String>("id")?)
-            && seen.insert(head.id.clone())
-        {
-            result.records.push(head);
-            if result.records.len() == 32 {
-                break;
+    let mut group: Vec<LexicalCandidate> = Vec::new();
+    let mut current_rank: Option<u64> = None;
+    let mut process = |batch: &mut Vec<LexicalCandidate>| -> Result<bool> {
+        if batch.len() > 1 {
+            batch.sort_by_key(|a| std::cmp::Reverse(a.seq));
+        }
+        for item in batch.drain(..) {
+            if item.kind != "fact" && seen.contains(&item.id) {
+                continue;
+            }
+            let Some(head) = scope.current(&item.kind, &item.slot)? else {
+                continue;
+            };
+            if (item.kind == "fact" || head.id == item.id) && seen.insert(head.id.clone()) {
+                result.records.push(head);
+                if result.records.len() == 32 {
+                    return Ok(true);
+                }
             }
         }
+        Ok(false)
+    };
+    while let Some(row) = cursor.next()? {
+        let raw_rank = row.get::<_, f64>("rank")?;
+        let rank = if raw_rank == 0.0 {
+            0.0f64.to_bits()
+        } else {
+            raw_rank.to_bits()
+        };
+        if current_rank.is_some_and(|prev| prev != rank) && process(&mut group)? {
+            return Ok(result);
+        }
+        current_rank = Some(rank);
+        group.push(LexicalCandidate {
+            id: row.get("id")?,
+            kind: row.get("kind")?,
+            slot: row.get("slot")?,
+            seq: row.get("seq")?,
+        });
     }
+    process(&mut group)?;
     Ok(result)
 }
 

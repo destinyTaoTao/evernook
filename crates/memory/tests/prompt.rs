@@ -49,7 +49,7 @@ fn whole_case_preserving_codes_and_precise_remote_excerpts() {
         "风铃展馆的门票编号是 AB-31。",
         &["换为 TR-96。"]
     ));
-    assert!(han_bigrams("青石桥", true).contains("青桥"));
+    assert!(han_bigrams("青石桥", true).contains(&('青', '桥')));
     assert_eq!(object_query("青石桥的集合时间是几点？"), "青石桥 集合时间");
     let contact = "📌联系 user@example.org 在这里";
     assert_eq!(source_span(contact, 4, 8, true).unwrap(), "[redacted]");

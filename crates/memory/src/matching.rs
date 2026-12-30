@@ -4,7 +4,7 @@
 use crate::{
     han_bigrams, object_query, prior_codes,
     record::{Record, rows},
-    text::{coordinated, han_runs, is_han, part},
+    text::{coordinated, han_all_bigrams, han_runs, is_han, part},
     visibility::Scope,
 };
 use evernook_storage::{
@@ -14,18 +14,19 @@ use evernook_storage::{
 use std::collections::{HashMap, HashSet};
 
 type Terms = HashSet<String>;
+type Bigrams = HashSet<(char, char)>;
 pub(crate) type Profiles = HashMap<String, Terms>;
 type Texts<'a> = HashMap<String, (&'a str, &'a str)>;
 
-fn first_matches(text: &str, covered: &Terms) -> Terms {
+fn first_matches(text: &str, covered: &Bigrams) -> Bigrams {
     for run in han_runs(text) {
         let chars = run.chars().collect::<Vec<_>>();
-        for (i, c) in chars.iter().enumerate() {
-            let pairs: Terms = chars
+        for (i, &c) in chars.iter().enumerate() {
+            let pairs: Bigrams = chars
                 .iter()
                 .skip(i + 1)
                 .take(3)
-                .map(|b| format!("{c}{b}"))
+                .map(|&b| (c, b))
                 .filter(|pair| covered.contains(pair))
                 .collect();
             if !pairs.is_empty() {
@@ -33,24 +34,24 @@ fn first_matches(text: &str, covered: &Terms) -> Terms {
             }
         }
     }
-    Terms::new()
+    Bigrams::new()
 }
 
-fn all_pairs(s: &str) -> Terms {
-    &han_bigrams(s, false) | &han_bigrams(s, true)
+fn all_pairs(s: &str) -> Bigrams {
+    han_all_bigrams(s)
 }
 
 struct Pairs {
-    direct: Terms,
-    possible: Terms,
-    joint: Terms,
+    direct: Bigrams,
+    possible: Bigrams,
+    joint: Bigrams,
 }
 
 impl Pairs {
     fn new(query: &str) -> Self {
         let direct = han_bigrams(query, false);
-        let possible = &direct | &han_bigrams(query, true);
-        let mut joint = Terms::new();
+        let possible = han_all_bigrams(query);
+        let mut joint = Bigrams::new();
         let normalized = normalize(query);
         let words = normalized.split_whitespace().collect::<Vec<_>>();
         if words.len() >= 3
@@ -61,15 +62,13 @@ impl Pairs {
             && !coordinated(&normalized)
             && !normalized.contains(['\r', '\n'])
         {
-            joint.insert(format!(
-                "{}{}",
+            joint.insert((
                 words[0].chars().next().unwrap(),
-                words[0].chars().next_back().unwrap()
+                words[0].chars().next_back().unwrap(),
             ));
-            joint.insert(format!(
-                "{}{}",
+            joint.insert((
                 words[1].chars().next().unwrap(),
-                words[2].chars().next_back().unwrap()
+                words[2].chars().next_back().unwrap(),
             ));
         }
         Self {
@@ -79,18 +78,18 @@ impl Pairs {
         }
     }
 
-    fn support(&self, text: &str) -> Terms {
+    fn support(&self, text: &str) -> Bigrams {
         &(&self.possible & &han_bigrams(text, false)) | &(&self.direct & &han_bigrams(text, true))
     }
 
-    fn profile(&self, text: &str) -> (bool, Terms) {
+    fn profile(&self, text: &str) -> (bool, Bigrams) {
         if self.direct.is_empty() {
-            return (false, Terms::new());
+            return (false, Bigrams::new());
         }
         let pairs = han_bigrams(text, false);
         let mut hits = &(&self.possible & &pairs) | &(&self.direct & &han_bigrams(text, true));
         if self.joint.len() == 2 && self.joint.is_subset(&pairs) {
-            hits.extend(self.joint.iter().cloned());
+            hits.extend(self.joint.iter().copied());
         }
         (!self.direct.is_disjoint(&pairs), hits)
     }
@@ -107,8 +106,8 @@ fn weak_profiles(query: &str, records: &[Record], pairs: &Pairs) -> Terms {
     if !support.iter().any(|s| s.len() > 1) {
         return Terms::new();
     }
-    let covered = support.iter().flatten().cloned().collect();
-    let anchors: Terms = normalize(query)
+    let covered: Bigrams = support.iter().flatten().copied().collect();
+    let anchors: Bigrams = normalize(query)
         .split(['、', '，', ',', '；', ';', '\n', '和', '与', '及'])
         .flat_map(|part| first_matches(part, &covered))
         .collect();
@@ -211,7 +210,7 @@ pub(crate) fn weak_profile_sources(query: &str, texts: &Texts<'_>, profiles: &Pr
         .iter()
         .map(|(id, (raw, _))| (id, pairs.support(raw)))
         .collect::<HashMap<_, _>>();
-    let covered = support.values().flatten().cloned().collect();
+    let covered: Bigrams = support.values().flatten().copied().collect();
     let Some(head) = words
         .iter()
         .find(|word| !first_matches(word, &covered).is_empty())
@@ -263,22 +262,23 @@ pub(crate) fn weak_profile_sources(query: &str, texts: &Texts<'_>, profiles: &Pr
     weak
 }
 
-fn contexts(text: &str, pairs: &Terms) -> Terms {
+fn contexts(text: &str, pairs: &Bigrams) -> Terms {
     let mut contexts = Terms::new();
     for run in han_runs(text) {
         let chars = run.chars().collect::<Vec<_>>();
         for (i, phrase) in chars.windows(4).enumerate() {
-            let support: Terms = phrase
-                .windows(2)
-                .map(|p| p.iter().collect::<String>())
-                .filter(|p| pairs.contains(p))
-                .collect();
-            if support.len() >= 2 {
+            let p0 = (phrase[0], phrase[1]);
+            let p1 = (phrase[1], phrase[2]);
+            let p2 = (phrase[2], phrase[3]);
+            let m0 = pairs.contains(&p0);
+            let m1 = pairs.contains(&p1) && (!m0 || p1 != p0);
+            let m2 = pairs.contains(&p2) && (!m0 || p2 != p0) && (!m1 || p2 != p1);
+            let count = usize::from(m0) + usize::from(m1) + usize::from(m2);
+            if count >= 2 {
                 contexts.insert(phrase.iter().collect());
             }
             if let Some(extended) = chars.get(i..i + 5)
-                && (!support.is_empty()
-                    || pairs.contains(&extended[3..].iter().collect::<String>()))
+                && (count > 0 || pairs.contains(&(extended[3], extended[4])))
             {
                 contexts.insert(extended.iter().collect());
             }
@@ -307,8 +307,12 @@ pub(crate) fn weak_originals(query: &str, texts: &[(&str, &str)]) -> HashSet<usi
         return weak;
     }
     let terms: Terms = query_grams(&query).into_iter().collect();
-    let mut protected = han_bigrams(head, false);
-    protected.extend(terms.iter().filter(|s| !s.chars().all(is_han)).cloned());
+    let protected_bigrams = han_bigrams(head, false);
+    let protected_terms: Vec<&str> = terms
+        .iter()
+        .filter(|s| !s.chars().all(is_han))
+        .map(String::as_str)
+        .collect();
     let shown = texts
         .iter()
         .map(|(_, display)| normalize(display))
@@ -323,7 +327,9 @@ pub(crate) fn weak_originals(query: &str, texts: &[(&str, &str)]) -> HashSet<usi
     }
     for (i, (original, _)) in texts.iter().enumerate() {
         let body = normalize(original);
-        if protected.iter().any(|s| body.contains(s)) {
+        if !protected_bigrams.is_disjoint(&han_bigrams(&body, false))
+            || protected_terms.iter().any(|s| body.contains(s))
+        {
             continue;
         }
         let Some((subject, _)) = body.trim_start().split_once('的') else {

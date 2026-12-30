@@ -1,14 +1,14 @@
 //! Search originals independently of the derived index. Always retain raw
 //! character offsets, even when a disclosure rule covers part of a message.
 use crate::{
-    citations::{available, restricted_answer},
+    citations::{available_with_body, restricted_answer},
     codes::{Codes, Span},
     han_bigrams,
     matching::{self, Profiles},
     object_query,
-    packet::{Access, add, size},
+    packet::{Access, Packet, size},
     prior_codes,
-    projection::projection,
+    projection::user_projection,
     record::{Record, SUMMARIES, ids},
     source_span,
     text::part,
@@ -33,6 +33,7 @@ struct Source {
     source: String,
     branch: String,
     occurred: String,
+    recorded: String,
     privacy: i64,
     body: String,
 }
@@ -47,6 +48,7 @@ impl Source {
             source: row.get("source")?,
             branch: row.get("branch")?,
             occurred: row.get("occurred")?,
+            recorded: row.get("recorded")?,
             privacy: row.get("privacy")?,
             body: row.get("body")?,
         })
@@ -106,7 +108,7 @@ impl<'a> Originals<'a> {
         }
     }
 
-    pub fn pins(&self, scope: &Scope<'_>, bundle: &mut Value) -> Result<()> {
+    pub fn pins(&self, scope: &Scope<'_>, packet: &mut Packet) -> Result<()> {
         // Start from explicit pins. Walking the recording-time index first
         // can visit every original on an ordinary ledger with few or no pins.
         let mut stmt = scope.db.prepare_cached(
@@ -116,8 +118,7 @@ impl<'a> Originals<'a> {
         )?;
         for row in stmt.query_map((scope.ceiling, scope.exclude), Source::read)? {
             let item = row?.item(true);
-            add(
-                bundle,
+            packet.add(
                 "evidence",
                 item,
                 self.access.budget,
@@ -145,7 +146,7 @@ impl<'a> Originals<'a> {
         {
             return Ok(None);
         }
-        let Some(spans) = available(scope, &source.id, &[])? else {
+        let Some(spans) = available_with_body(scope, &source.id, Some(&source.body), &[])? else {
             return Ok(Some(Hit { source, span: full }));
         };
         let mut best = None;
@@ -174,7 +175,7 @@ impl<'a> Originals<'a> {
     pub fn topic(
         &self,
         scope: &Scope<'_>,
-        bundle: &mut Value,
+        packet: &mut Packet,
         refs: &[Value],
         seen: &mut HashSet<String>,
     ) -> Result<()> {
@@ -184,7 +185,7 @@ impl<'a> Originals<'a> {
                 && let Some(source) = Source::by_id(scope, id)?
                 && let Some(hit) = self.hit(scope, source, false)?
             {
-                self.pack(bundle, &hit, self.access.budget, self.access.budget);
+                self.pack(packet, &hit, self.access.budget, self.access.budget);
             }
         }
         Ok(())
@@ -207,45 +208,79 @@ impl<'a> Originals<'a> {
             } else {
                 ""
             };
+            // Stream in native FTS5 BM25 rank order (avoiding temp B-tree sort
+            // over thousands of non-top matches) and sort equal-rank tie groups
+            // by e.recorded DESC to preserve exact ranking semantics.
             let sql = format!(
-                "SELECT e.id FROM original_search s JOIN evidence e ON e.id=s.id
+                "SELECT e.*,s.rank FROM original_search s CROSS JOIN evidence e ON e.id=s.id
                 WHERE original_search MATCH ?1 AND e.hidden=0 AND e.privacy<=?2 AND e.id IS NOT ?3
-                {filter} ORDER BY rank,e.recorded DESC"
+                {filter} ORDER BY s.rank"
             );
             let mut stmt = scope.db.prepare_cached(&sql)?;
             let mut cursor = stmt.query((terms, scope.ceiling, scope.exclude))?;
+            let mut group: Vec<Source> = Vec::new();
+            let mut current_rank: Option<u64> = None;
+            let flush = |batch: &mut Vec<Source>,
+                         seen: &mut HashSet<String>,
+                         hits: &mut Vec<Hit>|
+             -> Result<bool> {
+                if batch.len() > 1 {
+                    batch.sort_by(|a, b| b.recorded.cmp(&a.recorded));
+                }
+                for source in batch.drain(..) {
+                    if seen.contains(&source.id) {
+                        continue;
+                    }
+                    let id = source.id.clone();
+                    let Some(hit) = self.hit(scope, source, true)? else {
+                        continue;
+                    };
+                    let body = &hit.source.body;
+                    if priority && self.codes.find(body, hit.span).is_none() {
+                        continue;
+                    }
+                    if self.matched && hit.source.role == "assistant" {
+                        let matched = self.codes.matched(body, hit.span);
+                        let Ok(visible) =
+                            source_span(body, hit.span.0, hit.span.1, self.access.egress)
+                        else {
+                            continue;
+                        };
+                        if !matched.is_disjoint(blocked)
+                            || !prior_codes(&normalize(&visible)).is_subset(&matched)
+                        {
+                            continue;
+                        }
+                    }
+                    seen.insert(id);
+                    hits.push(hit);
+                    if hits.len() == 12 {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            };
             while let Some(row) = cursor.next()? {
-                let id = row.get::<_, String>(0)?;
+                let raw_rank = row.get::<_, f64>("rank")?;
+                let rank = if raw_rank == 0.0 {
+                    0.0f64.to_bits()
+                } else {
+                    raw_rank.to_bits()
+                };
+                if current_rank.is_some_and(|prev| prev != rank)
+                    && flush(&mut group, &mut seen, &mut hits)?
+                {
+                    return Ok(hits);
+                }
+                current_rank = Some(rank);
+                let id: String = row.get("id")?;
                 if seen.contains(&id) {
                     continue;
                 }
-                let Some(source) = Source::by_id(scope, &id)? else {
-                    continue;
-                };
-                let Some(hit) = self.hit(scope, source, true)? else {
-                    continue;
-                };
-                let body = &hit.source.body;
-                if priority && self.codes.find(body, hit.span).is_none() {
-                    continue;
-                }
-                if self.matched && hit.source.role == "assistant" {
-                    let matched = self.codes.matched(body, hit.span);
-                    let Ok(visible) = source_span(body, hit.span.0, hit.span.1, self.access.egress)
-                    else {
-                        continue;
-                    };
-                    if !matched.is_disjoint(blocked)
-                        || !prior_codes(&normalize(&visible)).is_subset(&matched)
-                    {
-                        continue;
-                    }
-                }
-                seen.insert(id);
-                hits.push(hit);
-                if hits.len() == 12 {
-                    return Ok(hits);
-                }
+                group.push(Source::read(row)?);
+            }
+            if flush(&mut group, &mut seen, &mut hits)? {
+                return Ok(hits);
             }
         }
         Ok(hits)
@@ -306,25 +341,24 @@ impl<'a> Originals<'a> {
             0 => return Ok(None),
             1..=WINDOW => format!(
                 "WITH recent AS MATERIALIZED (
-                 SELECT e.id,e.occurred,e.recorded,e.rowid AS rowid FROM evidence e WHERE {ELIGIBLE})
-                 SELECT e.id FROM original_search s JOIN recent e ON e.id=s.id
+                 SELECT e.*,e.rowid AS rid FROM evidence e WHERE {ELIGIBLE})
+                 SELECT e.* FROM original_search s JOIN recent e ON e.id=s.id
                  WHERE original_search MATCH ?4"
             ),
             _ => format!(
-                "SELECT e.id FROM original_search s JOIN evidence e ON e.id=s.id
+                "SELECT e.*,e.rowid AS rid FROM original_search s JOIN evidence e ON e.id=s.id
                  WHERE original_search MATCH ?4 AND {ELIGIBLE}"
             ),
         };
-        let keys = ids(
-            scope.db,
-            &format!(
-                "{search} ORDER BY e.occurred DESC,e.recorded DESC,e.rowid DESC LIMIT {WINDOW}"
-            ),
-            (scope.ceiling, scope.exclude, latest, terms),
-        )?;
-        for key in keys {
-            if let Some(source) = Source::by_id(scope, &key)?
-                && let Some(hit) = self.hit(scope, source, false)?
+        let sources: Vec<Source> = scope
+            .db
+            .prepare_cached(&format!(
+                "{search} ORDER BY e.occurred DESC,e.recorded DESC,rid DESC LIMIT {WINDOW}"
+            ))?
+            .query_map((scope.ceiling, scope.exclude, latest, terms), Source::read)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for source in sources {
+            if let Some(hit) = self.hit(scope, source, false)?
                 && matches(&hit.source.body, hit.span)
             {
                 return Ok(Some(hit));
@@ -366,15 +400,14 @@ impl<'a> Originals<'a> {
 
     pub fn add(
         &mut self,
-        bundle: &mut Value,
+        packet: &mut Packet,
         hits: &[Hit],
         priority: bool,
         total: usize,
         limit: usize,
     ) {
-        let mut seen: HashSet<_> = bundle["evidence"]
-            .as_array()
-            .unwrap()
+        let mut seen: HashSet<_> = packet
+            .layer("evidence")
             .iter()
             .filter_map(|v| v["id"].as_str().map(String::from))
             .collect();
@@ -407,10 +440,10 @@ impl<'a> Originals<'a> {
                     continue;
                 }
             }
-            self.pack(bundle, hit, total, limit);
+            self.pack(packet, hit, total, limit);
         }
         if self.matched {
-            let packed = self.packed(bundle);
+            let packed = self.packed(packet.value());
             let texts = packed.iter().map(|(_, text)| *text).collect::<Vec<_>>();
             let weak = matching::weak_originals(self.query, &texts);
             let rejected = weak
@@ -419,23 +452,23 @@ impl<'a> Originals<'a> {
                 .filter(|id| !self.profiles.contains_key(*id))
                 .map(String::from)
                 .collect();
-            omit(bundle, &rejected);
+            omit(packet, &rejected);
         }
     }
 
-    pub fn filter(&self, scope: &Scope<'_>, bundle: &mut Value) -> Result<()> {
+    pub fn filter(&self, scope: &Scope<'_>, packet: &mut Packet) -> Result<()> {
         if !self.matched {
             return Ok(());
         }
         if !self.profiles.is_empty() && !self.originals.is_empty() {
             let texts = self
-                .packed(bundle)
+                .packed(packet.value())
                 .into_iter()
                 .map(|(id, text)| (id.to_owned(), text))
                 .collect();
             let mut weak = matching::weak_profile_sources(self.query, &texts, &self.profiles);
             for layer in ["soul", "active", "care", "memories"] {
-                for row in bundle[layer].as_array().unwrap() {
+                for row in packet.layer(layer) {
                     for source in row["sources"].as_array().unwrap() {
                         weak.remove(source["id"].as_str().unwrap());
                     }
@@ -445,7 +478,7 @@ impl<'a> Originals<'a> {
                 let sql = format!(
                     "{} SELECT DISTINCT r.evidence FROM refs r JOIN visible m ON m.id=r.memory
                     WHERE m.kind='user' AND r.evidence IN (SELECT value FROM json_each(?4))",
-                    projection(scope.db)?
+                    user_projection()
                 );
                 let rejected = ids(
                     scope.db,
@@ -457,7 +490,7 @@ impl<'a> Originals<'a> {
                         serde_json::to_string(&weak)?,
                     ),
                 )?;
-                omit(bundle, &rejected.into_iter().collect());
+                omit(packet, &rejected.into_iter().collect());
             }
         }
         if self.codes.all.is_empty() {
@@ -470,7 +503,7 @@ impl<'a> Originals<'a> {
                     .cloned()
                     .collect::<Vec<_>>()
             };
-            let highlights = items(bundle);
+            let highlights = items(packet.value());
             let shown = highlights
                 .iter()
                 .map(|item| {
@@ -480,13 +513,13 @@ impl<'a> Originals<'a> {
                 .collect::<Vec<_>>();
             let weak = matching::weak_originals(self.query, &shown);
             let mut i = 0;
-            bundle["memories"].as_array_mut().unwrap().retain(|item| {
+            packet.retain("memories", |item| {
                 let keep =
                     !weak.contains(&i) || !SUMMARIES.contains(&item["kind"].as_str().unwrap());
                 i += 1;
                 keep
             });
-            let highlights = items(bundle);
+            let highlights = items(packet.value());
             let texts = highlights
                 .iter()
                 .map(|item| {
@@ -511,16 +544,17 @@ impl<'a> Originals<'a> {
                 })
                 .map(|item| item["id"].as_str().unwrap().to_owned())
                 .collect::<HashSet<_>>();
-            bundle["memories"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|item| !rejected.contains(item["id"].as_str().unwrap()));
-            omit(bundle, &rejected);
+            if !rejected.is_empty() {
+                packet.retain("memories", |item| {
+                    !rejected.contains(item["id"].as_str().unwrap())
+                });
+                omit(packet, &rejected);
+            }
         }
         Ok(())
     }
 
-    fn pack(&self, bundle: &mut Value, hit: &Hit, total: usize, limit: usize) {
+    fn pack(&self, packet: &mut Packet, hit: &Hit, total: usize, limit: usize) {
         let remote = self.access.egress;
         let mut item = hit.source.item(false);
         let body = &hit.source.body;
@@ -535,10 +569,10 @@ impl<'a> Originals<'a> {
             item["start"] = json!(lo);
             item["end"] = json!(hi);
         }
-        if add(bundle, "evidence", item, total, limit, remote, 1) {
+        if packet.add("evidence", item, total, limit, remote, 1) {
             return;
         }
-        if limit < total && size(&json!(hit.visible())) < total {
+        if limit < total && size(hit.visible()) < total {
             return;
         }
         // Keep enough room for metadata and JSON escaping. The final add
@@ -549,8 +583,8 @@ impl<'a> Originals<'a> {
         item["start"] = json!(0);
         item["end"] = json!(body_len);
         let remaining = total
-            .saturating_sub(size(bundle))
-            .min(limit.saturating_sub(size(&bundle["evidence"])));
+            .saturating_sub(packet.bytes())
+            .min(limit.saturating_sub(packet.layer_bytes("evidence")));
         let width = (remaining.saturating_sub(size(&item) + 8) / 4).min(240);
         if width < 24 {
             return;
@@ -575,16 +609,15 @@ impl<'a> Originals<'a> {
         item["text"] = json!(text);
         item["start"] = json!(start);
         item["end"] = json!(end);
-        add(bundle, "evidence", item, total, limit, remote, 1);
+        packet.add("evidence", item, total, limit, remote, 1);
     }
 }
 
-fn omit(bundle: &mut Value, rejected: &HashSet<String>) {
+fn omit(packet: &mut Packet, rejected: &HashSet<String>) {
     if !rejected.is_empty() {
-        bundle["evidence"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|item| !rejected.contains(item["id"].as_str().unwrap()));
+        packet.retain("evidence", |item| {
+            !rejected.contains(item["id"].as_str().unwrap())
+        });
     }
 }
 
