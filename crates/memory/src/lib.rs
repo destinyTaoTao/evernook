@@ -53,6 +53,7 @@ mod notes;
 mod originals;
 pub use originals::history::previous_request;
 mod packet;
+pub mod pipeline;
 mod projection;
 mod proposal;
 mod recall;
@@ -61,8 +62,12 @@ mod search;
 mod topics;
 mod views;
 mod visibility;
-pub use heat::flush_heat;
-pub use recall::{context, validate_context};
+pub use heat::{HeatStore, flush_heat};
+pub use pipeline::{
+    DEFAULT_RRF_K, DEFAULT_SIMILARITY_FLOOR, DetailLevel, NoopReranker, RerankDoc, Reranker,
+    VectorHit, read_items,
+};
+pub use recall::{context, context_scored, context_with_reranker, validate_context};
 pub use views::export_if_changed;
 
 pub use projection::{current_kind, history_candidates, projection};
@@ -84,6 +89,7 @@ pub fn rpc(ledger: &Ledger, token: &str, op: &str, args: &Value) -> Result<Value
         "memory_map" => ledger.read(|db| topics::map(db, token, args)),
         "read_topic" => ledger.read(|db| topics::read(db, token, args)),
         "context" => context(ledger, token, args, &[]),
+        "read_items" => ledger.read(|db| pipeline::disclosure::read_items_in(db, token, args)),
         "fact" => ledger.read(|db| packet::local_fact(db, token, args)),
         "read_fact" => ledger.read(|db| packet::read_fact(db, token, args)),
         _ => Err("unknown_operation".into()),

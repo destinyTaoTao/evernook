@@ -7,6 +7,7 @@ use crate::{
     matching::{self, Profiles},
     object_query,
     packet::{Access, Packet, size},
+    pipeline::{DetailLevel, disclosure::evidence_payload},
     prior_codes,
     projection::user_projection,
     record::{Record, SUMMARIES, ids},
@@ -88,6 +89,7 @@ pub(crate) struct Originals<'a> {
     pub codes: &'a Codes,
     pub access: Access,
     pub matched: bool,
+    detail: DetailLevel,
     terms: Vec<String>,
     skipped: HashSet<String>,
     profiles: Profiles,
@@ -95,12 +97,19 @@ pub(crate) struct Originals<'a> {
 }
 
 impl<'a> Originals<'a> {
-    pub fn new(query: &'a str, codes: &'a Codes, access: Access, matched: bool) -> Self {
+    pub fn new(
+        query: &'a str,
+        codes: &'a Codes,
+        access: Access,
+        matched: bool,
+        detail: DetailLevel,
+    ) -> Self {
         Self {
             query,
             codes,
             access,
             matched,
+            detail,
             terms: query_grams(query),
             skipped: HashSet::new(),
             profiles: Profiles::new(),
@@ -118,12 +127,17 @@ impl<'a> Originals<'a> {
         )?;
         for row in stmt.query_map((scope.ceiling, scope.exclude), Source::read)? {
             let item = row?.item(true);
+            let Ok((payload, egress)) = evidence_payload(item, self.detail, self.access.egress)
+            else {
+                packet.set_truncated(true);
+                continue;
+            };
             packet.add(
                 "evidence",
-                item,
+                payload,
                 self.access.budget,
                 (self.access.budget / 4).min(2048),
-                self.access.egress,
+                egress,
                 1,
             );
         }
@@ -372,12 +386,17 @@ impl<'a> Originals<'a> {
             return;
         }
         self.skipped = skipped;
-        for item in bundle["user"].as_array().unwrap() {
-            for r in item["sources"].as_array().unwrap() {
-                self.profiles
-                    .entry(r["id"].as_str().unwrap().to_owned())
-                    .or_default()
-                    .insert(item["text"].as_str().unwrap().to_owned());
+        for item in bundle["user"].as_array().into_iter().flatten() {
+            let Some(text) = item["text"].as_str().or_else(|| item["abstract"].as_str()) else {
+                continue;
+            };
+            for r in item["sources"].as_array().into_iter().flatten() {
+                if let Some(id) = r["id"].as_str() {
+                    self.profiles
+                        .entry(id.to_owned())
+                        .or_default()
+                        .insert(text.to_owned());
+                }
             }
         }
     }
@@ -385,15 +404,15 @@ impl<'a> Originals<'a> {
     fn packed<'b>(&'b self, bundle: &'b Value) -> Vec<(&'b str, (&'b str, &'b str))> {
         bundle["evidence"]
             .as_array()
-            .unwrap()
-            .iter()
+            .into_iter()
+            .flatten()
             .filter(|v| v["pinned"] != true)
             .filter_map(|item| {
                 let id = item["id"].as_str()?;
-                Some((
-                    id,
-                    (self.originals.get(id)?.as_str(), item["text"].as_str()?),
-                ))
+                let display = item["text"]
+                    .as_str()
+                    .or_else(|| item["abstract"].as_str())?;
+                Some((id, (self.originals.get(id)?.as_str(), display)))
             })
             .collect()
     }
@@ -469,8 +488,10 @@ impl<'a> Originals<'a> {
             let mut weak = matching::weak_profile_sources(self.query, &texts, &self.profiles);
             for layer in ["soul", "active", "care", "memories"] {
                 for row in packet.layer(layer) {
-                    for source in row["sources"].as_array().unwrap() {
-                        weak.remove(source["id"].as_str().unwrap());
+                    for source in row["sources"].as_array().into_iter().flatten() {
+                        if let Some(id) = source["id"].as_str() {
+                            weak.remove(id);
+                        }
                     }
                 }
             }
@@ -507,7 +528,10 @@ impl<'a> Originals<'a> {
             let shown = highlights
                 .iter()
                 .map(|item| {
-                    let text = item["text"].as_str().unwrap();
+                    let text = item["text"]
+                        .as_str()
+                        .or_else(|| item["abstract"].as_str())
+                        .unwrap_or_default();
                     (text, text)
                 })
                 .collect::<Vec<_>>();
@@ -523,7 +547,10 @@ impl<'a> Originals<'a> {
             let texts = highlights
                 .iter()
                 .map(|item| {
-                    let text = item["text"].as_str().unwrap();
+                    let text = item["text"]
+                        .as_str()
+                        .or_else(|| item["abstract"].as_str())
+                        .unwrap_or_default();
                     (
                         self.originals
                             .get(item["id"].as_str().unwrap())
@@ -568,6 +595,14 @@ impl<'a> Originals<'a> {
             item["excerpt"] = json!(true);
             item["start"] = json!(lo);
             item["end"] = json!(hi);
+        }
+        if self.detail != DetailLevel::Full {
+            let Ok((payload, need_egress)) = evidence_payload(item, self.detail, remote) else {
+                packet.set_truncated(true);
+                return;
+            };
+            packet.add("evidence", payload, total, limit, need_egress, 1);
+            return;
         }
         if packet.add("evidence", item, total, limit, remote, 1) {
             return;

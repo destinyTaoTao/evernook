@@ -1,11 +1,17 @@
-//! Assemble one model-facing packet from a single authorized read snapshot.
+//! Assemble one model-facing packet from a single authorized read snapshot
+//! through the modular retrieval pipeline.
 use crate::{
     arguments as args,
     codes::Codes,
-    heat, matching,
+    heat::{self, HeatRanker, HeatStore},
+    matching,
     originals::Originals,
     packet::{Access, Packet},
-    record::{Record, fetch_refs, items},
+    pipeline::{
+        DEFAULT_SIMILARITY_FLOOR, DetailLevel, FilterContext, FusedCandidate, MmrFilter,
+        NoopReranker, PostFilter, RerankStage, Reranker, VectorHit, disclosure::memory_payload,
+    },
+    record::{Record, fetch_refs},
     search, topics,
     visibility::Scope,
 };
@@ -26,6 +32,8 @@ struct Request<'a> {
     topic: Option<&'a str>,
     deep: bool,
     matched: bool,
+    detail: DetailLevel,
+    similarity_floor: Option<f32>,
 }
 
 impl<'a> Request<'a> {
@@ -41,6 +49,8 @@ impl<'a> Request<'a> {
                 "exclude_evidence",
                 "topic",
                 "matched_profiles",
+                "detail",
+                "similarity_floor",
             ],
         )?;
         let query = args::string(data, "query")?;
@@ -62,6 +72,17 @@ impl<'a> Request<'a> {
             identifier(id)?;
         }
         let deep = args::boolean(data, "deep", false).map_err(|_| Error::from("invalid_budget"))?;
+        let detail = DetailLevel::parse(data)?;
+        let similarity_floor = match data.get("similarity_floor") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let floor = value
+                    .as_f64()
+                    .filter(|v| v.is_finite() && (-1.0..=1.0).contains(v))
+                    .ok_or("invalid_similarity_floor")?;
+                Some(floor as f32)
+            }
+        };
         let access = Access::read(db, token, data, 16384).map_err(|e| {
             if e.0 == "invalid_arguments" {
                 "invalid_budget".into()
@@ -80,7 +101,27 @@ impl<'a> Request<'a> {
             topic,
             deep,
             matched,
+            detail,
+            similarity_floor,
         })
+    }
+
+    fn pack_memory(
+        &self,
+        packet: &mut Packet,
+        layer: &'static str,
+        row: &Record,
+        sources: Vec<Value>,
+        total: usize,
+        limit: usize,
+    ) {
+        let Ok((payload, need_egress)) =
+            memory_payload(layer, row, sources, self.detail, self.access.egress)
+        else {
+            packet.set_truncated(true);
+            return;
+        };
+        packet.add(layer, payload, total, limit, need_egress, 1);
     }
 
     fn add_records(
@@ -89,14 +130,20 @@ impl<'a> Request<'a> {
         packet: &mut Packet,
         records: &[Record],
     ) -> Result<()> {
-        for item in items(scope.db, records)? {
-            packet.add(
+        if records.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<&str> = records.iter().map(|r| r.id.as_str()).collect();
+        let refs = fetch_refs(scope.db, &keys)?;
+        for row in records {
+            let sources = refs.get(&row.id).cloned().unwrap_or_default();
+            self.pack_memory(
+                packet,
                 "memories",
-                item,
+                row,
+                sources,
                 self.access.budget,
                 self.access.budget,
-                self.access.egress,
-                1,
             );
         }
         Ok(())
@@ -139,23 +186,44 @@ impl<'a> Request<'a> {
         let refs = fetch_refs(scope.db, &keys)?;
         for (layer, portion, rows) in layers {
             for row in rows {
-                let item = row.item_with_sources(refs.get(&row.id).cloned().unwrap_or_default());
-                packet.add(layer, item, total, budget / portion, self.access.egress, 1);
+                let sources = refs.get(&row.id).cloned().unwrap_or_default();
+                self.pack_memory(packet, layer, &row, sources, total, budget / portion);
             }
         }
         Ok(skipped)
     }
 
-    fn run(&self, ledger: &Ledger, scope: &Scope<'_>, vectors: &[String]) -> Result<Value> {
+    fn run(
+        &self,
+        ledger: &Ledger,
+        scope: &Scope<'_>,
+        vectors: &[VectorHit],
+        reranker: &dyn Reranker,
+        heat_store: &HeatStore,
+    ) -> Result<Value> {
+        let mut header = json!({
+            "budget_unit": "utf8_bytes",
+            "soul": [],
+            "user": [],
+            "active": [],
+            "care": [],
+            "memories": [],
+            "evidence": [],
+            "truncated": false,
+            "retrieval": if vectors.is_empty() { "lexical" } else { "hybrid" }
+        });
+        if self.detail != DetailLevel::Full {
+            header["detail"] = json!(self.detail.as_str());
+        }
         let mut packet = Packet::new(
-            json!({"budget_unit":"utf8_bytes","soul":[],"user":[],"active":[],"care":[],
-                "memories":[],"evidence":[],"truncated":false,"retrieval":if vectors.is_empty(){"lexical"}else{"hybrid"}}),
+            header,
             &["soul", "user", "active", "care", "memories", "evidence"],
         );
         let expression = query_expression(self.query, false);
         let codes = Codes::new(self.query, self.access.egress)?;
         codes.register(scope.db)?;
-        let mut originals = Originals::new(self.query, &codes, self.access, self.matched);
+        let mut originals =
+            Originals::new(self.query, &codes, self.access, self.matched, self.detail);
         let budget = self.access.budget;
         if let Some(topic) = self.topic {
             let mut records = topics::ranked(
@@ -166,24 +234,31 @@ impl<'a> Request<'a> {
                 &codes,
                 self.deep,
                 vectors,
+                self.similarity_floor,
             )?;
             packet.set_truncated(records.len() > 48);
             records.truncate(48);
+            let keys: Vec<&str> = records.iter().map(|r| r.id.as_str()).collect();
+            let refs_map = fetch_refs(scope.db, &keys)?;
             let mut seen = HashSet::new();
-            for item in items(scope.db, &records)? {
-                let refs = if self.deep {
-                    item["sources"].as_array().cloned().unwrap_or_default()
+            for row in records {
+                let sources = refs_map.get(&row.id).cloned().unwrap_or_default();
+                let topic_refs = if self.deep {
+                    sources.clone()
                 } else {
                     Vec::new()
                 };
-                packet.add("memories", item, budget, budget, self.access.egress, 1);
+                self.pack_memory(&mut packet, "memories", &row, sources, budget, budget);
                 if self.deep {
-                    originals.topic(scope, &mut packet, &refs, &mut seen)?;
+                    originals.topic(scope, &mut packet, &topic_refs, &mut seen)?;
                 }
             }
             return Ok(packet.into_value());
         }
-        let exact=!codes.all.is_empty()||re!(r"编号|原话|逐字|原文|金额|预算|日期|几号|多少钱|\b(?:serial|identifier|verbatim|amount|date|budget)\b")
+        let exact = !codes.all.is_empty()
+            || re!(
+                r"编号|原话|逐字|原文|金额|预算|日期|几号|多少钱|\b(?:serial|identifier|verbatim|amount|date|budget)\b"
+            )
             .is_match(&normalize(self.query));
         let matching = search::lexical(scope, &expression, &codes)?;
         let skipped = self.preface(scope, &mut packet, &expression, exact)?;
@@ -201,14 +276,31 @@ impl<'a> Request<'a> {
         } else {
             None
         };
-        let mut mixed = search::fuse(scope, &matching.records, vectors)?;
-        if matching.priority > 0 {
-            let leading = &matching.records[..matching.priority];
-            self.add_records(scope, &mut packet, leading)?;
-            let shown = !packet.layer("memories").is_empty();
-            mixed.retain(|row| shown && !leading.iter().any(|m| m.id == row.id));
+        let floor = self.similarity_floor.unwrap_or(DEFAULT_SIMILARITY_FLOOR);
+        let fused = search::fuse_scored(scope, &matching.exact, &matching.lexical, vectors, floor)?;
+        let (leading, trailing): (Vec<FusedCandidate>, Vec<FusedCandidate>) =
+            fused.into_iter().partition(|c| c.exact);
+        let mut can_pack_trailing = true;
+        if !leading.is_empty() {
+            let lead_records: Vec<Record> = leading.into_iter().map(|c| c.record).collect();
+            self.add_records(scope, &mut packet, &lead_records)?;
+            can_pack_trailing = !packet.layer("memories").is_empty();
         }
-        let ranked = heat::rank(ledger, scope.db, mixed)?;
+        let ranked_candidates = if can_pack_trailing {
+            let filter_ctx = FilterContext {
+                ledger,
+                scope,
+                query: self.query,
+                remaining_budget: budget.saturating_sub(packet.bytes()),
+                heat: heat_store,
+            };
+            let after_heat = HeatRanker.filter(&filter_ctx, trailing)?;
+            let after_rerank = RerankStage { reranker }.filter(&filter_ctx, after_heat)?;
+            MmrFilter::default().filter(&filter_ctx, after_rerank)?
+        } else {
+            Vec::new()
+        };
+        let ranked: Vec<Record> = ranked_candidates.into_iter().map(|c| c.record).collect();
         let mut rest = ranked.as_slice();
         let mut supplemented = false;
         if !expression.is_empty()
@@ -241,11 +333,16 @@ impl<'a> Request<'a> {
             };
             originals.add(&mut packet, &hits, false, budget, budget);
         }
-        if !exact && !self.deep && matching.records.is_empty() && vectors.is_empty() {
+        if self.detail != DetailLevel::Index
+            && !exact
+            && !self.deep
+            && matching.records.is_empty()
+            && vectors.is_empty()
+        {
             originals.situated(scope, &mut packet)?;
         }
         originals.filter(scope, &mut packet)?;
-        if self.access.egress && !self.deep {
+        if self.detail != DetailLevel::Index && self.access.egress && !self.deep {
             originals.history_hint(scope, &mut packet)?;
         }
         // Navigation never steals space from current facts or their sources.
@@ -269,15 +366,47 @@ pub fn validate_context(ledger: &Ledger, token: &str, args: &Value) -> Result<i6
     ledger.read(|db| Ok(Request::parse(db, token, args)?.access.tier))
 }
 
-pub fn context(ledger: &Ledger, token: &str, args: &Value, vector_ids: &[String]) -> Result<Value> {
+/// Scored hybrid recall through the modular retrieval pipeline with an optional
+/// synchronous [`Reranker`].
+pub fn context_with_reranker(
+    ledger: &Ledger,
+    token: &str,
+    args: &Value,
+    hits: &[VectorHit],
+    reranker: &dyn Reranker,
+) -> Result<Value> {
+    let heat_store = heat::default_store();
     let packet = ledger.read(|db| {
         let request = Request::parse(db, token, args)?;
         let at = now();
         let scope = Scope::new(db, &at, request.access.tier, request.exclude);
-        request.run(ledger, &scope, vector_ids)
+        request.run(ledger, &scope, hits, reranker, heat_store)
     })?;
     if args["topic"].is_null() {
         heat::remember(ledger, &packet);
     }
     Ok(packet)
+}
+
+/// Scored hybrid recall using weighted RRF, similarity-floor filtering, ACT-R
+/// activation, MMR near-duplicate suppression, and progressive disclosure.
+pub fn context_scored(
+    ledger: &Ledger,
+    token: &str,
+    args: &Value,
+    hits: &[VectorHit],
+) -> Result<Value> {
+    context_with_reranker(ledger, token, args, hits, &NoopReranker)
+}
+
+/// Backward-compatible rank-only wrapper around [`context_scored`].
+pub fn context(ledger: &Ledger, token: &str, args: &Value, vector_ids: &[String]) -> Result<Value> {
+    let hits: Vec<VectorHit> = vector_ids
+        .iter()
+        .map(|id| VectorHit {
+            id: id.clone(),
+            similarity: 1.0,
+        })
+        .collect();
+    context_scored(ledger, token, args, &hits)
 }
