@@ -2,13 +2,29 @@
 use crate::providers::{Provider, Router};
 use evernook_storage::{Error, Result};
 use serde_json::Value;
-use std::time::Duration;
+use std::{sync::LazyLock, time::Duration};
 use ureq::{
     Agent,
     tls::{RootCerts, TlsConfig, TlsProvider},
 };
 
 pub const SUMMARY_BYTES: usize = 65_536;
+
+// Reuse TLS context, OS certificate verifier, and HTTP/1.1 connection pool
+// across calls while keeping proxy/redirect guards and per-request timeouts.
+static SHARED_AGENT: LazyLock<Agent> = LazyLock::new(|| {
+    Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .tls_config(
+            TlsConfig::builder()
+                .provider(TlsProvider::NativeTls)
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .build()
+        .into()
+});
 
 fn transport_failure(e: ureq::Error) -> Error {
     match e {
@@ -44,23 +60,15 @@ impl Router {
         } else {
             provider.timeout
         };
-        let agent: Agent = Agent::config_builder()
-            .proxy(None)
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs_f64(timeout)))
-            .tls_config(
-                TlsConfig::builder()
-                    .provider(TlsProvider::NativeTls)
-                    .root_certs(RootCerts::PlatformVerifier)
-                    .build(),
-            )
-            .build()
-            .into();
-        let mut req = agent
+        let mut req = SHARED_AGENT
             .post(format!(
                 "{}{method}",
                 provider.base_url.trim_end_matches('/')
             ))
+            .config()
+            .timeout_global(Some(Duration::from_secs_f64(timeout)))
+            .https_only(provider.remote)
+            .build()
             .header("Content-Type", "application/json")
             .header("Accept", "application/json");
         if let Some(name) = &provider.key_env {
@@ -90,5 +98,109 @@ impl Router {
             return Err("invalid_model_response".into());
         }
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        thread,
+    };
+
+    fn local_provider(base_url: String, timeout: f64, query_timeout: f64) -> Provider {
+        Provider {
+            base_url,
+            model: "fixture".into(),
+            remote: false,
+            key_env: None,
+            timeout,
+            json_mode: false,
+            thinking: None,
+            query_timeout,
+        }
+    }
+
+    #[test]
+    fn shared_agent_reuses_keep_alive_connection_and_applies_per_request_timeout() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let seen_accepts = Arc::clone(&accepts);
+
+        let server = thread::spawn(move || {
+            // Serve multiple keep-alive requests on a single TCP connection, then handle one slow query.
+            let (mut stream, _) = listener.accept().unwrap();
+            seen_accepts.fetch_add(1, Ordering::SeqCst);
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            for i in 0..4usize {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                let mut len = 0usize;
+                loop {
+                    let mut hdr = String::new();
+                    if reader.read_line(&mut hdr).unwrap() == 0 || hdr == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = hdr.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0u8; len];
+                reader.read_exact(&mut body).unwrap();
+                if i == 3 {
+                    // Exceed query_timeout (0.25s) while still well under normal timeout (2.0s).
+                    thread::sleep(Duration::from_millis(450));
+                }
+                let reply = json!({"call": i}).to_string();
+                let wire = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = stream.write_all(wire.as_bytes());
+            }
+        });
+
+        let router = Router::default();
+        let provider = local_provider(format!("http://{addr}/v1"), 2.0, 0.25);
+
+        for i in 0..3usize {
+            let reply = router
+                .request(&provider, &json!({"n": i}), true, false)
+                .unwrap();
+            assert_eq!(reply, json!({"call": i}));
+        }
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        // Per-request query_timeout override must fire on the 4th request.
+        assert_eq!(
+            router
+                .request(&provider, &json!({"n": 3}), true, true)
+                .unwrap_err()
+                .0,
+            "provider_timeout"
+        );
+
+        // Revoked router must abort before making any network call.
+        router.revoke();
+        assert_eq!(
+            router
+                .request(&provider, &json!({"n": 4}), true, false)
+                .unwrap_err()
+                .0,
+            "provider_unconfigured"
+        );
+
+        server.join().unwrap();
     }
 }

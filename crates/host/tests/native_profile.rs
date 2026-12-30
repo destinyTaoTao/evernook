@@ -67,18 +67,22 @@ fn agent_checks_queue_permissions_on_load_and_again_before_staging() -> Result<(
     }
     rejects_extra_acl(&temp, &queue, stage)?;
     let db = rusqlite::Connection::open(&queue)?;
+    let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+    assert!(mode.eq_ignore_ascii_case("wal"));
     db.execute_batch("BEGIN IMMEDIATE; UPDATE turns SET staged=staged+1")?;
-    rejects_extra_acl(&temp, &profile.join("outbox.sqlite3-journal"), open)?;
+    for name in ["outbox.sqlite3-wal", "outbox.sqlite3-shm"] {
+        let path = profile.join(name);
+        rejects_extra_acl(&temp, &path, open)?;
+    }
     db.execute_batch("ROLLBACK")?;
     assert_eq!(
         db.query_row("SELECT count(*) FROM turns", [], |r| r.get::<_, i64>(0))?,
         1
     );
-    db.execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE; UPDATE turns SET staged=staged+1")?;
-    for name in ["outbox.sqlite3-wal", "outbox.sqlite3-shm"] {
-        let path = profile.join(name);
-        rejects_extra_acl(&temp, &path, open)?;
-    }
+    db.execute_batch(
+        "PRAGMA journal_mode=DELETE; BEGIN IMMEDIATE; UPDATE turns SET staged=staged+1",
+    )?;
+    rejects_extra_acl(&temp, &profile.join("outbox.sqlite3-journal"), open)?;
     db.execute_batch("ROLLBACK")?;
     drop(db);
     #[cfg(target_os = "macos")]

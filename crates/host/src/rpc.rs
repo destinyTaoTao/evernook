@@ -1,28 +1,34 @@
-//! One authenticated message per loopback connection. Never resolve a hostname,
+//! Authenticated loopback RPC over HTTP/1.1 Keep-Alive. Never resolve a hostname,
 //! consult proxy settings, follow redirects, or log requests and credentials.
 use std::{
+    borrow::Borrow,
+    collections::{HashMap, VecDeque},
     io::{self, BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
-use evernook_storage::{Error, Ledger, Result, bounded_text, shared_key, token_hash};
-use rusqlite::OptionalExtension;
+use evernook_storage::{DATABASE, Error, Ledger, Result, bounded_text, shared_key, token_hash};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde_json::{Value, json};
 use socket2::{Domain, Socket, Type};
 use subtle::ConstantTimeEq;
 
-use crate::wire::{self, NONCE, REQUEST, RESPONSE};
+use crate::wire::{Ciphers, NONCE, TAG};
 
 pub(crate) const MAX_REQUEST: usize = 512 * 1024;
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_CONNECTIONS: usize = 32;
+const WORKER_POOL_SIZE: usize = 8;
 const TIMEOUT: Duration = Duration::from_secs(10);
+const KEEP_ALIVE_IDLE: Duration = Duration::from_secs(15);
+const STOP_POLL: Duration = Duration::from_millis(100);
+const KEY_CACHE_MAX: usize = 256;
 const AUTH: &str = "peer_authentication_failed";
 const UNAVAILABLE: &str = "service_unavailable";
 type Dispatch = dyn Fn(&str, &str, &Value) -> Result<Value> + Send + Sync;
@@ -31,18 +37,44 @@ fn address(port: u16) -> SocketAddr {
     (Ipv4Addr::LOCALHOST, port).into()
 }
 
-struct TimedRead<'a> {
-    stream: &'a TcpStream,
-    deadline: Instant,
-    stop: Option<&'a AtomicBool>,
+fn is_stale_error(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    )
 }
 
-impl Read for TimedRead<'_> {
+struct TimedRead<S> {
+    stream: S,
+    deadline: Instant,
+    stop: Option<Arc<AtomicBool>>,
+    evict: Option<Arc<AtomicUsize>>,
+    evict_if_queued: bool,
+    last_timeout: Option<Duration>,
+}
+
+impl<S: Borrow<TcpStream>> Read for TimedRead<S> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut stream: &TcpStream = self.stream.borrow();
         // On Windows shutdown() alone need not interrupt an outstanding recv.
         // Keep the full request deadline, but cancel silent peers promptly.
         loop {
-            if self.stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            if self
+                .stop
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            if self.evict_if_queued
+                && self
+                    .evict
+                    .as_ref()
+                    .is_some_and(|queued| queued.load(Ordering::Acquire) > 0)
+            {
                 return Err(io::ErrorKind::ConnectionAborted.into());
             }
             let left = self.deadline.saturating_duration_since(Instant::now());
@@ -50,12 +82,22 @@ impl Read for TimedRead<'_> {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             let timeout = if self.stop.is_some() {
-                left.min(Duration::from_millis(200))
+                left.min(STOP_POLL)
             } else {
                 left
             };
-            self.stream.set_read_timeout(Some(timeout))?;
-            match self.stream.read(buf) {
+            let needs_update = match self.last_timeout {
+                None => true,
+                Some(prev) => {
+                    let slack = (timeout / 10).min(Duration::from_millis(50));
+                    prev > timeout.saturating_add(slack) || timeout > prev.saturating_add(slack)
+                }
+            };
+            if needs_update {
+                stream.set_read_timeout(Some(timeout))?;
+                self.last_timeout = Some(timeout);
+            }
+            match stream.read(buf) {
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -70,19 +112,51 @@ impl Read for TimedRead<'_> {
     }
 }
 
-struct Reader<'a> {
-    input: BufReader<TimedRead<'a>>,
+enum HeadError {
+    Stale,
+    Unavailable,
+    InvalidResponse,
 }
 
-impl<'a> Reader<'a> {
-    fn new(stream: &'a TcpStream, timeout: Duration, stop: Option<&'a AtomicBool>) -> Self {
+struct Reader<S: Borrow<TcpStream>> {
+    input: BufReader<TimedRead<S>>,
+}
+
+impl<S: Borrow<TcpStream>> Reader<S> {
+    fn new(
+        stream: S,
+        timeout: Duration,
+        stop: Option<Arc<AtomicBool>>,
+        evict: Option<Arc<AtomicUsize>>,
+    ) -> Self {
         Self {
             input: BufReader::new(TimedRead {
                 stream,
                 deadline: Instant::now() + timeout,
                 stop,
+                evict,
+                evict_if_queued: false,
+                last_timeout: None,
             }),
         }
+    }
+
+    fn stream(&self) -> &TcpStream {
+        self.input.get_ref().stream.borrow()
+    }
+
+    fn reset_deadline(&mut self, timeout: Duration, evict_if_queued: bool) {
+        let inner = self.input.get_mut();
+        inner.deadline = Instant::now() + timeout;
+        inner.evict_if_queued = evict_if_queued;
+    }
+
+    fn wait_next_request(&mut self, idle: Duration) -> bool {
+        if !self.input.buffer().is_empty() {
+            return true;
+        }
+        self.reset_deadline(idle, true);
+        matches!(self.input.fill_buf(), Ok(buf) if !buf.is_empty())
     }
 
     fn available(&mut self) -> Result<&[u8]> {
@@ -93,10 +167,26 @@ impl<'a> Reader<'a> {
         Ok(bytes)
     }
 
-    fn head(&mut self) -> Result<Vec<u8>> {
+    fn head_checked(&mut self) -> std::result::Result<Vec<u8>, HeadError> {
         let mut bytes = Vec::new();
         while bytes.len() < MAX_HEAD {
-            let data = self.available()?;
+            let data = match self.input.fill_buf() {
+                Ok([]) => {
+                    return Err(if bytes.is_empty() {
+                        HeadError::Stale
+                    } else {
+                        HeadError::Unavailable
+                    });
+                }
+                Ok(buf) => buf,
+                Err(e) => {
+                    return Err(if bytes.is_empty() && is_stale_error(e.kind()) {
+                        HeadError::Stale
+                    } else {
+                        HeadError::Unavailable
+                    });
+                }
+            };
             let n = data
                 .iter()
                 .position(|&b| b == b'\n')
@@ -107,7 +197,14 @@ impl<'a> Reader<'a> {
                 return Ok(bytes);
             }
         }
-        Err("invalid_response".into())
+        Err(HeadError::InvalidResponse)
+    }
+
+    fn head(&mut self) -> Result<Vec<u8>> {
+        self.head_checked().map_err(|err| match err {
+            HeadError::Stale | HeadError::Unavailable => UNAVAILABLE.into(),
+            HeadError::InvalidResponse => "invalid_response".into(),
+        })
     }
 
     fn body(&mut self, headers: &[httparse::Header<'_>]) -> Result<Vec<u8>> {
@@ -164,7 +261,7 @@ pub(crate) fn local_json(
     code: u16,
     limit: usize,
 ) -> Result<Value> {
-    let mut reader = Reader::new(stream, timeout, None);
+    let mut reader = Reader::new(stream, timeout, None, None);
     let head = reader.head()?;
     let mut fields = [httparse::EMPTY_HEADER; 64];
     let mut response = httparse::Response::new(&mut fields);
@@ -205,10 +302,39 @@ fn has_header(headers: &[httparse::Header<'_>], name: &str) -> bool {
     headers.iter().any(|h| h.name.eq_ignore_ascii_case(name))
 }
 
+fn connection_has(headers: &[httparse::Header<'_>], token: &str) -> bool {
+    headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("Connection"))
+        .filter_map(|h| std::str::from_utf8(h.value).ok())
+        .flat_map(|v| v.split(','))
+        .any(|item| item.trim().eq_ignore_ascii_case(token))
+}
+
+fn wants_keep_alive(version: Option<u8>, headers: &[httparse::Header<'_>]) -> bool {
+    if connection_has(headers, "close") {
+        return false;
+    }
+    match version {
+        Some(1) => true,
+        Some(0) => connection_has(headers, "keep-alive"),
+        _ => false,
+    }
+}
+
 pub struct Client {
     port: u16,
     token: String,
+    id: [u8; 32],
+    id_hex: String,
+    ciphers: Ciphers,
     timeout: Duration,
+    conn: Mutex<Option<Reader<TcpStream>>>,
+}
+
+enum CallAttempt {
+    Done(Result<Value>),
+    Stale,
 }
 
 impl Client {
@@ -223,67 +349,324 @@ impl Client {
             return Err("invalid_port".into());
         }
         bounded_text(token, 128, false)?;
+        let key = shared_key(token);
+        let id = token_hash(token);
         Ok(Self {
             port,
             token: token.to_owned(),
+            id,
+            id_hex: hex::encode(id),
+            ciphers: Ciphers::new(&key),
             timeout: TIMEOUT,
+            conn: Mutex::new(None),
         })
     }
 
-    pub fn call(&self, op: &str, args: &Value) -> Result<Value> {
-        if !args.is_object() {
-            return Err("invalid_request".into());
-        }
-        let key = shared_key(&self.token);
-        let id = token_hash(&self.token);
-        let payload = serde_json::to_vec(&json!({"token":self.token,"op":op,"args":args}))?;
-        let message = wire::seal(&key, REQUEST, &id, &[], &payload)?;
-        if message.len() > MAX_REQUEST {
-            return Err("invalid_request".into());
-        }
+    fn connect(&self) -> Result<Reader<TcpStream>> {
         let peer = address(self.port);
-        let mut stream =
-            TcpStream::connect_timeout(&peer, self.timeout).map_err(|_| UNAVAILABLE)?;
+        let stream = TcpStream::connect_timeout(&peer, self.timeout).map_err(|_| UNAVAILABLE)?;
+        let _ = stream.set_nodelay(true);
         stream
             .set_write_timeout(Some(self.timeout))
             .map_err(|_| UNAVAILABLE)?;
-        let request = format!(
-            "POST /rpc HTTP/1.1\r\nHost: {peer}\r\nX-Evernook-Client: {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            hex::encode(id),
+        Ok(Reader::new(stream, self.timeout, None, None))
+    }
+
+    fn exchange(&self, mut reader: Reader<TcpStream>, payload: &[u8], reused: bool) -> CallAttempt {
+        let message = match self.ciphers.seal_request(&self.id, payload) {
+            Ok(message) => message,
+            Err(err) => return CallAttempt::Done(Err(err)),
+        };
+        if message.len() > MAX_REQUEST {
+            return CallAttempt::Done(Err("invalid_request".into()));
+        }
+        let peer = address(self.port);
+        let mut packet = Vec::with_capacity(224 + message.len());
+        if write!(
+            packet,
+            "POST /rpc HTTP/1.1\r\nHost: {peer}\r\nX-Evernook-Client: {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+            self.id_hex,
             message.len()
-        );
-        stream
-            .write_all(request.as_bytes())
-            .and_then(|_| stream.write_all(&message))
-            .map_err(|_| UNAVAILABLE)?;
-        let mut reader = Reader::new(&stream, self.timeout, None);
-        let head = reader.head()?;
+        )
+        .is_err()
+        {
+            return CallAttempt::Done(Err(UNAVAILABLE.into()));
+        }
+        packet.extend_from_slice(&message);
+
+        reader.reset_deadline(self.timeout, false);
+        let mut stream = reader.stream();
+        if let Err(err) = stream.write_all(&packet) {
+            if reused && is_stale_error(err.kind()) {
+                return CallAttempt::Stale;
+            }
+            return CallAttempt::Done(Err(UNAVAILABLE.into()));
+        }
+
+        let head = match reader.head_checked() {
+            Ok(head) => head,
+            Err(HeadError::Stale) if reused => return CallAttempt::Stale,
+            Err(HeadError::Stale | HeadError::Unavailable) => {
+                return CallAttempt::Done(Err(UNAVAILABLE.into()));
+            }
+            Err(HeadError::InvalidResponse) => {
+                return CallAttempt::Done(Err("invalid_response".into()));
+            }
+        };
+
         let mut fields = [httparse::EMPTY_HEADER; 64];
         let mut response = httparse::Response::new(&mut fields);
         if !response
             .parse(&head)
             .is_ok_and(|status| status.is_complete())
         {
-            return Err("invalid_response".into());
+            return CallAttempt::Done(Err("invalid_response".into()));
         }
         match response.code {
             Some(200) => {}
-            Some(503) => return Err(UNAVAILABLE.into()),
-            _ => return Err(AUTH.into()),
+            Some(503) => return CallAttempt::Done(Err(UNAVAILABLE.into())),
+            _ => return CallAttempt::Done(Err(AUTH.into())),
         }
-        let reply = reader.body(response.headers)?;
-        let decoded = wire::open(&key, RESPONSE, &id, &message[..NONCE], &reply)?;
-        let mut result: Value = serde_json::from_slice(&decoded).map_err(|_| "invalid_response")?;
+        let keep_alive = wants_keep_alive(response.version, response.headers);
+        let reply = match reader.body(response.headers) {
+            Ok(reply) => reply,
+            Err(err) => return CallAttempt::Done(Err(err)),
+        };
+        let decoded = match self
+            .ciphers
+            .open_response(&self.id, &message[..NONCE], &reply)
+        {
+            Ok(decoded) => decoded,
+            Err(err) => return CallAttempt::Done(Err(err)),
+        };
+        let mut result: Value = match serde_json::from_slice(&decoded) {
+            Ok(result) => result,
+            Err(_) => return CallAttempt::Done(Err("invalid_response".into())),
+        };
         if result.as_object().is_none_or(|map| map.len() != 1) {
-            return Err("invalid_response".into());
+            return CallAttempt::Done(Err("invalid_response".into()));
+        }
+        if keep_alive {
+            let mut slot = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(reader);
+            }
         }
         if let Some(reason) = result["error"].as_str() {
-            return Err(reason.into());
+            return CallAttempt::Done(Err(reason.into()));
+        }
+        CallAttempt::Done(
+            result
+                .get_mut("result")
+                .map(Value::take)
+                .ok_or_else(|| "invalid_response".into()),
+        )
+    }
+
+    pub fn call(&self, op: &str, args: &Value) -> Result<Value> {
+        if !args.is_object() {
+            return Err("invalid_request".into());
+        }
+        let payload = serde_json::to_vec(&json!({"token":self.token,"op":op,"args":args}))?;
+        if payload.len() + NONCE + TAG > MAX_REQUEST {
+            return Err("invalid_request".into());
+        }
+        let cached = self.conn.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(reader) = cached {
+            match self.exchange(reader, &payload, true) {
+                CallAttempt::Done(result) => return result,
+                CallAttempt::Stale => {}
+            }
+        }
+        let reader = self.connect()?;
+        match self.exchange(reader, &payload, false) {
+            CallAttempt::Done(result) => result,
+            CallAttempt::Stale => Err(UNAVAILABLE.into()),
+        }
+    }
+}
+
+struct KeyCache {
+    ledger: Ledger,
+    state: Mutex<KeyCacheState>,
+}
+
+struct KeyCacheState {
+    conn: Option<Connection>,
+    data_version: i64,
+    entries: HashMap<[u8; 32], Arc<Ciphers>>,
+}
+
+impl KeyCache {
+    fn new(ledger: Ledger) -> Self {
+        Self {
+            ledger,
+            state: Mutex::new(KeyCacheState {
+                conn: None,
+                data_version: -1,
+                entries: HashMap::new(),
+            }),
+        }
+    }
+
+    fn open_conn(&self) -> Result<Connection> {
+        // Verify directory, database, sidecar ACLs, and ledger identity first.
+        self.ledger.read(|_| Ok(()))?;
+        let path = self.ledger.root.join(DATABASE);
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute_batch(
+            "PRAGMA query_only=ON; PRAGMA cache_size=-512; PRAGMA temp_store=MEMORY;",
+        )?;
+        Ok(conn)
+    }
+
+    fn get(&self, id: &[u8; 32]) -> Result<Option<Arc<Ciphers>>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let result = self.lookup(&mut state, id);
+        if result.is_err() {
+            state.conn = None;
+            state.data_version = -1;
+            state.entries.clear();
         }
         result
-            .get_mut("result")
-            .map(Value::take)
-            .ok_or_else(|| "invalid_response".into())
+    }
+
+    fn lookup(&self, state: &mut KeyCacheState, id: &[u8; 32]) -> Result<Option<Arc<Ciphers>>> {
+        if state.conn.is_none() {
+            state.conn = Some(self.open_conn()?);
+            state.data_version = -1;
+            state.entries.clear();
+        }
+        let conn = state.conn.as_mut().expect("opened connection");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let dv: i64 = tx.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        if dv != state.data_version {
+            let ident: String = tx
+                .query_row(
+                    "SELECT identity FROM ledger WHERE length(fingerprint_key)=32 AND (SELECT count(*) FROM ledger)=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|_| Error::from("ledger_changed"))?;
+            if ident != self.ledger.identity {
+                return Err("ledger_changed".into());
+            }
+            state.entries.clear();
+            state.data_version = dv;
+        }
+        if let Some(ciphers) = state.entries.get(id) {
+            let found = Arc::clone(ciphers);
+            tx.commit()?;
+            return Ok(Some(found));
+        }
+        let key: Option<[u8; 32]> = tx
+            .prepare_cached("SELECT rpc_key FROM clients WHERE token_hash=?")?
+            .query_row([*id], |row| row.get::<_, [u8; 32]>(0))
+            .optional()?;
+        tx.commit()?;
+        let Some(key) = key else {
+            return Ok(None);
+        };
+        let ciphers = Arc::new(Ciphers::new(&key));
+        if state.entries.len() >= KEY_CACHE_MAX {
+            state.entries.clear();
+        }
+        state.entries.insert(*id, Arc::clone(&ciphers));
+        Ok(Some(ciphers))
+    }
+}
+
+struct QueueState {
+    pending: VecDeque<TcpStream>,
+    active: usize,
+    idle_workers: usize,
+    closed: bool,
+}
+
+struct ConnectionQueue {
+    state: Mutex<QueueState>,
+    available: Condvar,
+    queued: Arc<AtomicUsize>,
+}
+
+impl ConnectionQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(QueueState {
+                pending: VecDeque::new(),
+                active: 0,
+                idle_workers: 0,
+                closed: false,
+            }),
+            available: Condvar::new(),
+            queued: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Push a newly accepted stream if under MAX_CONNECTIONS.
+    /// Returns Some(should_spawn_worker) if accepted, None if rejected at cap.
+    fn push(&self, stream: TcpStream, spawned_workers: usize) -> Option<bool> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed || state.active >= MAX_CONNECTIONS {
+            return None;
+        }
+        state.active += 1;
+        state.pending.push_back(stream);
+        self.queued.store(state.pending.len(), Ordering::Release);
+        let need_worker = state.idle_workers == 0 && spawned_workers < WORKER_POOL_SIZE;
+        drop(state);
+        self.available.notify_one();
+        Some(need_worker)
+    }
+
+    fn pop(&self) -> Option<TcpStream> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.idle_workers += 1;
+        loop {
+            if let Some(stream) = state.pending.pop_front() {
+                state.idle_workers -= 1;
+                self.queued.store(state.pending.len(), Ordering::Release);
+                return Some(stream);
+            }
+            if state.closed {
+                state.idle_workers -= 1;
+                return None;
+            }
+            state = self
+                .available
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn finish_connection(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active = state.active.saturating_sub(1);
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        let dropped = state.pending.len();
+        state.pending.clear();
+        state.active = state.active.saturating_sub(dropped);
+        self.queued.store(0, Ordering::Release);
+        drop(state);
+        self.available.notify_all();
+    }
+}
+
+struct ActiveGuard<'a>(&'a ConnectionQueue);
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finish_connection();
     }
 }
 
@@ -315,6 +698,15 @@ pub fn serve(
     port: u16,
     dispatch: impl Fn(&str, &str, &Value) -> Result<Value> + Send + Sync + 'static,
 ) -> Result<Server> {
+    serve_with_idle(ledger, port, KEEP_ALIVE_IDLE, dispatch)
+}
+
+fn serve_with_idle(
+    ledger: &Ledger,
+    port: u16,
+    idle_timeout: Duration,
+    dispatch: impl Fn(&str, &str, &Value) -> Result<Value> + Send + Sync + 'static,
+) -> Result<Server> {
     let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
     #[cfg(windows)]
     socket.set_exclusive_address(true)?;
@@ -337,47 +729,57 @@ pub fn serve(
     let port = listener.local_addr()?.port();
     let stop = Arc::new(AtomicBool::new(false));
     let shutdown = Arc::clone(&stop);
-    let dispatch = Arc::new(dispatch);
+    let dispatch: Arc<Dispatch> = Arc::new(dispatch);
     let ledger = ledger.clone();
     let thread = thread::Builder::new()
         .name("evernook-rpc".into())
         .spawn(move || {
-            let mut tasks: Vec<JoinHandle<()>> = Vec::new();
+            let queue = Arc::new(ConnectionQueue::new());
+            let key_cache = Arc::new(KeyCache::new(ledger));
+            let host = address(port).to_string();
+            let mut workers: Vec<JoinHandle<()>> = Vec::with_capacity(WORKER_POOL_SIZE);
+
             for stream in listener.incoming() {
                 if shutdown.load(Ordering::Acquire) {
                     break;
                 }
                 let Ok(stream) = stream else { continue };
-                tasks.retain(|t| !t.is_finished());
-                if tasks.len() >= MAX_CONNECTIONS {
+                let Some(need_worker) = queue.push(stream, workers.len()) else {
                     continue;
-                }
-                let cancel = Arc::clone(&shutdown);
-                let ledger = ledger.clone();
-                let dispatch = Arc::clone(&dispatch);
-                if let Ok(task) = thread::Builder::new()
-                    .name("evernook-request".into())
-                    .spawn(move || {
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-                        let (status, body) =
-                            match handle_request(&stream, port, &ledger, &*dispatch, &cancel) {
-                                Ok(body) => ("200 OK", body),
-                                Err(Error(e)) if e == "storage_unavailable" => {
-                                    ("503 Service Unavailable", vec![])
-                                }
-                                Err(_) => ("403 Forbidden", vec![]),
-                            };
-                        // Commit may precede a disconnect. The caller can replay by source.
-                        let _ = reply(&stream, status, &body);
-                    })
-                {
-                    tasks.push(task);
+                };
+                if need_worker {
+                    let q = Arc::clone(&queue);
+                    let cancel = Arc::clone(&shutdown);
+                    let dispatch = Arc::clone(&dispatch);
+                    let cache = Arc::clone(&key_cache);
+                    let expected_host = host.clone();
+                    if let Ok(worker) = thread::Builder::new()
+                        .name("evernook-rpc-worker".into())
+                        .spawn(move || {
+                            while let Some(stream) = q.pop() {
+                                let _guard = ActiveGuard(&q);
+                                serve_connection(
+                                    stream,
+                                    &expected_host,
+                                    &cache,
+                                    &*dispatch,
+                                    &cancel,
+                                    &q.queued,
+                                    idle_timeout,
+                                );
+                            }
+                        })
+                    {
+                        workers.push(worker);
+                    }
                 }
             }
             drop(listener);
-            for worker in tasks {
+            queue.close();
+            for worker in workers {
                 let _ = worker.join();
             }
+            drop(key_cache);
         })?;
     Ok(Server {
         port,
@@ -386,36 +788,89 @@ pub fn serve(
     })
 }
 
-fn reply(mut stream: &TcpStream, status: &str, body: &[u8]) -> io::Result<()> {
-    write!(
+fn serve_connection(
+    stream: TcpStream,
+    expected_host: &str,
+    key_cache: &KeyCache,
+    dispatch: &Dispatch,
+    stop: &Arc<AtomicBool>,
+    queued: &Arc<AtomicUsize>,
+    idle_timeout: Duration,
+) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let mut reader = Reader::new(
         stream,
-        "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        TIMEOUT,
+        Some(Arc::clone(stop)),
+        Some(Arc::clone(queued)),
+    );
+    let mut first = true;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        if !first {
+            if !reader.wait_next_request(idle_timeout) {
+                break;
+            }
+            reader.reset_deadline(TIMEOUT, false);
+        }
+        first = false;
+
+        let (status, body, keep_alive) =
+            match handle_request(&mut reader, expected_host, key_cache, dispatch) {
+                Ok((body, client_keep_alive)) => {
+                    let keep = client_keep_alive
+                        && !stop.load(Ordering::Acquire)
+                        && queued.load(Ordering::Acquire) == 0;
+                    ("200 OK", body, keep)
+                }
+                Err(Error(e)) if e == "storage_unavailable" => {
+                    ("503 Service Unavailable", vec![], false)
+                }
+                Err(Error(e)) if e == UNAVAILABLE => break,
+                Err(_) => ("403 Forbidden", vec![], false),
+            };
+        // Commit may precede a disconnect. The caller can replay by source.
+        if reply(reader.stream(), status, &body, keep_alive).is_err() || !keep_alive {
+            break;
+        }
+    }
+}
+
+fn reply(mut stream: &TcpStream, status: &str, body: &[u8], keep_alive: bool) -> io::Result<()> {
+    let connection = if keep_alive { "keep-alive" } else { "close" };
+    let mut packet = Vec::with_capacity(160 + body.len());
+    write!(
+        packet,
+        "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n",
         body.len()
     )?;
-    stream.write_all(body)
+    packet.extend_from_slice(body);
+    stream.write_all(&packet)
 }
 
 fn handle_request(
-    stream: &TcpStream,
-    port: u16,
-    ledger: &Ledger,
+    reader: &mut Reader<TcpStream>,
+    expected_host: &str,
+    key_cache: &KeyCache,
     dispatch: &Dispatch,
-    stop: &AtomicBool,
-) -> Result<Vec<u8>> {
-    let mut reader = Reader::new(stream, TIMEOUT, Some(stop));
+) -> Result<(Vec<u8>, bool)> {
     let head = reader.head()?;
     let mut fields = [httparse::EMPTY_HEADER; 64];
     let mut request = httparse::Request::new(&mut fields);
     if !request.parse(&head).is_ok_and(|s| s.is_complete())
         || request.method != Some("POST")
         || request.path != Some("/rpc")
-        || header(request.headers, "Host") != Some(address(port).to_string().as_str())
+        || header(request.headers, "Host") != Some(expected_host)
         || has_header(request.headers, "Origin")
         || !header(request.headers, "Content-Type")
             .is_some_and(|v| v.eq_ignore_ascii_case("application/octet-stream"))
     {
         return Err(AUTH.into());
     }
+    let client_keep_alive = wants_keep_alive(request.version, request.headers);
     let client = header(request.headers, "X-Evernook-Client").ok_or(AUTH)?;
     let mut id = [0u8; 32];
     if client.bytes().any(|b| b.is_ascii_uppercase())
@@ -424,19 +879,11 @@ fn handle_request(
         return Err(AUTH.into());
     }
     let message = reader.body(request.headers)?;
-    let key = ledger
-        .read(|db| {
-            Ok(db
-                .query_row(
-                    "SELECT rpc_key FROM clients WHERE token_hash=?",
-                    [id],
-                    |row| row.get::<_, [u8; 32]>(0),
-                )
-                .optional()?)
-        })
+    let ciphers = key_cache
+        .get(&id)
         .map_err(|_| "storage_unavailable")?
         .ok_or(AUTH)?;
-    let decoded = wire::open(&key, REQUEST, &id, &[], &message)?;
+    let decoded = ciphers.open_request(&id, &message)?;
     let request: Value = serde_json::from_slice(&decoded)?;
     let token = request["token"].as_str().ok_or(AUTH)?;
     let op = request["op"].as_str().ok_or(AUTH)?;
@@ -451,8 +898,43 @@ fn handle_request(
         Err(Error(error)) => json!({"error":error}),
     };
     let mut bytes = serde_json::to_vec(&result)?;
-    if bytes.len() + NONCE + 16 > MAX_REQUEST {
+    if bytes.len() + NONCE + TAG > MAX_REQUEST {
         bytes = br#"{"error":"invalid_response"}"#.to_vec();
     }
-    wire::seal(&key, RESPONSE, &id, &message[..NONCE], &bytes)
+    let sealed = ciphers.seal_response(&id, &message[..NONCE], &bytes)?;
+    Ok((sealed, client_keep_alive))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Client>();
+    }
+
+    #[test]
+    fn server_idle_timeout_closes_connection_and_client_reconnects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger = Ledger::create(tmp.path().join("idle")).unwrap();
+        let token = ledger.pair("reader", &["recall"]).unwrap();
+        let server = serve_with_idle(&ledger, 0, Duration::from_millis(120), |_, _, args| {
+            Ok(args.clone())
+        })
+        .unwrap();
+        let client = Client::new(server.port(), &token).unwrap();
+        assert_eq!(
+            client.call("context", &json!({"n": 1})).unwrap(),
+            json!({"n": 1})
+        );
+        // Wait past the server's idle keep-alive timeout so the server closes the socket.
+        thread::sleep(Duration::from_millis(300));
+        // Client must transparently detect the closed keep-alive socket and reconnect.
+        assert_eq!(
+            client.call("context", &json!({"n": 2})).unwrap(),
+            json!({"n": 2})
+        );
+    }
 }

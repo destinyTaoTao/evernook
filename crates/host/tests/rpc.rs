@@ -2,11 +2,19 @@ use evernook_host::{Client, serve};
 use evernook_storage::{Ledger, authorize};
 use serde_json::json;
 use std::{
+    env,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
+    process::{Command, Stdio},
+    sync::{
+        Arc, Barrier,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
+
+const CROSS_PROCESS_PAIR: &str = "EVERNOOK_TEST_CROSS_PROCESS_PAIR";
 
 #[test]
 fn authenticated_loopback_distinguishes_business_errors_and_revocation() {
@@ -54,6 +62,28 @@ fn packet(stream: &TcpStream) -> (String, Vec<u8>) {
     let mut body = vec![0; length.unwrap()];
     reader.read_exact(&mut body).unwrap();
     (head, body)
+}
+
+fn try_packet(reader: &mut BufReader<&TcpStream>) -> Option<(String, Vec<u8>)> {
+    let mut length = None;
+    let mut head = String::new();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).ok()?;
+        if n == 0 {
+            return None;
+        }
+        head.push_str(&line);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(v) = line.strip_prefix("Content-Length: ") {
+            length = Some(v.trim().parse::<usize>().unwrap());
+        }
+    }
+    let mut body = vec![0; length.unwrap()];
+    reader.read_exact(&mut body).ok()?;
+    Some((head, body))
 }
 
 #[test]
@@ -113,9 +143,9 @@ fn receipt_belongs_to_one_request_and_loopback_headers_are_strict() {
         assert!(head.contains("Cache-Control: no-store"));
         let response = [head.as_bytes(), &reply].concat();
         first.write_all(&response).unwrap();
-        let (mut second, _) = listener.accept().unwrap();
-        let _ = packet(&second);
-        second.write_all(&response).unwrap();
+        // Reuse the keep-alive connection for the second request and replay response #1.
+        let _ = packet(&first);
+        first.write_all(&response).unwrap();
     });
     let client = Client::new(port, &token).unwrap();
     assert_eq!(client.call("context", &json!({})).unwrap(), "accepted");
@@ -142,4 +172,254 @@ fn paused_peer_does_not_block_calls_or_own_the_listener_after_shutdown() {
     assert!(start.elapsed() < Duration::from_secs(3));
     let _reopened = serve(&ledger, port, |_, _, _| Ok(json!(false))).unwrap();
     assert_eq!(client.call("context", &json!({})).unwrap(), false);
+}
+
+#[test]
+fn keep_alive_reuses_single_tcp_connection_and_reconnects_after_server_close() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ledger = Ledger::create(tmp.path().join("keepalive")).unwrap();
+    let token = ledger.pair("reader", &["recall"]).unwrap();
+    let service = ledger.clone();
+    let server = serve(&ledger, 0, move |tok, op, args| {
+        if op == "fail" {
+            return Err("permission_denied".into());
+        }
+        service.read(|db| authorize(db, tok, "recall"))?;
+        Ok(args.clone())
+    })
+    .unwrap();
+    let server_port = server.port();
+
+    // Proxy 1: verifies 20 sequential calls (including business errors) reuse exactly 1 TCP connection.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let proxy_accepts = Arc::clone(&accepts);
+    let proxy_requests = Arc::clone(&requests);
+    let proxy = thread::spawn(move || {
+        let (downstream, _) = listener.accept().unwrap();
+        proxy_accepts.fetch_add(1, Ordering::SeqCst);
+        let upstream = TcpStream::connect(("127.0.0.1", server_port)).unwrap();
+        let mut down_reader = BufReader::new(&downstream);
+        let mut up_reader = BufReader::new(&upstream);
+        while let Some((head, body)) = try_packet(&mut down_reader) {
+            proxy_requests.fetch_add(1, Ordering::SeqCst);
+            let rewritten = head.replace(
+                &format!("Host: 127.0.0.1:{proxy_port}"),
+                &format!("Host: 127.0.0.1:{server_port}"),
+            );
+            (&upstream)
+                .write_all(&[rewritten.as_bytes(), &body].concat())
+                .unwrap();
+            let (resp_head, resp_body) = try_packet(&mut up_reader).unwrap();
+            assert!(resp_head.contains("Connection: keep-alive"));
+            (&downstream)
+                .write_all(&[resp_head.as_bytes(), &resp_body].concat())
+                .unwrap();
+        }
+    });
+
+    {
+        let client = Client::new(proxy_port, &token).unwrap();
+        for i in 0..20usize {
+            if i % 5 == 0 {
+                assert_eq!(
+                    client.call("fail", &json!({"i": i})).unwrap_err().0,
+                    "permission_denied"
+                );
+            } else {
+                assert_eq!(
+                    client.call("context", &json!({"i": i})).unwrap(),
+                    json!({"i": i})
+                );
+            }
+        }
+    }
+    proxy.join().unwrap();
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    assert_eq!(requests.load(Ordering::SeqCst), 20);
+
+    // Proxy 2: advertises keep-alive on call #1 then abruptly drops the socket;
+    // client must transparently reconnect on call #2.
+    let close_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let close_port = close_listener.local_addr().unwrap().port();
+    let close_proxy = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut downstream, _) = close_listener.accept().unwrap();
+            let (head, body) = packet(&downstream);
+            let rewritten = head.replace(
+                &format!("Host: 127.0.0.1:{close_port}"),
+                &format!("Host: 127.0.0.1:{server_port}"),
+            );
+            let mut upstream = TcpStream::connect(("127.0.0.1", server_port)).unwrap();
+            upstream
+                .write_all(&[rewritten.as_bytes(), &body].concat())
+                .unwrap();
+            let (resp_head, resp_body) = packet(&upstream);
+            assert!(resp_head.contains("Connection: keep-alive"));
+            downstream
+                .write_all(&[resp_head.as_bytes(), &resp_body].concat())
+                .unwrap();
+            // Drop downstream immediately without telling the client to close.
+            drop(downstream);
+        }
+    });
+
+    let client = Client::new(close_port, &token).unwrap();
+    assert_eq!(
+        client.call("context", &json!({"step": 1})).unwrap(),
+        json!({"step": 1})
+    );
+    assert_eq!(
+        client.call("context", &json!({"step": 2})).unwrap(),
+        json!({"step": 2})
+    );
+    close_proxy.join().unwrap();
+}
+
+#[test]
+fn bounded_worker_pool_handles_concurrent_burst_even_with_idle_keep_alive_peers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ledger = Ledger::create(tmp.path().join("burst")).unwrap();
+    let token = ledger.pair("reader", &["recall"]).unwrap();
+    let server = serve(&ledger, 0, |_, _, args| Ok(args.clone())).unwrap();
+    let port = server.port();
+
+    // Saturate the 8-worker pool with 10 idle keep-alive clients first.
+    let idle_clients: Vec<Client> = (0..10)
+        .map(|i| {
+            let client = Client::new(port, &token).unwrap();
+            assert_eq!(
+                client.call("context", &json!({"idle": i})).unwrap(),
+                json!({"idle": i})
+            );
+            client
+        })
+        .collect();
+
+    // Launch 24 simultaneous workers (3x the bounded pool size), 5 calls each.
+    let burst = 24usize;
+    let barrier = Arc::new(Barrier::new(burst));
+    let mut handles = Vec::with_capacity(burst);
+    for worker in 0..burst {
+        let gate = Arc::clone(&barrier);
+        let tok = token.clone();
+        handles.push(thread::spawn(move || {
+            let client = Client::new(port, &tok).unwrap();
+            gate.wait();
+            for seq in 0..5usize {
+                let payload = json!({"worker": worker, "seq": seq});
+                assert_eq!(client.call("context", &payload).unwrap(), payload);
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    // Previously idle clients must still succeed transparently (reconnecting if evicted).
+    for (i, client) in idle_clients.iter().enumerate() {
+        assert_eq!(
+            client.call("context", &json!({"after": i})).unwrap(),
+            json!({"after": i})
+        );
+    }
+
+    // Dropping the server must still shut down promptly while keep-alive clients remain open.
+    let start = Instant::now();
+    drop(server);
+    assert!(start.elapsed() < Duration::from_secs(3));
+    drop(idle_clients);
+}
+
+#[test]
+fn cross_process_pair_rotation_immediately_rejects_cached_token() {
+    if let Ok(ledger_path) = env::var(CROSS_PROCESS_PAIR) {
+        let ledger = Ledger::open(&ledger_path).unwrap();
+        let rotated = ledger.pair("writer", &["capture"]).unwrap();
+        let out_file = env::var("EVERNOOK_TEST_CROSS_PROCESS_OUT").unwrap();
+        std::fs::write(out_file, rotated).unwrap();
+        return;
+    }
+
+    let tmp = tempfile::Builder::new()
+        .prefix("evernook-xproc-pair-")
+        .tempdir()
+        .unwrap();
+    let ledger_dir = tmp.path().join("ledger");
+    let out_file = tmp.path().join("rotated.token");
+    let ledger = Ledger::create(&ledger_dir).unwrap();
+    let token1 = ledger.pair("writer", &["capture"]).unwrap();
+    let service = ledger.clone();
+    let server = serve(&ledger, 0, move |token, op, args| {
+        let principal = service.read(|db| authorize(db, token, op))?;
+        Ok(json!({"entry": principal.entry, "args": args}))
+    })
+    .unwrap();
+
+    let rotate_from_child_process = || -> String {
+        let mut cmd = Command::new(env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "cross_process_pair_rotation_immediately_rejects_cached_token",
+        ])
+        .env(CROSS_PROCESS_PAIR, &ledger_dir)
+        .env("EVERNOOK_TEST_CROSS_PROCESS_OUT", &out_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "child pair failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::read_to_string(&out_file).unwrap()
+    };
+
+    let client1 = Client::new(server.port(), &token1).unwrap();
+    let payload = json!({"session": "xproc", "source": "s1", "role": "user", "text": "hello"});
+    // Warm up both the keep-alive connection and the server's KeyCache.
+    for _ in 0..3 {
+        assert_eq!(
+            client1.call("capture", &payload).unwrap()["entry"],
+            "writer"
+        );
+    }
+
+    // Rotate from a completely separate OS process and verify IMMEDIATE rejection (no sleep).
+    let token2 = rotate_from_child_process();
+    assert_ne!(token1, token2);
+    assert_eq!(
+        client1.call("capture", &payload).unwrap_err().0,
+        "peer_authentication_failed"
+    );
+
+    // New token works immediately and warms cache again.
+    let client2 = Client::new(server.port(), &token2).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            client2.call("capture", &payload).unwrap()["entry"],
+            "writer"
+        );
+    }
+
+    // Rotate a second time from another child process.
+    let token3 = rotate_from_child_process();
+    assert_ne!(token2, token3);
+    assert_eq!(
+        client2.call("capture", &payload).unwrap_err().0,
+        "peer_authentication_failed"
+    );
+    let client3 = Client::new(server.port(), &token3).unwrap();
+    assert_eq!(
+        client3.call("capture", &payload).unwrap()["entry"],
+        "writer"
+    );
 }
