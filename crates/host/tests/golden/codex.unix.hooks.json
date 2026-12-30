@@ -1,0 +1,37 @@
+{
+  "hooks": {
+    "Interrupt": [
+      {
+        "hooks": [
+          {
+            "command": "'/opt/Ever Nook/核心/evernook' agent-hook /opt/book/agent-codex",
+            "timeout": 3,
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "command": "'/opt/Ever Nook/核心/evernook' agent-hook /opt/book/agent-codex",
+            "timeout": 8,
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "command": "'/opt/Ever Nook/核心/evernook' agent-hook /opt/book/agent-codex",
+            "timeout": 8,
+            "type": "command"
+          }
+        ]
+      }
+    ]
+  }
+}

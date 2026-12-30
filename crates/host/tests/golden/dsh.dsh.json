@@ -1,0 +1,25 @@
+[
+  {
+    "insert": [
+      {
+        "config": {
+          "args": [
+            "mcp",
+            "--compact",
+            "--matched-profiles",
+            "--port",
+            "18765",
+            "--token-file",
+            "/opt/book/agent-dsh/recall.token"
+          ],
+          "command": "/opt/Ever Nook/核心/evernook-mcp",
+          "failOnStartupError": true,
+          "serverName": "evernook",
+          "transport": "stdio"
+        },
+        "id": "evernook-recall",
+        "name": "@deepseek-ai/dsh-mcp-client"
+      }
+    ]
+  }
+]

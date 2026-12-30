@@ -195,6 +195,56 @@ fn encrypted_turn_survives_an_outage_and_preserves_privacy_and_deleted_sources()
 }
 
 #[test]
+fn pre_compact_retries_completed_turns_without_touching_a_staged_prompt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ledger = Ledger::create(tmp.path().join("compact")).unwrap();
+    let offline = serve(&ledger, 0, |_, _, _| Err("service_unavailable".into())).unwrap();
+    let port = offline.port();
+    let config = connect(&ledger, "claude", None, port, "normal").unwrap();
+    let folder = Path::new(config["profile"].as_str().unwrap());
+    let agent = Agent::open(folder).unwrap();
+    let event = |name: &str, id: &str| {
+        json!({"session_id":"s","prompt_id":id,"hook_event_name":name,
+            "prompt":format!("合成问题 {id}"),"last_assistant_message":format!("合成回答 {id}")})
+    };
+    let compact = json!({"session_id":"s","hook_event_name":"PreCompact","trigger":"auto",
+        "custom_instructions":null,"transcript_path":"do-not-read"});
+    // Before any turn is staged, PreCompact is a no-op and does not create an outbox.
+    assert_eq!(agent.hook(&compact).unwrap(), json!({}));
+    assert!(!folder.join("outbox.sqlite3").exists());
+    let counts = |agent: &Agent| {
+        let status = agent.status().unwrap();
+        (status["pending"].clone(), status["ready"].clone())
+    };
+    agent.hook(&event("UserPromptSubmit", "1")).unwrap();
+    assert_eq!(
+        agent.hook(&event("Stop", "1")).unwrap_err().0,
+        "turn_queued:service_unavailable"
+    );
+    agent.hook(&event("UserPromptSubmit", "2")).unwrap();
+    // An unreachable service never blocks compaction and keeps the queue.
+    assert_eq!(agent.hook(&compact).unwrap(), json!({}));
+    assert_eq!(counts(&agent), (json!(1), json!(1)));
+    drop(offline);
+    let _server = host(&ledger, port);
+    assert_eq!(agent.hook(&compact).unwrap(), json!({}));
+    assert_eq!(counts(&agent), (json!(1), json!(0)));
+    agent.hook(&event("Stop", "2")).unwrap();
+    assert_eq!(counts(&agent), (json!(0), json!(0)));
+    // When PreCompact also supplies a prompt_id + reply, it finalizes and delivers that turn.
+    agent.hook(&event("UserPromptSubmit", "3")).unwrap();
+    assert_eq!(agent.hook(&event("PreCompact", "3")).unwrap(), json!({}));
+    assert_eq!(counts(&agent), (json!(0), json!(0)));
+    assert_eq!(agent.flush().unwrap()["delivered"], 0);
+    let mut sub = compact.clone();
+    sub["agent_id"] = json!("child");
+    assert_eq!(agent.hook(&sub).unwrap(), json!({}));
+    let reader = connect(&ledger, "claude", Some("reader"), port, "off").unwrap();
+    let reader = Agent::open(Path::new(reader["profile"].as_str().unwrap())).unwrap();
+    assert_eq!(reader.hook(&compact).unwrap_err().0, "capture_not_enabled");
+}
+
+#[test]
 fn a_damaged_queue_entry_is_retained_without_blocking_other_sessions() {
     let tmp = tempfile::tempdir().unwrap();
     let ledger = Ledger::create(tmp.path().join("queued")).unwrap();

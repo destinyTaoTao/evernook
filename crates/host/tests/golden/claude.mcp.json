@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "evernook": {
+      "args": [
+        "mcp",
+        "--compact",
+        "--matched-profiles",
+        "--port",
+        "18765",
+        "--token-file",
+        "/opt/book/agent-claude/recall.token"
+      ],
+      "command": "/opt/Ever Nook/核心/evernook-mcp"
+    }
+  }
+}

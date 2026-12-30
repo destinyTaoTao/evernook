@@ -8,7 +8,8 @@ use std::{
 
 use crate::{
     Client,
-    connections::{read_private, valid_entry, valid_host},
+    adapters::{self, CaptureMode, HostAdapter},
+    connections::{read_private, valid_entry},
 };
 use blake2::{Blake2bMac, digest::consts::U32};
 use chrono::{Local, SecondsFormat, Utc};
@@ -37,7 +38,7 @@ struct Writer {
 
 pub struct Agent {
     folder: PathBuf,
-    host: String,
+    host: &'static dyn HostAdapter,
     port: u16,
     reader: Client,
     writer: Option<Writer>,
@@ -152,7 +153,7 @@ impl Agent {
                 .map_err(|_| INVALID)?;
         let host = profile["host"]
             .as_str()
-            .filter(|s| valid_host(s))
+            .and_then(adapters::find)
             .ok_or(INVALID)?;
         let entry = profile["entry"]
             .as_str()
@@ -168,6 +169,10 @@ impl Agent {
         let reader = Client::agent(port, &token(&folder, "recall.token")?)?;
         let settings = folder.join("capture.json");
         let writer = if settings.try_exists()? {
+            // A read-only adapter never receives a capture credential.
+            if host.capture_modes().is_empty() {
+                return Err(INVALID.into());
+            }
             let privacy: Value =
                 serde_json::from_str(&read_private(&settings, 4096)?).map_err(|_| INVALID)?;
             let private = match privacy["privacy"].as_str() {
@@ -188,7 +193,7 @@ impl Agent {
         };
         Ok(Self {
             folder,
-            host: host.to_owned(),
+            host,
             port,
             reader,
             writer,
@@ -196,7 +201,7 @@ impl Agent {
     }
 
     pub(crate) fn into_dsh_writer(self, port: Option<u16>) -> Result<(Client, bool)> {
-        if self.host != "dsh" {
+        if !self.host.supports(CaptureMode::LogSync) {
             return Err("unsupported_hook".into());
         }
         if port.is_some_and(|port| port != self.port) {
@@ -271,7 +276,7 @@ impl Agent {
         fn probe(result: Result<Value>) -> String {
             result.map_or_else(|e| e.0, |_| "ok".to_owned())
         }
-        let mut summary = json!({"host":self.host,"port":self.port,"capture":"off","pending":0,"ready":0,"writer":"off"});
+        let mut summary = json!({"host":self.host.id(),"port":self.port,"capture":"off","pending":0,"ready":0,"writer":"off"});
         if let Some(writer) = &self.writer {
             let (pending, ready) = self.queue()?.query_row(
                 "SELECT count(*) FILTER(WHERE ready=0),count(*) FILTER(WHERE ready=1) FROM turns",
@@ -329,12 +334,12 @@ impl Agent {
     }
 
     pub fn hook(&self, data: &Value) -> Result<Value> {
-        let field = match self.host.as_str() {
-            "codex" => "turn_id",
-            "claude" => "prompt_id",
-            _ => return Err("unsupported_hook".into()),
-        };
-        let Some(name @ ("UserPromptSubmit" | "Stop" | "Interrupt" | "StopFailure")) =
+        let field = self
+            .host
+            .hook_turn_field()
+            .filter(|_| self.host.supports(CaptureMode::Hooks))
+            .ok_or("unsupported_hook")?;
+        let Some(name @ ("UserPromptSubmit" | "Stop" | "Interrupt" | "StopFailure" | "PreCompact")) =
             data["hook_event_name"].as_str()
         else {
             return Ok(json!({}));
@@ -343,6 +348,9 @@ impl Agent {
             return Ok(json!({}));
         }
         let writer = self.writer.as_ref().ok_or(DISABLED)?;
+        if name == "PreCompact" {
+            return self.before_compaction(data, field);
+        }
         let mut turn = writer.turn(&data["session_id"], &data[field])?;
         let id = key(&turn);
         let mut db = self.queue()?;
@@ -410,6 +418,40 @@ impl Agent {
             self.deliver(&id, &encrypted)?;
         }
         Ok(json!({}))
+    }
+
+    /// Compaction may drop the turns the host still shows. If the payload also
+    /// carries a completed reply for a staged turn, finalize it first; then
+    /// retry any completed turns queued during an outage. A staged prompt
+    /// without a reply stays for the `Stop` that follows, and an unreachable
+    /// service never blocks compaction.
+    fn before_compaction(&self, data: &Value, field: &str) -> Result<Value> {
+        let has_reply = data["session_id"].is_string()
+            && data[field].is_string()
+            && data["last_assistant_message"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+            && matches!(
+                data.get("stop_hook_active"),
+                None | Some(Value::Null | Value::Bool(false))
+            );
+        if has_reply {
+            let mut stop = data.clone();
+            stop["hook_event_name"] = json!("Stop");
+            if let Err(e) = self.hook(&stop)
+                && !e.0.starts_with("turn_queued:")
+            {
+                return Err(e);
+            }
+        }
+        if !self.folder.join("outbox.sqlite3").try_exists()? {
+            Self::checked_outbox(&self.folder, false)?;
+            return Ok(json!({}));
+        }
+        match self.flush() {
+            Err(e) if !e.0.starts_with("turn_queued:") => Err(e),
+            _ => Ok(json!({})),
+        }
     }
 
     fn deliver(&self, id: &str, bytes: &[u8]) -> Result<Value> {
