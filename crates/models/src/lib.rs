@@ -14,6 +14,7 @@ mod embeddings;
 mod jobs;
 mod page;
 mod prompt;
+mod provider;
 mod providers;
 mod runs;
 mod schedule;
@@ -22,6 +23,7 @@ mod transport;
 mod vector;
 
 use evernook_storage::{Ledger, Result, authorize, identifier, now, schedule_micro};
+pub use provider::{Caller, Protocol};
 use providers::{Router, Settings};
 pub use runs::{job_status, query_runs};
 use rusqlite::{OptionalExtension, params};
@@ -89,7 +91,12 @@ impl Models {
     /// Only the trusted desktop entry point restores its own configuration.
     pub fn desktop(ledger: &Ledger) -> Result<Self> {
         let models = Self::new(ledger, None)?;
-        match Settings::load(ledger) {
+        match Settings::load(ledger).and_then(|loaded| {
+            if let Some((_, router)) = &loaded {
+                models.prepare_vectors(router)?;
+            }
+            Ok(loaded)
+        }) {
             Ok(Some((settings, router))) => {
                 let mut state = models.state()?;
                 state.settings = settings;
@@ -103,6 +110,12 @@ impl Models {
 
     fn state(&self) -> Result<MutexGuard<'_, State>> {
         self.state.lock().map_err(|_| "models_disabled".into())
+    }
+
+    /// Desktop routes arrive after construction; create the embedding cache
+    /// tables the same way a configuration file would at startup.
+    fn prepare_vectors(&self, router: &Router) -> Result<()> {
+        vector::Vectors::new(&self.ledger, router).map(drop)
     }
 
     /// Stop dispatch for this service, including pages prepared by an in-flight
@@ -154,6 +167,7 @@ impl Models {
         match op {
             "configure" => {
                 let (settings, mut router) = Settings::checked(args)?;
+                self.prepare_vectors(&router)?;
                 settings.save(&self.ledger, &mut router)?;
                 state.router.revoke();
                 state.router = Arc::new(router);
@@ -174,8 +188,7 @@ impl Models {
             _ => {}
         }
         self.ledger.read(|db| {
-            let mut config = serde_json::to_value(&state.settings)?;
-            config.as_object_mut().unwrap().remove("consent");
+            let mut config = state.settings.public()?;
             if state.settings.dream
                 && let Some(at) = schedule::read(db)?.0
             {
@@ -183,6 +196,7 @@ impl Models {
             }
             let mut result = job_status(db)?;
             result["config"] = config;
+            result["routes"] = state.router.describe();
             result["error"] = json!(state.error);
             result["running"] = json!(state.running || state.manual);
             Ok(result)

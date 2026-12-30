@@ -29,8 +29,12 @@ const EXPIRED: &str = "model_page_stale";
 const INVALID: &str = "invalid_model_task";
 type Basis = BTreeSet<String>;
 
+pub(crate) fn current_time() -> String {
+    now()
+}
+
 pub enum Prepared {
-    Ready(Page),
+    Ready(Box<Page>),
     Empty,
     Stale,
     Refresh,
@@ -570,7 +574,7 @@ impl Job {
             } else {
                 ledger.write(select)
             };
-            let (page, start, end, until) = match prepared {
+            let (mut page, start, end, until) = match prepared {
                 Ok(Some(data)) => data,
                 Ok(None) => return Ok(Prepared::Empty),
                 Err(e) if e.0 == EXPIRED => return Ok(Prepared::Stale),
@@ -579,7 +583,10 @@ impl Job {
             };
             let committed = now();
             if committed >= start && committed < end {
-                return Ok(Prepared::Ready(page));
+                // Transport retries must not outlive the context or lease.
+                page.start = Some(start);
+                page.deadline = Some(end);
+                return Ok(Prepared::Ready(Box::new(page)));
             }
             // The commit itself crossed a boundary. Keep any links belonging
             // to a partition that was already sent earlier in the same run.
@@ -603,5 +610,34 @@ impl Job {
             }
         }
         Ok(Prepared::Refresh)
+    }
+
+    /// Re-verify #335 invariants (clock monotonic, temporal deadline not
+    /// crossed, SQLite lease still held) before every transport retry.
+    pub fn still_valid(&self, ledger: &Ledger, page: &Page) -> bool {
+        let at = now();
+        if page
+            .start
+            .as_deref()
+            .is_some_and(|start| at.as_str() < start)
+            || page
+                .deadline
+                .as_deref()
+                .is_some_and(|end| at.as_str() >= end)
+        {
+            return false;
+        }
+        matches!(
+            ledger.read(|db| {
+                Ok(db
+                    .prepare_cached(
+                        "SELECT 1 FROM jobs
+                         WHERE id=?1 AND lease=?2 AND cutoff=?3
+                           AND finished IS NULL AND lease_until>?4",
+                    )?
+                    .exists(params![self.id, self.lease, self.cutoff, at])?)
+            }),
+            Ok(true)
+        )
     }
 }

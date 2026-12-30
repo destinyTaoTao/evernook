@@ -15,6 +15,7 @@ pub fn safe_error(code: &str) -> &str {
         | "model_response_too_large"
         | "provider_failed"
         | "provider_key_unavailable"
+        | "provider_rate_limited"
         | "provider_timeout"
         | "provider_unconfigured"
         | "unsafe_model_input" => code,
