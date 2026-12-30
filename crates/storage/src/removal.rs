@@ -88,6 +88,8 @@ impl Ledger {
             db.execute("DELETE FROM stream_chunks WHERE (entry,session,branch,source) IN
                 (SELECT entry,session,branch,source FROM evidence WHERE id=?)",[key])?;
             // Materialize once so cascades cannot change the set between steps.
+            // Drop any prior temp table so repeated purges work on pooled writer handles.
+            db.execute("DROP TABLE IF EXISTS temp.affected", [])?;
             db.execute("CREATE TEMP TABLE affected AS WITH RECURSIVE chain(id) AS (
                 SELECT memory FROM refs WHERE evidence=?1
                 UNION SELECT memory FROM memory_basis WHERE evidence=?1
@@ -111,7 +113,8 @@ impl Ledger {
                     WHERE kind=m.kind AND slot=m.slot AND state='active')
                 ON CONFLICT(kind,slot) DO UPDATE SET cutoff=max(cutoff,excluded.cutoff);
                 DELETE FROM memory_search WHERE id IN (SELECT id FROM affected);
-                DELETE FROM memories WHERE id IN (SELECT id FROM affected);")?;
+                DELETE FROM memories WHERE id IN (SELECT id FROM affected);
+                DROP TABLE IF EXISTS temp.affected;")?;
             db.execute("DELETE FROM evidence WHERE id=?",[key])?;
             for dirent in fs::read_dir(&self.root)?{
                 let dirent=dirent?;

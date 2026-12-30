@@ -47,6 +47,43 @@ fn rejects_grants_on_existing_directory_database_and_live_sidecars() -> Result<(
 }
 
 #[test]
+fn pooled_ledger_rejects_acl_grants_and_closes_cleanly() -> Result<()> {
+    let temp = TempDir::new()?;
+    let root = temp.path().join("合成 池化 账本");
+    Ledger::create(&root)?;
+    let pooled = Ledger::open_pooled(&root, 4)?;
+    // Warm reader, writer (creating live -wal/-shm), and data_version monitor.
+    pooled.read(|_| Ok(()))?;
+    pooled.write(|db| {
+        db.execute("UPDATE ledger SET identity=identity", [])?;
+        Ok(())
+    })?;
+    let _ = pooled.data_version()?;
+
+    for path in [
+        pooled.root.clone(),
+        pooled.root.join(DATABASE),
+        pooled.root.join(format!("{DATABASE}-wal")),
+        pooled.root.join(format!("{DATABASE}-shm")),
+    ] {
+        rejects_extra_acl(&temp, &path, || {
+            let read_res = pooled.read(|_| Ok(()));
+            let write_res = pooled.write(|_| Ok(()));
+            let dv_res = pooled.data_version().map(|_| ());
+            assert_eq!(read_res, write_res);
+            assert_eq!(read_res, dv_res);
+            read_res
+        })?;
+    }
+
+    pooled.close_pool();
+    assert!(!pooled.is_pooled());
+    fs::remove_file(pooled.root.join(DATABASE))?;
+    assert!(!pooled.root.join(DATABASE).exists());
+    Ok(())
+}
+
+#[test]
 fn pairing_files_inherit_private_access_and_reject_additional_readers() -> Result<()> {
     let temp = TempDir::new()?;
     let ledger = Ledger::create(temp.path().join("book"))?;

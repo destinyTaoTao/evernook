@@ -168,3 +168,376 @@ fn reopening_a_v1_book_adds_missing_derived_tables_only_once() -> Result<()> {
     reopened.read(|db| authorize(db, &token, "recall"))?;
     Ok(())
 }
+
+#[test]
+fn v1_to_v2_migration_matches_fresh_schema_and_is_idempotent() -> Result<()> {
+    let temp = TempDir::new()?;
+    let fresh = Ledger::create(temp.path().join("fresh"))?;
+
+    // Construct a v0.6.2-shaped v1 ledger (base schema + v1 extensions, user_version = 1).
+    let old_root = temp.path().join("v1");
+    provision_private_directory(&old_root)?;
+    drop(create_private_file(&old_root.join(DATABASE))?);
+    {
+        let db = rusqlite::Connection::open(old_root.join(DATABASE))?;
+        db.execute_batch("PRAGMA journal_mode=WAL;")?;
+        db.execute_batch(include_str!("../src/schema.sql"))?;
+        db.execute_batch(include_str!("../src/extensions.sql"))?;
+        db.execute_batch(
+            "CREATE TABLE action_facts(
+                item TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+                fact TEXT NOT NULL, PRIMARY KEY(item,fact));",
+        )?;
+        db.execute("INSERT INTO ledger VALUES ('v1-book', randomblob(32))", [])?;
+        pair_in(&db, "existing-reader", &["recall"])?;
+        assert_eq!(migrations::schema_version(&db)?, 1);
+    }
+
+    let upgraded = Ledger::open(&old_root)?;
+    assert_eq!(upgraded.identity, "v1-book");
+
+    let schema_objects = |book: &Ledger| -> Result<Vec<(String, String, String)>> {
+        book.read(|db| {
+            let mut stmt = db.prepare(
+                "SELECT type, name, tbl_name FROM sqlite_master
+                 WHERE name NOT LIKE 'sqlite_%'
+                 ORDER BY type, name, tbl_name",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    };
+
+    assert_eq!(
+        upgraded.read(migrations::schema_version)?,
+        CURRENT_SCHEMA_VERSION
+    );
+    assert_eq!(
+        fresh.read(migrations::schema_version)?,
+        CURRENT_SCHEMA_VERSION
+    );
+    assert_eq!(schema_objects(&upgraded)?, schema_objects(&fresh)?);
+
+    // Verify the 4 narrow/partial v2 indexes exist with expected partiality.
+    upgraded.read(|db| {
+        for (table, index, partial) in [
+            ("memories", "memories_target", 1i64),
+            ("memories", "memories_base", 1),
+            ("memories", "memories_active_normal", 1),
+            ("evidence", "evidence_recorded_id", 0),
+        ] {
+            let found: i64 = db.query_row(
+                &format!("SELECT partial FROM pragma_index_list('{table}') WHERE name=?1"),
+                [index],
+                |r| r.get(0),
+            )?;
+            assert_eq!(found, partial, "unexpected partial flag for {index}");
+        }
+        Ok(())
+    })?;
+
+    // Reopening a migrated v2 ledger must be a clean no-op (no write commit).
+    let monitor = rusqlite::Connection::open(old_root.join(DATABASE))?;
+    let before_dv = data_version(&monitor)?;
+    let reopened = Ledger::open(&old_root)?;
+    assert_eq!(reopened.identity, "v1-book");
+    assert_eq!(data_version(&monitor)?, before_dv);
+    drop(monitor);
+
+    // Dropping a v2 index and reopening restores it idempotently.
+    reopened.write(|db| Ok(db.execute_batch("DROP INDEX memories_target")?))?;
+    let repaired = Ledger::open(&old_root)?;
+    assert_eq!(schema_objects(&repaired)?, schema_objects(&fresh)?);
+
+    // Unsupported future schema versions are rejected fail-closed.
+    repaired.write(|db| Ok(db.pragma_update(None, "user_version", 99)?))?;
+    assert_eq!(Ledger::open(&old_root).unwrap_err().0, "unsupported_layout");
+    Ok(())
+}
+
+#[test]
+fn pooled_ledger_supports_concurrent_reads_writes_data_version_and_cleanup() -> Result<()> {
+    const _: fn() = || {
+        fn assert_traits<T: Send + Sync + Clone + std::fmt::Debug>() {}
+        assert_traits::<Ledger>();
+    };
+
+    let temp = TempDir::new()?;
+    let root = temp.path().join("pooled");
+    let created = Ledger::create(&root)?;
+    let writer_token = created.pair("writer", &["capture", "recall"])?;
+    let pooled = Ledger::open_pooled(&root, 4)?;
+    assert!(pooled.is_pooled());
+    assert!(format!("{pooled:?}").contains("pooled: true"));
+
+    // Verify expected PRAGMAs on pooled reader and writer connections.
+    pooled.read(|db| {
+        assert_eq!(
+            db.query_row("PRAGMA cache_size", [], |r| r.get::<_, i64>(0))?,
+            -4096
+        );
+        assert_eq!(
+            db.query_row("PRAGMA temp_store", [], |r| r.get::<_, i64>(0))?,
+            2
+        );
+        assert_eq!(
+            db.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))?,
+            1
+        );
+        assert_eq!(
+            db.query_row("PRAGMA secure_delete", [], |r| r.get::<_, i64>(0))?,
+            1
+        );
+        assert_eq!(
+            db.query_row("PRAGMA query_only", [], |r| r.get::<_, i64>(0))?,
+            1
+        );
+        // Reads must reject writes even on pooled reader connections.
+        assert!(db.execute("DELETE FROM ledger", []).is_err());
+        Ok(())
+    })?;
+    pooled.write(|db| {
+        assert_eq!(
+            db.query_row("PRAGMA cache_size", [], |r| r.get::<_, i64>(0))?,
+            -4096
+        );
+        assert_eq!(
+            db.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))?,
+            1
+        );
+        assert_eq!(
+            db.query_row("PRAGMA secure_delete", [], |r| r.get::<_, i64>(0))?,
+            1
+        );
+        assert_eq!(
+            db.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))?,
+            2
+        );
+        Ok(())
+    })?;
+
+    // Verify `prepare_cached` reuses prepared statements cleanly across pooled reads.
+    for _ in 0..5 {
+        let seen: String = pooled.read(|db| {
+            let mut stmt = db.prepare_cached("SELECT identity FROM ledger")?;
+            Ok(stmt.query_row([], |r| r.get(0))?)
+        })?;
+        assert_eq!(seen, pooled.identity);
+    }
+
+    // Verify data_version stability across reads and immediate invalidation on writes.
+    let v1 = pooled.data_version()?;
+    let v2 = pooled.data_version()?;
+    assert_eq!(v1, v2);
+    pooled.capture(
+        &writer_token,
+        &serde_json::json!({"session":"s","source":"e0","role":"user","text":"合成样本 A-1"}),
+    )?;
+    let v3 = pooled.data_version()?;
+    assert_ne!(v2, v3);
+    assert_eq!(pooled.data_version()?, v3);
+
+    // Cross-connection write (simulating another CLI process running `pair`).
+    let external_handle = Ledger::open(&root)?;
+    let _rotated = external_handle.pair("other-cli", &["recall"])?;
+    let v4 = pooled.data_version()?;
+    assert_ne!(v3, v4);
+
+    // Concurrent multi-threaded reads (> max_readers) + concurrent writes.
+    let barrier = std::sync::Barrier::new(10);
+    std::thread::scope(|scope| -> Result<()> {
+        let mut handles = Vec::new();
+        for w in 0..2 {
+            let book = pooled.clone();
+            let token = writer_token.clone();
+            let b = &barrier;
+            handles.push(scope.spawn(move || -> Result<()> {
+                b.wait();
+                for i in 0..15 {
+                    let ev = serde_json::json!({
+                        "session": format!("s{w}"),
+                        "source": format!("src-{w}-{i}"),
+                        "role": "user",
+                        "text": format!("合成并发记录 W{w}-{i}")
+                    });
+                    let receipt = book.capture(&token, &ev)?;
+                    assert_eq!(receipt["created"], true);
+                }
+                Ok(())
+            }));
+        }
+        for _ in 0..8 {
+            let book = pooled.clone();
+            let b = &barrier;
+            handles.push(scope.spawn(move || -> Result<()> {
+                b.wait();
+                for _ in 0..25 {
+                    let count: i64 = book.read(|db| {
+                        let mut stmt = db.prepare_cached("SELECT count(*) FROM evidence")?;
+                        Ok(stmt.query_row([], |r| r.get(0))?)
+                    })?;
+                    assert!(count >= 1);
+                }
+                Ok(())
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap()?;
+        }
+        Ok(())
+    })?;
+
+    let total: i64 =
+        pooled.read(|db| Ok(db.query_row("SELECT count(*) FROM evidence", [], |r| r.get(0))?))?;
+    assert_eq!(total, 31);
+
+    // Repeated purge (`hide(..., true)`) must reuse the pooled writer cleanly (temp.affected cleanup).
+    let ids: Vec<String> = pooled.read(|db| {
+        let mut stmt = db.prepare("SELECT id FROM evidence LIMIT 2")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    pooled.hide(&ids[0], true)?;
+    pooled.hide(&ids[1], true)?;
+
+    // Deferred WAL snapshot transaction must not block concurrent pooled writes.
+    let entered = std::sync::Barrier::new(2);
+    let write_done = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| -> Result<()> {
+        let book = pooled.clone();
+        let entered_ref = &entered;
+        let done_ref = &write_done;
+        let h = scope.spawn(move || -> Result<()> {
+            book.deferred(|db| {
+                let _n: i64 = db.query_row("SELECT count(*) FROM evidence", [], |r| r.get(0))?;
+                entered_ref.wait();
+                done_ref.wait();
+                Ok(())
+            })
+        });
+        entered.wait();
+        pooled.capture(
+            &writer_token,
+            &serde_json::json!({"session":"s","source":"concurrent-with-deferred","role":"user","text":"合成并发写入"}),
+        )?;
+        write_done.wait();
+        h.join().unwrap()?;
+        Ok(())
+    })?;
+
+    // Changing ledger identity must be caught immediately on pooled read/write/data_version.
+    pooled.write(|db| Ok(db.execute("UPDATE ledger SET identity=?", [id()])?))?;
+    assert_eq!(pooled.read(|_| Ok(())).unwrap_err().0, "ledger_changed");
+    assert_eq!(pooled.write(|_| Ok(())).unwrap_err().0, "ledger_changed");
+    assert_eq!(pooled.data_version().unwrap_err().0, "ledger_changed");
+
+    // `close_pool()` must release all SQLite handles so file unlink succeeds on Windows.
+    let clone = pooled.clone();
+    pooled.close_pool();
+    assert!(!pooled.is_pooled());
+    assert!(!clone.is_pooled());
+    fs::remove_file(root.join(DATABASE))?;
+    assert!(!root.join(DATABASE).exists());
+
+    // Dropping the last pooled `Ledger` must also release all handles cleanly.
+    let root2 = temp.path().join("pooled-drop");
+    Ledger::create(&root2)?;
+    {
+        let drop_book = Ledger::open_pooled(&root2, 2)?;
+        drop_book.read(|_| Ok(()))?;
+        drop_book.write(|db| {
+            Ok(db
+                .execute("UPDATE ledger SET identity=identity", [])
+                .map(|_| ())?)
+        })?;
+        let _ = drop_book.data_version()?;
+    }
+    fs::remove_file(root2.join(DATABASE))?;
+    assert!(!root2.join(DATABASE).exists());
+    Ok(())
+}
+
+#[test]
+fn prune_catalog_changes_preserves_watermark_and_monotonic_cursors() -> Result<()> {
+    let temp = TempDir::new()?;
+    let ledger = Ledger::create(temp.path().join("prune"))?;
+    let token = ledger.pair("writer", &["capture"])?;
+
+    // Empty catalog_changes is a safe no-op.
+    assert_eq!(ledger.prune_catalog_changes(10)?, 0);
+
+    for i in 0..10 {
+        ledger.capture(
+            &token,
+            &serde_json::json!({
+                "session": "s",
+                "source": format!("n-{i}"),
+                "role": "user",
+                "text": format!("普通样本 {i}")
+            }),
+        )?;
+    }
+    for i in 0..5 {
+        ledger.capture(
+            &token,
+            &serde_json::json!({
+                "session": "s",
+                "source": format!("p-{i}"),
+                "role": "user",
+                "privacy": 1,
+                "text": format!("私密样本 {i}")
+            }),
+        )?;
+    }
+
+    let stats = |ceiling: i64| -> Result<(i64, i64, i64)> {
+        ledger.read(|db| {
+            Ok(db.query_row(
+                "SELECT count(*), coalesce(min(seq),0), coalesce(max(seq),0)
+                 FROM catalog_changes WHERE ceiling=?1",
+                [ceiling],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+    };
+    assert_eq!(stats(0)?, (10, 1, 10));
+    assert_eq!(stats(1)?, (15, 1, 15));
+
+    // Keeping last 4 retains exact 4 highest rows per ceiling and preserves max(seq).
+    assert_eq!(ledger.prune_catalog_changes(4)?, 17);
+    assert_eq!(stats(0)?, (4, 7, 10));
+    assert_eq!(stats(1)?, (4, 12, 15));
+
+    // Even with keep_last <= 0, the latest watermark row per ceiling is NEVER removed.
+    assert_eq!(ledger.prune_catalog_changes(0)?, 6);
+    assert_eq!(stats(0)?, (1, 10, 10));
+    assert_eq!(stats(1)?, (1, 15, 15));
+    assert_eq!(ledger.prune_catalog_changes(-5)?, 0);
+    assert_eq!(stats(0)?, (1, 10, 10));
+    assert_eq!(stats(1)?, (1, 15, 15));
+
+    // Subsequent writes strictly advance beyond the preserved watermark (never regress).
+    ledger.capture(
+        &token,
+        &serde_json::json!({
+            "session": "s",
+            "source": "after-prune",
+            "role": "user",
+            "text": "修剪后新样本"
+        }),
+    )?;
+    assert_eq!(stats(0)?, (2, 10, 11));
+    assert_eq!(stats(1)?, (2, 15, 16));
+
+    // Handles non-contiguous seqs (gaps) accurately.
+    ledger.write(|db| {
+        db.execute(
+            "INSERT INTO catalog_changes VALUES (0, 25, 'evidence', 'upsert', 'synthetic-gap')",
+            [],
+        )?;
+        Ok(())
+    })?;
+    assert_eq!(ledger.prune_catalog_changes(2)?, 1);
+    assert_eq!(stats(0)?, (2, 11, 25));
+    Ok(())
+}

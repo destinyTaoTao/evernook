@@ -134,7 +134,8 @@ pub fn create(path: &Path) -> Result<()> {
     })
 }
 
-pub fn verify(path: &Path, dir: bool, _meta: &fs::Metadata) -> Result<()> {
+pub fn verify(path: &Path, dir: bool, _meta: &fs::Metadata) -> Result<(u64, u64)> {
+    let mut file_key = (0u64, 0u64);
     if !dir {
         use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
         let file = OpenOptions::new()
@@ -154,6 +155,10 @@ pub fn verify(path: &Path, dir: bool, _meta: &fs::Metadata) -> Result<()> {
         if info.nNumberOfLinks == 0 {
             return Err("local_operation_failed".into());
         }
+        file_key = (
+            u64::from(info.dwVolumeSerialNumber),
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        );
     }
     let path = wide(path)?;
     // SAFETY: the validated ACL and ACE pointers point inside the live security
@@ -206,6 +211,6 @@ pub fn verify(path: &Path, dir: bool, _meta: &fs::Metadata) -> Result<()> {
         if !full {
             return Err(UNSAFE.into());
         }
-        Ok(())
+        Ok(file_key)
     })
 }

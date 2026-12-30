@@ -64,7 +64,7 @@ fn no_acl(path: &Path) -> Result<bool> {
         Ok(empty)
     }
 }
-pub fn verify(_path: &Path, dir: bool, meta: &fs::Metadata) -> Result<()> {
+pub fn verify(_path: &Path, dir: bool, meta: &fs::Metadata) -> Result<(u64, u64)> {
     if meta.uid() != unsafe { libc::geteuid() }
         || (meta.mode() & 0o7777) != (if dir { 0o700 } else { 0o600 })
         || (!dir && meta.nlink() > 1)
@@ -80,7 +80,11 @@ pub fn verify(_path: &Path, dir: bool, meta: &fs::Metadata) -> Result<()> {
     if !no_acl(_path)? {
         return Err(UNSAFE.into());
     }
-    Ok(())
+    Ok(if dir {
+        (0, 0)
+    } else {
+        (meta.dev(), meta.ino())
+    })
 }
 
 #[cfg(test)]

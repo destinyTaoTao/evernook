@@ -84,8 +84,9 @@ fn prepare(scratch: &Path, plain: &[u8]) -> Result<()> {
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON;")?;
-    if db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? != 0x45564e4b
-        || db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 1
+    if db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))?
+        != migrations::APPLICATION_ID
+        || !migrations::is_supported_version(migrations::schema_version(&db)?)
         || db.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))? != "ok"
         || db.prepare("PRAGMA foreign_key_check")?.exists([])?
     {

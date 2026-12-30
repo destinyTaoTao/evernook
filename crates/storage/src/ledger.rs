@@ -1,10 +1,16 @@
-use crate::*;
+use crate::{
+    migrations,
+    pool::{FileKey, PoolError, PoolSlot},
+    *,
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 use std::{
     collections::{BTreeSet, HashSet},
+    fmt,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -19,11 +25,23 @@ const SCOPES: [&str; 7] = [
     "browse_jobs",
 ];
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Ledger {
     pub root: PathBuf,
     pub identity: String,
+    pool: Arc<PoolSlot>,
 }
+
+impl fmt::Debug for Ledger {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ledger")
+            .field("root", &self.root)
+            .field("identity", &self.identity)
+            .field("pooled", &self.pool.is_enabled())
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Principal {
     pub entry: String,
@@ -55,10 +73,10 @@ fn check_sidecar(path: &Path) -> Result<()> {
     }
 }
 
-fn connect(root: &Path) -> Result<Connection> {
+pub(crate) fn check_paths(root: &Path) -> Result<FileKey> {
     paths::check(root, true)?;
     let path = root.join(DATABASE);
-    paths::check(&path, false)?;
+    let file_key = paths::check_with_id(&path, false)?;
     for name in [
         "evernook.sqlite3-wal",
         "evernook.sqlite3-shm",
@@ -66,6 +84,12 @@ fn connect(root: &Path) -> Result<Connection> {
     ] {
         check_sidecar(&root.join(name))?;
     }
+    Ok(file_key)
+}
+
+fn connect(root: &Path) -> Result<Connection> {
+    check_paths(root)?;
+    let path = root.join(DATABASE);
     let conn = Connection::open_with_flags(
         &path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -78,29 +102,30 @@ fn connect(root: &Path) -> Result<Connection> {
 }
 
 fn identity(db: &Connection) -> Result<String> {
-    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 1
-        || db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? != 0x45564e4b
+    if !migrations::is_supported_version(migrations::schema_version(db)?)
+        || db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))?
+            != migrations::APPLICATION_ID
     {
         return Err("unsupported_layout".into());
     }
-    db.query_row("SELECT identity FROM ledger WHERE length(fingerprint_key)=32 AND (SELECT count(*) FROM ledger)=1",[],|r| r.get(0)).map_err(|_|"unsupported_layout".into())
+    let mut stmt = db.prepare_cached(
+        "SELECT identity FROM ledger WHERE length(fingerprint_key)=32 AND (SELECT count(*) FROM ledger)=1",
+    )?;
+    stmt.query_row([], |r| r.get(0))
+        .map_err(|_| "unsupported_layout".into())
 }
 
-fn install(db: &Connection) -> Result<()> {
-    db.execute_batch(include_str!("extensions.sql"))?;
-    if !db.table_exists(None, "action_facts")? {
-        db.execute_batch(
-            "CREATE TABLE action_facts(
-            item TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE, fact TEXT NOT NULL,
-            PRIMARY KEY(item,fact));
-            INSERT OR IGNORE INTO action_facts
-            SELECT a.id,f.id FROM memories a JOIN refs ar ON ar.memory=a.id
-            JOIN refs fr ON fr.evidence=ar.evidence AND ar.start<fr.end AND fr.start<ar.end
-            JOIN memories f ON f.id=fr.memory WHERE a.kind IN ('active','care')
-            AND f.kind='fact' AND f.state='active' AND f.privacy<=a.privacy;",
-        )?;
+pub(crate) fn verify_identity(db: &Connection, expected: &str) -> Result<()> {
+    if identity(db)? != expected {
+        return Err("ledger_changed".into());
     }
     Ok(())
+}
+
+/// Return SQLite's connection-local `PRAGMA data_version` counter.
+/// Useful for validating upper-layer caches against writes from other connections.
+pub fn data_version(db: &Connection) -> Result<i64> {
+    Ok(db.query_row("PRAGMA data_version", [], |r| r.get(0))?)
 }
 
 impl Ledger {
@@ -112,15 +137,20 @@ impl Ledger {
         db.execute_batch("PRAGMA journal_mode=WAL;")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("schema.sql"))?;
-        install(&tx)?;
+        migrations::init_schema(&tx)?;
         let identity = id();
         tx.execute(
             "INSERT INTO ledger VALUES(?,?)",
             params![identity, random_key()?],
         )?;
         tx.commit()?;
-        Ok(Self { root, identity })
+        Ok(Self {
+            root,
+            identity,
+            pool: Arc::new(PoolSlot::new()),
+        })
     }
+
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         let root = external(root.as_ref())?;
         if !root.join(DATABASE).is_file() {
@@ -128,23 +158,69 @@ impl Ledger {
         }
         let mut db = connect(&root)?;
         let identity = identity(&db).map_err(|_| Error::from("unsupported_layout"))?;
-        let installed: i64 = db.query_row(
-            "SELECT count(*) FROM sqlite_master WHERE name IN
-            ('catalog_generation','catalog_memory_order','memory_topics','evidence_clock',
-             'run_attempts_job','dream_schedule','job_outcomes','dream_merges','micro_processed',
-             'micro_progress','dream_partitions','run_memory_exposure','action_facts',
-             'recall_heat','view_exports','evidence_user_occurred')",
-            [],
-            |r| r.get(0),
-        )?;
-        if installed != 16 {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            install(&tx)?;
-            tx.commit()?;
-        }
-        Ok(Self { root, identity })
+        migrations::ensure_current(&mut db)?;
+        Ok(Self {
+            root,
+            identity,
+            pool: Arc::new(PoolSlot::new()),
+        })
     }
-    fn transaction<T>(
+
+    /// Open an existing ledger and enable its bounded SQLite connection pool.
+    pub fn open_pooled(root: impl AsRef<Path>, max_readers: usize) -> Result<Self> {
+        let ledger = Self::open(root)?;
+        ledger.enable_pool(max_readers)?;
+        Ok(ledger)
+    }
+
+    /// Enable (or reconfigure) pooled SQLite connections for this ledger and all
+    /// clones sharing it.
+    pub fn enable_pool(&self, max_readers: usize) -> Result<()> {
+        self.pool.enable(&self.root, max_readers)
+    }
+
+    /// Close all pooled SQLite connections synchronously, waiting for any
+    /// in-flight pooled transactions to finish so database files can be safely
+    /// moved or removed (notably on Windows).
+    pub fn close_pool(&self) {
+        self.pool.close();
+    }
+
+    /// Report whether this ledger currently uses pooled SQLite connections.
+    pub fn is_pooled(&self) -> bool {
+        self.pool.is_enabled()
+    }
+
+    /// Return a monotonic version token for cache validation.
+    ///
+    /// When pooled, this queries SQLite `PRAGMA data_version` on a lightweight
+    /// read-only monitor connection (after verifying native path permissions),
+    /// returning the same token while no writes occur and advancing immediately
+    /// after any in-process or cross-process commit.
+    ///
+    /// When unpooled, no persistent SQLite handle is retained across calls, so
+    /// this verifies access and returns a fresh monotonic token (failing closed).
+    pub fn data_version(&self) -> Result<u64> {
+        if let Some(pool) = self.pool.get() {
+            let file_key = check_paths(&self.root)?;
+            match pool.data_version(file_key, &self.identity) {
+                Ok(version) => return Ok(version),
+                Err(PoolError::Closed(())) => {}
+                Err(PoolError::Error(e)) => return Err(e),
+            }
+        }
+        self.unpooled_transaction(false, true, |_| Ok(()))?;
+        Ok(self.pool.next_version())
+    }
+
+    /// Prune older `catalog_changes` rows while keeping at least `keep_last`
+    /// recent entries (and always preserving the latest `seq` watermark) per
+    /// privacy ceiling.
+    pub fn prune_catalog_changes(&self, keep_last: i64) -> Result<usize> {
+        self.write(|db| migrations::prune_catalog_changes(db, keep_last))
+    }
+
+    fn unpooled_transaction<T>(
         &self,
         write: bool,
         deferred: bool,
@@ -154,27 +230,50 @@ impl Ledger {
         if !write {
             db.execute_batch("PRAGMA query_only=ON;")?;
         }
+        if self.pool.is_enabled() {
+            db.execute_batch("PRAGMA cache_size=-4096;")?;
+        }
         let tx = db.transaction_with_behavior(if deferred {
             TransactionBehavior::Deferred
         } else {
             TransactionBehavior::Immediate
         })?;
-        if identity(&tx)? != self.identity {
-            return Err("ledger_changed".into());
-        }
+        verify_identity(&tx, &self.identity)?;
         let out = f(&tx)?;
         tx.commit()?;
         Ok(out)
     }
+
     pub fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        self.transaction(false, true, f)
+        if let Some(pool) = self.pool.get() {
+            let file_key = check_paths(&self.root)?;
+            return match pool.read(file_key, &self.identity, f) {
+                Ok(val) => Ok(val),
+                Err(PoolError::Closed(f)) => self.unpooled_transaction(false, true, f),
+                Err(PoolError::Error(e)) => Err(e),
+            };
+        }
+        self.unpooled_transaction(false, true, f)
     }
+
     pub fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        self.transaction(true, false, f)
+        if let Some(pool) = self.pool.get() {
+            let file_key = check_paths(&self.root)?;
+            return match pool.write(file_key, &self.identity, f) {
+                Ok(val) => Ok(val),
+                Err(PoolError::Closed(f)) => self.unpooled_transaction(true, false, f),
+                Err(PoolError::Error(e)) => Err(e),
+            };
+        }
+        self.unpooled_transaction(true, false, f)
     }
+
     pub fn deferred<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        self.transaction(true, true, f)
+        // Keep optimistic WAL snapshot transactions independent of the pooled
+        // writer mutex so background job preparation never blocks foreground writes.
+        self.unpooled_transaction(true, true, f)
     }
+
     pub fn pair(&self, entry: &str, scopes: &[&str]) -> Result<String> {
         self.write(|db| pair_in(db, entry, scopes))
     }

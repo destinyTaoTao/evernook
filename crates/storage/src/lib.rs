@@ -2,12 +2,16 @@
 
 mod domain;
 pub mod lexical;
+pub mod migrations;
 pub use domain::*;
+pub use migrations::{CURRENT_SCHEMA_VERSION, MIN_SCHEMA_VERSION, prune_catalog_changes};
 
 mod ledger;
 mod paths;
+mod pool;
 pub use ledger::*;
 pub use paths::*;
+pub use pool::DEFAULT_POOL_READERS;
 
 mod capture;
 mod removal;

@@ -61,6 +61,10 @@ pub fn verify_private_file(path: &Path) -> Result<()> {
 }
 
 pub(crate) fn check(path: &Path, dir: bool) -> Result<()> {
+    check_with_id(path, dir).map(|_| ())
+}
+
+pub(crate) fn check_with_id(path: &Path, dir: bool) -> Result<(u64, u64)> {
     let meta = fs::symlink_metadata(path)?;
     if platform::link(&meta) || (if dir { !meta.is_dir() } else { !meta.is_file() }) {
         return Err(UNSAFE.into());
