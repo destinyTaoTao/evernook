@@ -710,43 +710,74 @@ pub fn doctor(root: &Path, port: Option<u16>, models_config: Option<&Path>) -> R
     }))
 }
 
-/// Validate/probe model configuration. Until `Models::probe` lands from the
-/// `providers` branch, this validates the config file cleanly and reports stub
-/// probe readiness.
+/// Validate and probe configured model routes via `Models::probe_all`.
 pub fn models_test(book: &Ledger, config: Option<&Path>) -> Result<Value> {
-    if let Some(cfg) = config {
-        let _ = evernook_models::Models::new(book, Some(cfg))?;
-        return Ok(json!({
-            "ok": true,
-            "config": cfg,
-            "results": [{
-                "provider": "config",
-                "status": "validated",
-                "detail": "configuration validated locally; network probe activates when provider probing is wired"
-            }]
-        }));
+    let (models, source) = if let Some(cfg) = config {
+        (
+            evernook_models::Models::new(book, Some(cfg))?,
+            Some(cfg.to_path_buf()),
+        )
+    } else {
+        let desktop_cfg = book.root.join("desktop-models.json");
+        if desktop_cfg.is_file() {
+            (evernook_models::Models::desktop(book)?, Some(desktop_cfg))
+        } else {
+            return Ok(json!({
+                "ok": true,
+                "config": null,
+                "routes": {},
+                "results": [{
+                    "provider": "none",
+                    "status": "unconfigured",
+                    "detail": "no models configuration supplied (pass --models <file>)"
+                }]
+            }));
+        }
+    };
+    let probes = models.probe_all()?;
+    let mut results = Vec::new();
+    let mut all_ok = true;
+    if let Some(by_task) = probes.as_object() {
+        for (task, slots) in by_task {
+            if let Some(slot_map) = slots.as_object() {
+                for (slot, report) in slot_map {
+                    let ok = report["ok"].as_bool().unwrap_or(false);
+                    all_ok &= ok;
+                    let protocol = report["protocol"].as_str().unwrap_or("unknown");
+                    let latency = report["latency_ms"].as_u64().unwrap_or(0);
+                    let detail = if ok {
+                        let avail = match report["model_available"].as_bool() {
+                            Some(true) => "model available",
+                            Some(false) => "reachable (configured model not listed)",
+                            None => "reachable",
+                        };
+                        format!("{protocol} {avail} ({latency}ms)")
+                    } else {
+                        let err = report["error"].as_str().unwrap_or("probe_failed");
+                        format!("{protocol} failed: {err} ({latency}ms)")
+                    };
+                    results.push(json!({
+                        "provider": format!("{task}.{slot}"),
+                        "status": if ok { "ok" } else { "fail" },
+                        "detail": detail,
+                        "report": report,
+                    }));
+                }
+            }
+        }
     }
-    let desktop_cfg = book.root.join("desktop-models.json");
-    if desktop_cfg.is_file() {
-        let _ = evernook_models::Models::desktop(book)?;
-        return Ok(json!({
-            "ok": true,
-            "config": desktop_cfg,
-            "results": [{
-                "provider": "desktop",
-                "status": "validated",
-                "detail": "desktop models configuration validated locally"
-            }]
+    if results.is_empty() {
+        results.push(json!({
+            "provider": "none",
+            "status": "unconfigured",
+            "detail": "models configuration contains no active routes",
         }));
     }
     Ok(json!({
-        "ok": true,
-        "config": null,
-        "results": [{
-            "provider": "none",
-            "status": "unconfigured",
-            "detail": "no models configuration supplied (pass --models <file>)"
-        }]
+        "ok": all_ok,
+        "config": source,
+        "routes": probes,
+        "results": results,
     }))
 }
 
