@@ -206,6 +206,25 @@ impl Agent {
         Ok((writer.client, writer.private))
     }
 
+    fn check_sidecar(path: &Path) -> Result<()> {
+        // A pending delete on Windows or a zero-link snapshot on Unix cannot
+        // establish access. Recheck the entire path and ACL after an I/O failure,
+        // never a permission verdict. Bound extra wait to 255 ms per sidecar.
+        let mut delays = [1, 2, 4, 8, 16, 32, 64, 128].into_iter();
+        loop {
+            match verify_private_file(path) {
+                Err(e) if e.0 == "not_found" => return Ok(()),
+                Err(e) if e.0 == "local_operation_failed" => {
+                    let Some(ms) = delays.next() else {
+                        return Err(e);
+                    };
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
+                result => return result,
+            }
+        }
+    }
+
     // Loading a profile checks existing files without creating a queue. Check
     // again at each use, since their permissions can change after startup.
     fn checked_outbox(folder: &Path, create: bool) -> Result<PathBuf> {
@@ -215,11 +234,7 @@ impl Agent {
             "outbox.sqlite3-wal",
             "outbox.sqlite3-shm",
         ] {
-            if let Err(e) = verify_private_file(&folder.join(name))
-                && e.0 != "not_found"
-            {
-                return Err(e);
-            }
+            Self::check_sidecar(&folder.join(name))?;
         }
         let path = folder.join("outbox.sqlite3");
         if create
@@ -247,7 +262,7 @@ impl Agent {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         db.busy_timeout(Duration::from_secs(2))?;
-        db.execute_batch("PRAGMA secure_delete=ON; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON; PRAGMA trusted_schema=OFF;
             CREATE TABLE IF NOT EXISTS turns(id TEXT PRIMARY KEY, body BLOB NOT NULL, ready INTEGER NOT NULL, staged INTEGER NOT NULL)")?;
         Ok(db)
     }
