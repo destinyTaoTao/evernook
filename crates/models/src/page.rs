@@ -2,9 +2,10 @@
 //! serialize storage rows directly: slots, dependencies and offsets stay local.
 use crate::{
     SOURCE_WINDOW, prompt,
+    provider::{Chat, Protocol, schema},
     providers::{Provider, Router},
     runs::tier_name,
-    transport::SUMMARY_BYTES,
+    transport::{Call, SUMMARY_BYTES, may_start},
 };
 use evernook_memory::{redact_for_egress, source_span};
 use evernook_storage::Result;
@@ -51,6 +52,11 @@ pub struct Page {
     pub history: Vec<Value>,
     pub basis: BTreeSet<String>,
     pub pairs: HashMap<String, String>,
+    /// RFC 3339 snapshot start from selection (for clock-rollback checks).
+    pub start: Option<String>,
+    /// RFC 3339 instant from selection after which the prepared context may
+    /// be stale or the lease lost. No retry starts after it.
+    pub deadline: Option<String>,
 }
 
 pub fn preview(text: &str, remote: bool, width: usize) -> Result<String> {
@@ -65,6 +71,8 @@ pub fn preview(text: &str, remote: bool, width: usize) -> Result<String> {
 struct Request {
     payload: Value,
     aliases: HashMap<(String, String), String>,
+    protocol: Protocol,
+    structured: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -100,15 +108,15 @@ impl Request {
             LazyLock::new(|| Regex::new(r"(?is)^\s*<think\b[^>]*>.*?</think>\s*").unwrap());
         static FENCE: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?is)^\x60{3}(?:json)?\s*(.*?)\s*\x60{3}$").unwrap());
-        let choice = &response["choices"][0];
-        if choice["finish_reason"] == "length" {
+        let reply = self.protocol.chat().chat_reply(&response);
+        if reply.truncated {
             return Err("model_output_truncated".into());
         }
-        let content = choice["message"]["content"]
-            .as_str()
+        let content = reply
+            .content
             .filter(|s| s.chars().count() <= 65536)
             .ok_or(INVALID)?;
-        let cleaned = THINK.replace(content, "");
+        let cleaned = THINK.replace(&content, "");
         let cleaned = cleaned.trim().trim_start_matches('\u{feff}');
         let data = FENCE
             .captures(cleaned)
@@ -149,6 +157,7 @@ impl Page {
         privacy: i64,
         provider: &Provider,
         facts: &[Value],
+        structured: bool,
     ) -> Result<(Request, Input)> {
         let remote = provider.remote;
         if !matches!(privacy, 0 | 1)
@@ -208,14 +217,21 @@ impl Page {
             active_items: active,
             background: history,
         };
-        req.payload = json!({"model":provider.model,"temperature":0,"max_tokens":2400,
-            "messages":[{"role":"system","content":prompt::system(task)?},{"role":"user","content":serde_json::to_string(&input)?}]});
-        if provider.json_mode {
-            req.payload["response_format"] = json!({"type":"json_object"});
-        }
-        if let Some(thinking) = provider.thinking {
-            req.payload["thinking"] = json!({"type":if thinking{"enabled"}else{"disabled"}});
-        }
+        let system = prompt::system(task)?;
+        let user = serde_json::to_string(&input)?;
+        let schema = if structured {
+            Some(schema::drafts(task).ok_or("invalid_model_task")?)
+        } else {
+            None
+        };
+        let chat = Chat {
+            system: &system,
+            user: &user,
+            schema: schema.as_ref(),
+        };
+        req.protocol = provider.protocol();
+        req.structured = structured;
+        req.payload = req.protocol.chat().chat_body(provider, &chat);
         Ok((req, input))
     }
 
@@ -226,14 +242,17 @@ impl Page {
         provider: &Provider,
         facts: &[Value],
     ) -> Result<Request> {
-        self.project(task, privacy, provider, facts)
+        self.project(task, privacy, provider, facts, provider.structured())
             .map(|(request, _)| request)
     }
 
     pub fn fit_budget(&mut self, task: &str, privacy: i64, provider: &Provider, anchors: usize) {
         // Validation failures must still go through the worker's normal
         // audited failure path. Never omit a source to bypass a refusal.
-        let Ok((request, mut input)) = self.project(task, privacy, provider, &self.facts) else {
+        // Budget with the schema: the plain fallback is never larger.
+        let Ok((request, mut input)) =
+            self.project(task, privacy, provider, &self.facts, provider.structured())
+        else {
             return;
         };
         let mut bytes = request.payload.to_string().len();
@@ -273,12 +292,37 @@ impl Page {
             .is_ok_and(|r| r.payload.to_string().len() <= SUMMARY_BYTES)
     }
 
-    pub fn summarize(&self, router: &Router, task: &str, privacy: i64) -> Result<Vec<Value>> {
+    pub fn summarize(
+        &self,
+        router: &Router,
+        task: &str,
+        privacy: i64,
+        verify: Option<&dyn Fn() -> bool>,
+    ) -> Result<Vec<Value>> {
         let provider = router
             .selected(task, privacy, false)
             .ok_or("provider_unconfigured")?;
+        let deadline = self.deadline.as_deref();
         let request = self.build(task, privacy, provider, &self.facts)?;
-        request.decode(router.request(provider, &request.payload, false, false)?)
+        match router.call(
+            provider,
+            &Call::chat(provider, &request.payload, deadline, verify),
+        ) {
+            Ok(response) => request.decode(response),
+            // The endpoint refused the schema without processing it: retry
+            // once in JSON mode or plain text, still within lease/deadline.
+            Err(failure)
+                if request.structured && failure.rejected() && may_start(deadline, verify) =>
+            {
+                let (plain, _) = self.project(task, privacy, provider, &self.facts, false)?;
+                let response = router.call(
+                    provider,
+                    &Call::chat(provider, &plain.payload, deadline, verify),
+                )?;
+                plain.decode(response)
+            }
+            Err(failure) => Err(failure.into()),
+        }
     }
 }
 

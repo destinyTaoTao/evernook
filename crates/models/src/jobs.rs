@@ -173,7 +173,8 @@ impl Attempt {
                     continue;
                 }
             };
-            let output = match page.summarize(router, &self.job.kind, privacy) {
+            let verify = || self.job.still_valid(ledger, &page);
+            let output = match page.summarize(router, &self.job.kind, privacy, Some(&verify)) {
                 Ok(output) => output,
                 Err(error) => {
                     self.failure = Some(error);

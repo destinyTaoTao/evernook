@@ -1,6 +1,6 @@
 //! A file can describe several routes. Selecting a remote route also requires
 //! an independent grant for that specific task.
-use crate::schedule;
+use crate::{provider::Protocol, schedule};
 use evernook_storage::{
     Ledger, Result, bounded_text, credential_signal, id, verify_private_file, write_private,
 };
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::Read,
     net::IpAddr,
@@ -19,9 +19,10 @@ use std::{
         LazyLock,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
-const TASKS: [&str; 3] = ["micro", "dream", "embedding"];
+const TASKS: [&str; 4] = ["micro", "dream", "embedding", "rerank"];
 const INVALID: &str = "invalid_provider_config";
 const FILE: &str = "desktop-models.json";
 
@@ -82,38 +83,146 @@ impl DesktopGrant {
     }
 }
 
+/// Ollama `keep_alive` value: duration string ("10m", "0", "-1") or integer
+/// seconds (0 to unload immediately, -1 to keep loaded).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum KeepAlive {
+    Duration(String),
+    Seconds(i64),
+}
+
+impl KeepAlive {
+    fn valid(&self) -> bool {
+        static KEEP: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^-?[0-9]{1,6}(?:\.[0-9]{1,3})?(?:ms|s|m|h)?$").unwrap());
+        match self {
+            Self::Duration(s) => KEEP.is_match(s),
+            Self::Seconds(n) => (-1..=86_400).contains(n),
+        }
+    }
+}
+
+/// One route. Fields added after 0.6 are optional; a route without
+/// `protocol` keeps the 0.6 OpenAI-compatible request exactly, except that a
+/// local route without `timeout` now waits up to 120 s instead of 12 s.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Provider {
     pub base_url: String,
+    #[serde(default)]
     pub model: String,
     #[serde(default)]
     pub remote: bool,
     pub key_env: Option<String>,
-    #[serde(default = "default_timeout")]
-    pub timeout: f64,
+    /// Seconds per attempt. Default 12 for remote, 120 for local routes.
+    #[serde(default, alias = "timeout_secs")]
+    pub timeout: Option<f64>,
     #[serde(default)]
     pub json_mode: bool,
     pub thinking: Option<bool>,
     #[serde(default = "default_query_timeout")]
     pub query_timeout: f64,
+    #[serde(default)]
+    pub protocol: Option<Protocol>,
+    /// Send the drafts JSON Schema. Defaults to on when `protocol` is set;
+    /// a 400/404/422 reply falls back once to JSON mode or plain text.
+    #[serde(default)]
+    pub json_schema: Option<bool>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    /// Extra attempts after 408/429/5xx or a refused connection (0..=4).
+    /// Defaults to 2 when `protocol` is set, 0 on legacy 0.6 configs.
+    #[serde(default)]
+    pub retries: Option<u8>,
+    /// Ollama only, e.g. "10m", "0", -1 or 0.
+    #[serde(default)]
+    pub keep_alive: Option<KeepAlive>,
+    /// Ollama only: context window passed as `options.num_ctx`.
+    #[serde(default)]
+    pub num_ctx: Option<u32>,
 }
 
-fn default_timeout() -> f64 {
-    12.
-}
+const REMOTE_TIMEOUT: f64 = 12.;
+const LOCAL_TIMEOUT: f64 = 120.;
+
 fn default_query_timeout() -> f64 {
     1.
 }
 
 impl Provider {
-    fn validate(&self) -> Result<()> {
+    pub fn protocol(&self) -> Protocol {
+        self.protocol.unwrap_or_default()
+    }
+    fn timeout_secs(&self) -> f64 {
+        self.timeout.unwrap_or(if self.remote {
+            REMOTE_TIMEOUT
+        } else {
+            LOCAL_TIMEOUT
+        })
+    }
+    pub fn timeout(&self) -> Duration {
+        Duration::from_secs_f64(self.timeout_secs())
+    }
+    pub fn query_timeout(&self) -> Duration {
+        Duration::from_secs_f64(self.timeout_secs().min(self.query_timeout))
+    }
+    pub fn structured(&self) -> bool {
+        self.json_schema.unwrap_or(self.protocol.is_some())
+    }
+    pub fn max_tokens(&self) -> u32 {
+        self.max_tokens.unwrap_or(2400)
+    }
+    pub fn retries(&self) -> u8 {
+        self.retries
+            .unwrap_or(if self.protocol.is_some() { 2 } else { 0 })
+    }
+    /// Integer 0 by default, exactly as 0.6 sent it.
+    pub fn temperature(&self) -> Value {
+        self.temperature.map_or(Value::from(0), Value::from)
+    }
+
+    fn validate_for(&self, task: &str) -> Result<()> {
+        if !self.protocol().supports(task) {
+            return Err("provider_protocol_unsupported".into());
+        }
+        self.validate()
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        self.validate_inner(true)
+    }
+
+    /// Discovery probes may omit `model` to list available models on a server.
+    pub(crate) fn validate_probe(&self) -> Result<()> {
+        self.validate_inner(false)
+    }
+
+    fn validate_inner(&self, require_model: bool) -> Result<()> {
         static NAME: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"^[A-Z_][A-Z_0-9]{0,63}$").unwrap());
+        static SEGMENT: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._-]{1,128}$").unwrap());
         bounded_text(&self.base_url, 2048, false).map_err(|_| INVALID)?;
-        bounded_text(&self.model, 256, false).map_err(|_| INVALID)?;
-        if !(0.25..=120.).contains(&self.timeout)
+        bounded_text(&self.model, 256, !require_model).map_err(|_| INVALID)?;
+        let protocol = self.protocol();
+        if !(0.25..=300.).contains(&self.timeout_secs())
             || !(0.25..=3.).contains(&self.query_timeout)
+            || !(16..=32768).contains(&self.max_tokens())
+            || self.temperature.is_some_and(|t| !(0.0..=2.0).contains(&t))
+            || self.retries() > 4
+            || (protocol != Protocol::Ollama
+                && (self.keep_alive.is_some() || self.num_ctx.is_some()))
+            || self.keep_alive.as_ref().is_some_and(|k| !k.valid())
+            || self
+                .num_ctx
+                .is_some_and(|n| !(256..=1_048_576).contains(&n))
+            || (protocol == Protocol::Gemini
+                && !self.model.is_empty()
+                && !SEGMENT.is_match(&self.model))
+            || (protocol == Protocol::Anthropic && self.thinking == Some(true))
             || self
                 .key_env
                 .as_ref()
@@ -186,15 +295,51 @@ impl Router {
         {
             return Err(INVALID.into());
         }
-        for routes in router.providers.values() {
+        for (task, routes) in &router.providers {
             for (route, provider) in routes {
                 if route != if provider.remote { "remote" } else { "local" } {
                     return Err(INVALID.into());
                 }
-                provider.validate()?;
+                provider.validate_for(task)?;
             }
         }
         Ok(router)
+    }
+    /// All configured `(task, route, provider)` entries in deterministic order.
+    pub fn configured(&self) -> Vec<(String, String, Provider)> {
+        let mut out = Vec::new();
+        for task in TASKS {
+            let Some(routes) = self.providers.get(task) else {
+                continue;
+            };
+            for route in ["local", "remote"] {
+                if let Some(provider) = routes.get(route) {
+                    out.push((task.into(), route.into(), provider.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Route summary without credentials or key names, for status and doctor.
+    pub fn describe(&self) -> Value {
+        let mut tasks = serde_json::Map::new();
+        for task in TASKS {
+            let mut tiers = serde_json::Map::new();
+            for (tier, privacy) in [("normal", 0), ("private", 1)] {
+                if let Some(p) = self.selected(task, privacy, false) {
+                    tiers.insert(
+                        tier.into(),
+                        serde_json::json!({"route":if p.remote {"remote"} else {"local"},
+                            "protocol":p.protocol().name(),"model":p.model}),
+                    );
+                }
+            }
+            if !tiers.is_empty() {
+                tasks.insert(task.into(), Value::Object(tiers));
+            }
+        }
+        Value::Object(tasks)
     }
     pub fn selected(&self, task: &str, privacy: i64, local_only: bool) -> Option<&Provider> {
         if !matches!(privacy, 0 | 1) {
@@ -237,6 +382,193 @@ fn read_limited(path: &Path, limit: usize) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+/// A desktop endpoint. `key_env` names an environment variable, never a key.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Route {
+    base_url: String,
+    model: String,
+    #[serde(default)]
+    key_env: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protocol: Option<Protocol>,
+    #[serde(
+        default,
+        alias = "timeout_secs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    timeout: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    query_timeout: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    json_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    json_schema: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thinking: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retries: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep_alive: Option<KeepAlive>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    num_ctx: Option<u32>,
+}
+
+/// Per-task override in `routes`. A remote override needs its own consent;
+/// its optional `local` route serves Private (and is never remote).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskRoute {
+    mode: String,
+    base_url: String,
+    model: String,
+    #[serde(default)]
+    key_env: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protocol: Option<Protocol>,
+    #[serde(
+        default,
+        alias = "timeout_secs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    timeout: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    query_timeout: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    json_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    json_schema: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thinking: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retries: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep_alive: Option<KeepAlive>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    num_ctx: Option<u32>,
+    #[serde(default)]
+    consent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local: Option<Route>,
+}
+
+struct EndpointSpec<'a> {
+    base_url: &'a str,
+    model: &'a str,
+    key_env: &'a str,
+    protocol: Option<Protocol>,
+    timeout: Option<f64>,
+    query_timeout: Option<f64>,
+    json_mode: Option<bool>,
+    json_schema: Option<bool>,
+    thinking: Option<bool>,
+    max_tokens: Option<u32>,
+    temperature: Option<f64>,
+    retries: Option<u8>,
+    keep_alive: Option<KeepAlive>,
+    num_ctx: Option<u32>,
+    remote: bool,
+}
+
+fn endpoint(spec: EndpointSpec<'_>, task: &str) -> Result<Provider> {
+    static URL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^https?://[a-zA-Z0-9.\[\]:_-]+(?:/[a-zA-Z0-9._~/-]*)?$").unwrap()
+    });
+    if !URL.is_match(spec.base_url) || credential_signal(spec.key_env) {
+        return Err(INVALID.into());
+    }
+    let provider = Provider {
+        base_url: spec.base_url.into(),
+        model: spec.model.into(),
+        key_env: (!spec.key_env.is_empty()).then(|| spec.key_env.into()),
+        remote: spec.remote,
+        timeout: spec.timeout,
+        query_timeout: spec.query_timeout.unwrap_or_else(default_query_timeout),
+        json_mode: spec.json_mode.unwrap_or(false),
+        thinking: spec.thinking,
+        protocol: spec.protocol,
+        json_schema: spec.json_schema,
+        max_tokens: spec.max_tokens,
+        temperature: spec.temperature,
+        retries: spec.retries,
+        keep_alive: spec.keep_alive,
+        num_ctx: spec.num_ctx,
+    };
+    provider.validate_for(task)?;
+    Ok(provider)
+}
+
+impl Route {
+    fn provider(&self, task: &str) -> Result<Provider> {
+        endpoint(
+            EndpointSpec {
+                base_url: &self.base_url,
+                model: &self.model,
+                key_env: &self.key_env,
+                protocol: self.protocol,
+                timeout: self.timeout,
+                query_timeout: self.query_timeout,
+                json_mode: self.json_mode,
+                json_schema: self.json_schema,
+                thinking: self.thinking,
+                max_tokens: self.max_tokens,
+                temperature: self.temperature,
+                retries: self.retries,
+                keep_alive: self.keep_alive.clone(),
+                num_ctx: self.num_ctx,
+                remote: false,
+            },
+            task,
+        )
+    }
+}
+
+/// `None` for off; `Some(remote)` otherwise.
+fn route_mode(mode: &str, consent: bool) -> Result<Option<bool>> {
+    match mode {
+        "off" => Ok(None),
+        "local" => Ok(Some(false)),
+        "remote" if consent => Ok(Some(true)),
+        "remote" => Err("remote_consent_required".into()),
+        _ => Err(INVALID.into()),
+    }
+}
+
+impl Router {
+    fn install(&mut self, task: &str, primary: Provider, local: Option<Provider>) -> Result<()> {
+        let mut routes = HashMap::new();
+        if primary.remote {
+            self.remote_tasks.insert(task.into());
+            if let Some(local) = local {
+                routes.insert("local".into(), local);
+            }
+            routes.insert("remote".into(), primary);
+        } else if local.is_some() {
+            // A Private fallback only makes sense next to a remote route.
+            return Err(INVALID.into());
+        } else {
+            routes.insert("local".into(), primary);
+        }
+        self.providers.insert(task.into(), routes);
+        Ok(())
+    }
+}
+
+/// Desktop settings. The 0.6 fields describe one route shared by micro and
+/// dream. Optional 0.7 fields add hybrid routing without changing how a 0.6
+/// file parses, saves or hashes:
+/// - `protocol`, `timeout`/`timeout_secs`, `retries`, etc. tune the shared route;
+/// - `local` is a loopback route for Private when the shared route is remote;
+/// - `routes.{micro,dream,embedding,rerank}` override a task (own mode,
+///   consent and optional `local` fallback).
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
@@ -248,6 +580,36 @@ pub(crate) struct Settings {
     pub dream: bool,
     pub at: String,
     consent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protocol: Option<Protocol>,
+    #[serde(
+        default,
+        alias = "timeout_secs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    timeout: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    query_timeout: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    json_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    json_schema: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thinking: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retries: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep_alive: Option<KeepAlive>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    num_ctx: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local: Option<Route>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    routes: BTreeMap<String, TaskRoute>,
 }
 
 impl Settings {
@@ -261,52 +623,138 @@ impl Settings {
             dream: false,
             at,
             consent: false,
+            protocol: None,
+            timeout: None,
+            query_timeout: None,
+            json_mode: None,
+            json_schema: None,
+            thinking: None,
+            max_tokens: None,
+            temperature: None,
+            retries: None,
+            keep_alive: None,
+            num_ctx: None,
+            local: None,
+            routes: BTreeMap::new(),
         }
     }
     pub fn checked(input: &Value) -> Result<(Self, Router)> {
         let mut settings: Settings = serde_json::from_value(input.clone()).map_err(|_| INVALID)?;
         schedule::validate(&settings.at)?;
-        let remote = match settings.mode.as_str() {
-            "off" => return Ok((Self::off(settings.at), Router::default())),
-            "local" => false,
-            "remote" if settings.consent => true,
-            "remote" => return Err("remote_consent_required".into()),
-            _ => return Err(INVALID.into()),
+        let Some(remote) = route_mode(&settings.mode, settings.consent)? else {
+            return Ok((Self::off(settings.at), Router::default()));
         };
-        if !(settings.micro || settings.dream) {
-            return Err("model_task_required".into());
-        }
-        static URL: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"^https?://[a-zA-Z0-9.\[\]:_-]+(?:/[a-zA-Z0-9._~/-]*)?$").unwrap()
-        });
-        if !URL.is_match(&settings.base_url) || credential_signal(&settings.key_env) {
+        if [&settings.base_url, &settings.model, &settings.key_env]
+            .into_iter()
+            .any(|s| credential_signal(s))
+        {
             return Err(INVALID.into());
         }
-        let provider = Provider {
-            base_url: settings.base_url.clone(),
-            model: settings.model.clone(),
-            key_env: (!settings.key_env.is_empty()).then(|| settings.key_env.clone()),
-            remote,
-            timeout: default_timeout(),
-            query_timeout: default_query_timeout(),
-            json_mode: false,
-            thinking: None,
-        };
-        provider.validate()?;
+        if settings
+            .routes
+            .keys()
+            .any(|task| !TASKS.contains(&task.as_str()))
+        {
+            return Err(INVALID.into());
+        }
+        if !remote && settings.local.is_some() {
+            return Err(INVALID.into());
+        }
+        if let Some(local) = &settings.local {
+            local.provider("micro")?;
+        }
         let mut router = Router::default();
         for (task, enabled) in [("micro", settings.micro), ("dream", settings.dream)] {
-            if enabled {
-                router.providers.insert(
-                    task.into(),
-                    HashMap::from([(settings.mode.clone(), provider.clone())]),
-                );
-                if remote {
-                    router.remote_tasks.insert(task.into());
-                }
+            if settings.routes.contains_key(task) && !enabled {
+                return Err(INVALID.into());
             }
+            if !enabled || settings.routes.contains_key(task) {
+                continue;
+            }
+            let primary = endpoint(
+                EndpointSpec {
+                    base_url: &settings.base_url,
+                    model: &settings.model,
+                    key_env: &settings.key_env,
+                    protocol: settings.protocol,
+                    timeout: settings.timeout,
+                    query_timeout: settings.query_timeout,
+                    json_mode: settings.json_mode,
+                    json_schema: settings.json_schema,
+                    thinking: settings.thinking,
+                    max_tokens: settings.max_tokens,
+                    temperature: settings.temperature,
+                    retries: settings.retries,
+                    keep_alive: settings.keep_alive.clone(),
+                    num_ctx: settings.num_ctx,
+                    remote,
+                },
+                task,
+            )?;
+            let local = settings
+                .local
+                .as_ref()
+                .map(|route| route.provider(task))
+                .transpose()?;
+            router.install(task, primary, local)?;
+        }
+        for (task, route) in &mut settings.routes {
+            // Chat overrides must pick a route; their switch is micro/dream.
+            let Some(task_remote) = route_mode(&route.mode, route.consent)? else {
+                if matches!(task.as_str(), "micro" | "dream") {
+                    return Err(INVALID.into());
+                }
+                continue;
+            };
+            let primary = endpoint(
+                EndpointSpec {
+                    base_url: &route.base_url,
+                    model: &route.model,
+                    key_env: &route.key_env,
+                    protocol: route.protocol,
+                    timeout: route.timeout,
+                    query_timeout: route.query_timeout,
+                    json_mode: route.json_mode,
+                    json_schema: route.json_schema,
+                    thinking: route.thinking,
+                    max_tokens: route.max_tokens,
+                    temperature: route.temperature,
+                    retries: route.retries,
+                    keep_alive: route.keep_alive.clone(),
+                    num_ctx: route.num_ctx,
+                    remote: task_remote,
+                },
+                task,
+            )?;
+            let fallback = route.local.as_ref().or_else(|| {
+                (task_remote && matches!(task.as_str(), "micro" | "dream"))
+                    .then_some(settings.local.as_ref())
+                    .flatten()
+            });
+            let local = fallback.map(|r| r.provider(task)).transpose()?;
+            router.install(task, primary, local)?;
+            route.consent = task_remote;
+        }
+        settings.routes.retain(|_, route| route.mode != "off");
+        if router.providers.is_empty() {
+            return Err("model_task_required".into());
         }
         settings.consent = remote;
         Ok((settings, router))
+    }
+    /// Status view: the saved settings without consent markers.
+    pub fn public(&self) -> Result<Value> {
+        let mut config = serde_json::to_value(self)?;
+        let fields = config.as_object_mut().ok_or(INVALID)?;
+        fields.remove("consent");
+        if let Some(Value::Object(routes)) = fields.get_mut("routes") {
+            for route in routes.values_mut() {
+                if let Some(route) = route.as_object_mut() {
+                    route.remove("consent");
+                }
+            }
+        }
+        Ok(config)
     }
     pub fn load(ledger: &Ledger) -> Result<Option<(Self, Router)>> {
         let Some(raw) = desktop_file(ledger)? else {
@@ -375,14 +823,16 @@ mod tests {
                         "remote":{"base_url":"https://synthetic.invalid","model":"fixture","remote":true}});
         fs::write(
             &path,
-            json!({"providers":{"micro":both,"dream":both,"embedding":both},
-                              "remote_tasks":["dream","embedding"]})
+            json!({"providers":{"micro":both,"dream":both,"embedding":both,"rerank":both},
+                              "remote_tasks":["dream","embedding","rerank"]})
             .to_string(),
         )?;
         let router = Router::from_file(&path)?;
         assert!(!router.selected("micro", 0, false).unwrap().remote);
         assert!(router.selected("dream", 0, false).unwrap().remote);
         assert!(!router.selected("embedding", 0, true).unwrap().remote);
+        assert!(router.selected("rerank", 0, false).unwrap().remote);
+        assert!(!router.selected("rerank", 0, true).unwrap().remote);
         for task in TASKS {
             assert!(!router.selected(task, 1, false).unwrap().remote);
             assert!(router.selected(task, 2, false).is_none());
