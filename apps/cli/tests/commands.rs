@@ -255,3 +255,186 @@ fn authenticated_service_restricts_rpc_and_recovers_after_an_interrupted_session
             .is_err()
     );
 }
+
+#[test]
+fn modernized_cli_supports_env_data_dir_inline_args_recall_facts_doctor_and_models_test() {
+    let d = TempDir::new().unwrap();
+    let data = d.path().join("modern-ledger");
+    let data_str = data.to_str().unwrap();
+
+    let run_with_env = |args: &[&str], input: &str| -> std::process::Output {
+        let mut p = start(args)
+            .env("EVERNOOK_DATA_DIR", data_str)
+            .spawn()
+            .unwrap();
+        p.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        p.wait_with_output().unwrap()
+    };
+
+    // Help works for all new commands without touching disk.
+    for cmd in ["recall", "remember", "facts", "doctor", "models"] {
+        let out = start(&[cmd, "--help"])
+            .current_dir(d.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{cmd} --help failed");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains(&format!("evernook {cmd} ")), "{cmd}: {text}");
+    }
+
+    // `init` with EVERNOOK_DATA_DIR creates the ledger without positional dir.
+    let init = run_with_env(&["init"], "");
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    assert!(data.join(evernook_storage::DATABASE).is_file());
+
+    // `remember` inline text with `--format text` and JSON default.
+    let rem_json = run_with_env(&["remember", "合成工单编号是 MN-808"], "");
+    assert!(
+        rem_json.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rem_json.stderr)
+    );
+    let rem_val: Value = serde_json::from_slice(&rem_json.stdout).unwrap();
+    assert_eq!(rem_val["created"], true);
+
+    let rem_text = run_with_env(
+        &[
+            "remember",
+            "合成私密偏好：偏爱深色终端",
+            "--privacy",
+            "private",
+            "--format",
+            "text",
+        ],
+        "",
+    );
+    assert!(
+        rem_text.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rem_text.stderr)
+    );
+    let rem_line = String::from_utf8(rem_text.stdout).unwrap();
+    assert!(rem_line.contains("saved id=") && rem_line.contains("privacy=private"));
+
+    // Inline `note <dir> <text>` also works without stdin.
+    let inline_note = run(&["note", data_str, "合成内联手记 KV-404"], "");
+    assert_eq!(inline_note["created"], true);
+
+    // `recall` in json and text formats, verifying privacy gating.
+    let rec_json = run_with_env(&["recall", "MN-808"], "");
+    assert!(
+        rec_json.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rec_json.stderr)
+    );
+    let rec_val: Value = serde_json::from_slice(&rec_json.stdout).unwrap();
+    assert!(rec_val.to_string().contains("MN-808"));
+
+    let rec_text = run_with_env(&["recall", "MN-808", "--format", "text"], "");
+    assert!(rec_text.status.success());
+    let rec_md = String::from_utf8(rec_text.stdout).unwrap();
+    assert!(rec_md.contains("记忆召回") && rec_md.contains("MN-808"));
+
+    let rec_priv_default = run_with_env(&["recall", "深色终端"], "");
+    assert!(rec_priv_default.status.success());
+    assert!(
+        !String::from_utf8(rec_priv_default.stdout)
+            .unwrap()
+            .contains("深色终端")
+    );
+
+    let rec_priv_explicit = run_with_env(&["recall", "深色终端", "--private"], "");
+    assert!(rec_priv_explicit.status.success());
+    assert!(
+        String::from_utf8(rec_priv_explicit.stdout)
+            .unwrap()
+            .contains("深色终端")
+    );
+
+    // Propose and confirm a fact, then read it via `facts` (all + single slot + text).
+    let book = evernook_storage::Ledger::open(&data).unwrap();
+    let ev_id = rem_val["id"].as_str().unwrap();
+    let fact_text = "合成工单编号是 MN-808";
+    let proposal_id = book
+        .write(|db| {
+            evernook_memory::propose(
+                db,
+                &json!({
+                    "kind": "fact",
+                    "slot": "ticket_code",
+                    "text": fact_text,
+                    "refs": [{"id": ev_id, "start": 0, "end": fact_text.chars().count(), "quote": fact_text}]
+                }),
+            )
+        })
+        .unwrap();
+    evernook_memory::owner(
+        &book,
+        "owner_decide",
+        &json!({"id": proposal_id, "accept": true}),
+    )
+    .unwrap();
+
+    let facts_all = run_with_env(&["facts"], "");
+    assert!(
+        facts_all.status.success(),
+        "{}",
+        String::from_utf8_lossy(&facts_all.stderr)
+    );
+    let facts_val: Value = serde_json::from_slice(&facts_all.stdout).unwrap();
+    assert_eq!(facts_val["count"], 1);
+    assert_eq!(facts_val["items"][0]["slot"], "ticket_code");
+
+    let facts_slot = run_with_env(&["facts", "ticket_code", "--format", "text"], "");
+    assert!(facts_slot.status.success());
+    let facts_md = String::from_utf8(facts_slot.stdout).unwrap();
+    assert!(facts_md.contains("MN-808"));
+
+    // `doctor --json` and text output check permissions, schema, service, pairings, models, vector.
+    let doc_json = run_with_env(&["doctor", "--json"], "");
+    assert!(
+        doc_json.status.success(),
+        "{}",
+        String::from_utf8_lossy(&doc_json.stderr)
+    );
+    let doc_val: Value = serde_json::from_slice(&doc_json.stdout).unwrap();
+    assert_eq!(doc_val["ok"], true);
+    let check_names: Vec<&str> = doc_val["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    for required in [
+        "ledger_permissions",
+        "schema",
+        "service",
+        "pairings",
+        "models_config",
+        "vector_index",
+    ] {
+        assert!(check_names.contains(&required), "missing check {required}");
+    }
+
+    let doc_text = run_with_env(&["doctor"], "");
+    assert!(doc_text.status.success());
+    assert!(
+        String::from_utf8(doc_text.stdout)
+            .unwrap()
+            .contains("EverNook Doctor: OK")
+    );
+
+    // `models test` works with and without config.
+    let mt = run_with_env(&["models", "test"], "");
+    assert!(
+        mt.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mt.stderr)
+    );
+    let mt_val: Value = serde_json::from_slice(&mt.stdout).unwrap();
+    assert_eq!(mt_val["ok"], true);
+}

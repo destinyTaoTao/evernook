@@ -1,8 +1,10 @@
 mod desktop;
+mod ergonomic;
 mod local;
 mod terminal;
 mod viewer;
 
+use ergonomic::OutputFormat;
 use evernook::service;
 use evernook_host::{Options, run_cli};
 use evernook_memory::owner;
@@ -12,12 +14,12 @@ use serde_json::{Value, json};
 use std::{
     env,
     io::{self, Read, Write},
-    path::absolute,
+    path::{PathBuf, absolute},
     process::ExitCode,
     sync::Arc,
 };
 
-fn note(book: &Ledger, options: &Options<'_>) -> Result<Value> {
+fn read_stdin_text() -> Result<String> {
     let mut bytes = Vec::new();
     io::stdin().lock().take(4099).read_to_end(&mut bytes)?;
     let text = std::str::from_utf8(&bytes).map_err(|_| "invalid_text")?;
@@ -25,19 +27,44 @@ fn note(book: &Ledger, options: &Options<'_>) -> Result<Value> {
         .strip_suffix("\r\n")
         .or_else(|| text.strip_suffix('\n'))
         .unwrap_or(text);
-    let privacy = options.get("--privacy").unwrap_or("normal");
-    if !matches!(privacy, "normal" | "private") {
-        return Err("invalid_privacy".into());
-    }
-    let mut data =
-        json!({"text":text,"topic":options.get("--topic").unwrap_or("共同经历"),"privacy":privacy});
-    if let Some(source) = options.get("--id") {
-        data["id"] = json!(source)
-    }
-    owner(book, "note", &data)
+    Ok(text.to_owned())
 }
 
-fn run(args: &[String]) -> Result<Option<Value>> {
+fn note(book: &Ledger, options: &Options<'_>, inline_text: Option<&str>) -> Result<Value> {
+    let text = match inline_text.or_else(|| options.get("--text")) {
+        Some(t) => t.to_owned(),
+        None => read_stdin_text()?,
+    };
+    let privacy = options.get("--privacy").unwrap_or("normal");
+    let topic = options.get("--topic").unwrap_or("共同经历");
+    ergonomic::remember(book, &text, privacy, topic, options.get("--id"))
+}
+
+fn parse_range<'a>(
+    words: &'a [String],
+    min: usize,
+    max: usize,
+    values: &[&str],
+    flags: &[&str],
+) -> Result<Options<'a>> {
+    let mut last_err = Error::from("invalid_arguments");
+    for count in min..=max {
+        match Options::parse(words, count, values, flags) {
+            Ok(opts) => return Ok(opts),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+fn resolve_dir_with_flag(explicit: Option<&str>, flag: Option<&str>) -> Result<PathBuf> {
+    if explicit.is_some() && flag.is_some() {
+        return Err("invalid_arguments".into());
+    }
+    ergonomic::resolve_ledger_dir(explicit.or(flag))
+}
+
+fn run(args: &[String]) -> Result<Option<(String, OutputFormat)>> {
     let Some((name, words)) = args.split_first() else {
         return Err("command_required".into());
     };
@@ -52,7 +79,7 @@ fn run(args: &[String]) -> Result<Option<Value>> {
         println!("用法  evernook {usage}");
         return Ok(None);
     }
-    let options = match op {
+    match op {
         "--version" | "-V" if words.is_empty() => {
             println!("EverNook {}", env!("CARGO_PKG_VERSION"));
             return Ok(None);
@@ -66,12 +93,137 @@ fn run(args: &[String]) -> Result<Option<Value>> {
             run_cli(args)?;
             return Ok(None);
         }
-        "init" | "inbox" | "status" | "vault-init" | "export" => {
-            Options::parse(words, 1, &[], &[])?
+        "recall" => {
+            let options = Options::parse(
+                words,
+                1,
+                &["--data-dir", "--budget", "--topic", "--format"],
+                &["--deep", "--private"],
+            )?;
+            let root = ergonomic::resolve_ledger_dir(options.get("--data-dir"))?;
+            let format = OutputFormat::parse(options.get("--format"), OutputFormat::Json)?;
+            let budget = options
+                .get("--budget")
+                .map(|s| {
+                    s.parse::<usize>()
+                        .map_err(|_| Error::from("invalid_budget"))
+                })
+                .transpose()?
+                .unwrap_or(16384);
+            let book = Ledger::open(&root)?;
+            let value = ergonomic::recall_local(
+                &book,
+                options.positional[0],
+                budget,
+                options.get("--deep").is_some(),
+                options.get("--private").is_some(),
+                options.get("--topic"),
+            )?;
+            return Ok(Some((
+                ergonomic::render_output("recall", &value, format)?,
+                format,
+            )));
         }
+        "remember" => {
+            let options = parse_range(
+                words,
+                0,
+                1,
+                &["--data-dir", "--id", "--topic", "--privacy", "--format"],
+                &[],
+            )?;
+            let root = ergonomic::resolve_ledger_dir(options.get("--data-dir"))?;
+            let format = OutputFormat::parse(options.get("--format"), OutputFormat::Json)?;
+            let text = match options.positional.first().copied() {
+                Some(t) => t.to_owned(),
+                None => read_stdin_text()?,
+            };
+            let privacy = options.get("--privacy").unwrap_or("normal");
+            let topic = options.get("--topic").unwrap_or("共同经历");
+            let book = Ledger::open(&root)?;
+            let value = ergonomic::remember(&book, &text, privacy, topic, options.get("--id"))?;
+            return Ok(Some((
+                ergonomic::render_output("remember", &value, format)?,
+                format,
+            )));
+        }
+        "facts" => {
+            let options = parse_range(words, 0, 1, &["--data-dir", "--format"], &["--private"])?;
+            let root = ergonomic::resolve_ledger_dir(options.get("--data-dir"))?;
+            let format = OutputFormat::parse(options.get("--format"), OutputFormat::Json)?;
+            let book = Ledger::open(&root)?;
+            let value = ergonomic::facts_local(
+                &book,
+                options.positional.first().copied(),
+                options.get("--private").is_some(),
+            )?;
+            return Ok(Some((
+                ergonomic::render_output("facts", &value, format)?,
+                format,
+            )));
+        }
+        "doctor" => {
+            let options = parse_range(
+                words,
+                0,
+                1,
+                &["--data-dir", "--port", "--models", "--format"],
+                &["--json"],
+            )?;
+            let root = resolve_dir_with_flag(
+                options.positional.first().copied(),
+                options.get("--data-dir"),
+            )?;
+            let default_fmt = if options.get("--json").is_some() {
+                OutputFormat::Json
+            } else {
+                OutputFormat::Text
+            };
+            let format = OutputFormat::parse(options.get("--format"), default_fmt)?;
+            let port = if options.get("--port").is_some() {
+                Some(options.port()?)
+            } else {
+                None
+            };
+            let models_cfg = options.get("--models").map(absolute).transpose()?;
+            let value = ergonomic::doctor(&root, port, models_cfg.as_deref())?;
+            return Ok(Some((
+                ergonomic::render_output("doctor", &value, format)?,
+                format,
+            )));
+        }
+        "models" => {
+            let Some((sub, rest)) = words.split_first() else {
+                return Err("invalid_arguments".into());
+            };
+            if sub != "test" {
+                return Err("invalid_arguments".into());
+            }
+            let options = parse_range(rest, 0, 1, &["--data-dir", "--models", "--format"], &[])?;
+            let root = resolve_dir_with_flag(
+                options.positional.first().copied(),
+                options.get("--data-dir"),
+            )?;
+            let format = OutputFormat::parse(options.get("--format"), OutputFormat::Json)?;
+            let cfg = options.get("--models").map(absolute).transpose()?;
+            let book = Ledger::open(&root)?;
+            let value = ergonomic::models_test(&book, cfg.as_deref())?;
+            return Ok(Some((
+                ergonomic::render_output("models", &value, format)?,
+                format,
+            )));
+        }
+        _ => {}
+    }
+
+    let options = match op {
+        "init" | "inbox" | "vault-init" | "export" => {
+            parse_range(words, 0, 1, &["--data-dir"], &[])?
+        }
+        "status" => parse_range(words, 0, 1, &["--data-dir", "--format"], &[])?,
         "desktop" => Options::parse(words, 1, &["--port"], &[])?,
-        "local" => Options::parse(words, 1, &["--port"], &["--no-open"])?,
-        "watch" => Options::parse(words, 1, &[], &["--jobs", "--no-open"])?,
+        "local" => parse_range(words, 0, 1, &["--data-dir", "--port"], &["--no-open"])?,
+        "watch" => parse_range(words, 0, 1, &["--data-dir"], &["--jobs", "--no-open"])?,
         "pair" => {
             let count = words.len() - usize::from(words.iter().any(|word| word == "--"));
             if count < 3 {
@@ -79,25 +231,59 @@ fn run(args: &[String]) -> Result<Option<Value>> {
             }
             Options::parse(words, count, &[], &[])?
         }
-        "review" | "vault-reveal" | "hide" | "import" | "backfill-long" | "backup" | "restore" => {
+        "import" => parse_range(words, 1, 2, &["--data-dir"], &[])?,
+        "review" | "vault-reveal" | "hide" | "backfill-long" | "backup" | "restore" => {
             Options::parse(words, 2, &[], &[])?
         }
         "purge" => Options::parse(words, 2, &["--confirm"], &[])?,
-        "note" => Options::parse(words, 1, &["--id", "--topic", "--privacy"], &[])?,
-        "serve" => Options::parse(words, 1, &["--port", "--models"], &[])?,
-        "run-jobs" => Options::parse(words, 1, &["--models"], &["--daily"])?,
-        "run-dream" => Options::parse(words, 1, &["--models"], &[])?,
-        "dream-schedule" => Options::parse(words, 1, &["--at"], &["--off"])?,
-        "ann-rebuild" => Options::parse(words, 1, &["--models"], &["--private"])?,
+        "note" => parse_range(
+            words,
+            1,
+            2,
+            &["--text", "--id", "--topic", "--privacy", "--format"],
+            &[],
+        )?,
+        "serve" => parse_range(words, 0, 1, &["--data-dir", "--port", "--models"], &[])?,
+        "run-jobs" => parse_range(words, 0, 1, &["--data-dir", "--models"], &["--daily"])?,
+        "run-dream" => parse_range(words, 0, 1, &["--data-dir", "--models"], &[])?,
+        "dream-schedule" => parse_range(words, 0, 1, &["--data-dir", "--at"], &["--off"])?,
+        "ann-rebuild" => parse_range(words, 0, 1, &["--data-dir", "--models"], &["--private"])?,
         _ => return Err("invalid_arguments".into()),
     };
     let p = &options.positional;
-    let root = absolute(p[0])?;
+    let format = OutputFormat::parse(options.get("--format"), OutputFormat::Json)?;
+
+    let (root, import_view) = if op == "import" && p.len() == 1 {
+        (
+            ergonomic::resolve_ledger_dir(options.get("--data-dir"))?,
+            Some(p[0]),
+        )
+    } else if op == "import" {
+        (
+            resolve_dir_with_flag(Some(p[0]), options.get("--data-dir"))?,
+            Some(p[1]),
+        )
+    } else {
+        let explicit = p.first().copied();
+        (
+            resolve_dir_with_flag(explicit, options.get("--data-dir"))?,
+            None,
+        )
+    };
+
     if op == "init" {
-        return Ok(Some(json!({"root":Ledger::create(root)?.root})));
+        let value = json!({"root":Ledger::create(root)?.root});
+        return Ok(Some((
+            ergonomic::render_output(op, &value, format)?,
+            format,
+        )));
     }
     if matches!(op, "backup" | "restore") {
-        return terminal::snapshot(op, &root, &absolute(p[1])?).map(Some);
+        let value = terminal::snapshot(op, &root, &absolute(p[1])?)?;
+        return Ok(Some((
+            ergonomic::render_output(op, &value, format)?,
+            format,
+        )));
     }
     // Validate the listener before creating a directory or upgrading a ledger.
     let initialize = matches!(op, "local" | "desktop");
@@ -120,9 +306,11 @@ fn run(args: &[String]) -> Result<Option<Value>> {
     };
     let value = match op {
         "pair" => json!({"entry":p[1],"token":book.pair(p[1],&p[2..])?}),
-        "note" => note(&book, &options)?,
+        "note" => note(&book, &options, p.get(1).copied())?,
         "export" => owner(&book, op, &json!({"automatic":false}))?,
-        "import" if matches!(p[1], "SOUL" | "USER") => owner(&book, op, &json!({"view":p[1]}))?,
+        "import" if matches!(import_view, Some("SOUL" | "USER")) => {
+            owner(&book, op, &json!({"view":import_view.unwrap()}))?
+        }
         "import" => return Err("invalid_arguments".into()),
         "desktop" => return desktop::run(book, port).map(|()| None),
         "local" => {
@@ -173,7 +361,10 @@ fn run(args: &[String]) -> Result<Option<Value>> {
             models.command(op, &data)?
         }
     };
-    Ok(Some(value))
+    Ok(Some((
+        ergonomic::render_output(op, &value, format)?,
+        format,
+    )))
 }
 
 fn start() -> Result<()> {
@@ -184,9 +375,9 @@ fn start() -> Result<()> {
                 .map_err(|_| Error::from("invalid_arguments"))
         })
         .collect::<Result<Vec<_>>>()?;
-    if let Some(result) = run(&args)? {
+    if let Some((rendered, _)) = run(&args)? {
         let mut out = io::stdout().lock();
-        serde_json::to_writer(&mut out, &result)?;
+        out.write_all(rendered.as_bytes())?;
         out.write_all(b"\n")?;
         out.flush()?;
     }

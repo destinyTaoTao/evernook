@@ -11,6 +11,7 @@ evernook-storage = { path = "../../crates/storage" }
 evernook-memory = { path = "../../crates/memory" }
 evernook-host = { path = "../../crates/host" }
 evernook-models = { path = "../../crates/models" }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde_json = "1"
 ctrlc = { version = "3", features = ["termination"] }
 rpassword = "7"
