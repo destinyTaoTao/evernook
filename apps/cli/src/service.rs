@@ -98,8 +98,8 @@ fn dispatch(book: &Ledger, models: &Models, token: &str, op: &str, args: &Value)
             Ok(page)
         }),
         "context" => models.context(token, args),
-        "fact" | "read_fact" | "read_topic" | "memory_map" | "browse" | "proposal.list"
-        | "proposal.decide" => memory::rpc(book, token, op, args),
+        "fact" | "read_fact" | "read_topic" | "read_items" | "memory_map" | "browse"
+        | "proposal.list" | "proposal.decide" => memory::rpc(book, token, op, args),
         _ => Err("unknown_operation".into()),
     }
 }
