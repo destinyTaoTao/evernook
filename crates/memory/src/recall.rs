@@ -4,8 +4,8 @@ use crate::{
     codes::Codes,
     heat, matching,
     originals::Originals,
-    packet::{Access, add, size},
-    record::Record,
+    packet::{Access, Packet},
+    record::{Record, fetch_refs, items},
     search, topics,
     visibility::Scope,
 };
@@ -83,12 +83,16 @@ impl<'a> Request<'a> {
         })
     }
 
-    fn add_records(&self, scope: &Scope<'_>, bundle: &mut Value, records: &[Record]) -> Result<()> {
-        for row in records {
-            add(
-                bundle,
+    fn add_records(
+        &self,
+        scope: &Scope<'_>,
+        packet: &mut Packet,
+        records: &[Record],
+    ) -> Result<()> {
+        for item in items(scope.db, records)? {
+            packet.add(
                 "memories",
-                row.item(scope.db)?,
+                item,
                 self.access.budget,
                 self.access.budget,
                 self.access.egress,
@@ -101,7 +105,7 @@ impl<'a> Request<'a> {
     fn preface(
         &self,
         scope: &Scope<'_>,
-        bundle: &mut Value,
+        packet: &mut Packet,
         expression: &str,
         exact: bool,
     ) -> Result<HashSet<String>> {
@@ -109,38 +113,45 @@ impl<'a> Request<'a> {
         let budget = self.access.budget;
         let total = if exact { budget - budget / 3 } else { budget };
         let mut groups = search::recent(scope)?;
-        for (layer, portion) in [("soul", 3), ("user", 4), ("active", 4), ("care", 8)] {
-            let mut rows = groups.remove(layer).unwrap_or_default();
-            // Both queries use the same visible projection and read snapshot.
-            // The latest 40 can be empty only if there are no profile matches.
-            if layer == "user" && !rows.is_empty() {
-                let hits = search::profiles(scope, expression)?;
-                (rows, skipped) = matching::select(scope, self.query, hits, rows, self.matched)?;
-            }
-            if layer == "care" {
-                let recent =
-                    (Utc::now() - Duration::days(2)).to_rfc3339_opts(SecondsFormat::Micros, false);
-                rows.retain(|r| r.known >= recent);
-                rows.truncate(3);
-            }
+        let mut layers: [(&'static str, usize, Vec<Record>); 4] = [
+            ("soul", 3, groups.remove("soul").unwrap_or_default()),
+            ("user", 4, groups.remove("user").unwrap_or_default()),
+            ("active", 4, groups.remove("active").unwrap_or_default()),
+            ("care", 8, groups.remove("care").unwrap_or_default()),
+        ];
+        // Both queries use the same visible projection and read snapshot.
+        // The latest 40 can be empty only if there are no profile matches.
+        if !layers[1].2.is_empty() {
+            let hits = search::profiles(scope, expression)?;
+            let rows = std::mem::take(&mut layers[1].2);
+            (layers[1].2, skipped) = matching::select(scope, self.query, hits, rows, self.matched)?;
+        }
+        if !layers[3].2.is_empty() {
+            let recent =
+                (Utc::now() - Duration::days(2)).to_rfc3339_opts(SecondsFormat::Micros, false);
+            layers[3].2.retain(|r| r.known >= recent);
+            layers[3].2.truncate(3);
+        }
+        let keys: Vec<&str> = layers
+            .iter()
+            .flat_map(|(_, _, rows)| rows.iter().map(|r| r.id.as_str()))
+            .collect();
+        let refs = fetch_refs(scope.db, &keys)?;
+        for (layer, portion, rows) in layers {
             for row in rows {
-                add(
-                    bundle,
-                    layer,
-                    row.item(scope.db)?,
-                    total,
-                    budget / portion,
-                    self.access.egress,
-                    1,
-                );
+                let item = row.item_with_sources(refs.get(&row.id).cloned().unwrap_or_default());
+                packet.add(layer, item, total, budget / portion, self.access.egress, 1);
             }
         }
         Ok(skipped)
     }
 
     fn run(&self, ledger: &Ledger, scope: &Scope<'_>, vectors: &[String]) -> Result<Value> {
-        let mut bundle = json!({"budget_unit":"utf8_bytes","soul":[],"user":[],"active":[],"care":[],
-            "memories":[],"evidence":[],"truncated":false,"retrieval":if vectors.is_empty(){"lexical"}else{"hybrid"}});
+        let mut packet = Packet::new(
+            json!({"budget_unit":"utf8_bytes","soul":[],"user":[],"active":[],"care":[],
+                "memories":[],"evidence":[],"truncated":false,"retrieval":if vectors.is_empty(){"lexical"}else{"hybrid"}}),
+            &["soul", "user", "active", "care", "memories", "evidence"],
+        );
         let expression = query_expression(self.query, false);
         let codes = Codes::new(self.query, self.access.egress)?;
         codes.register(scope.db)?;
@@ -156,33 +167,28 @@ impl<'a> Request<'a> {
                 self.deep,
                 vectors,
             )?;
-            bundle["truncated"] = json!(records.len() > 48);
+            packet.set_truncated(records.len() > 48);
             records.truncate(48);
             let mut seen = HashSet::new();
-            for row in records {
-                let item = row.item(scope.db)?;
-                let refs = item["sources"].clone();
-                add(
-                    &mut bundle,
-                    "memories",
-                    item,
-                    budget,
-                    budget,
-                    self.access.egress,
-                    1,
-                );
+            for item in items(scope.db, &records)? {
+                let refs = if self.deep {
+                    item["sources"].as_array().cloned().unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                packet.add("memories", item, budget, budget, self.access.egress, 1);
                 if self.deep {
-                    originals.topic(scope, &mut bundle, refs.as_array().unwrap(), &mut seen)?;
+                    originals.topic(scope, &mut packet, &refs, &mut seen)?;
                 }
             }
-            return Ok(bundle);
+            return Ok(packet.into_value());
         }
         let exact=!codes.all.is_empty()||re!(r"编号|原话|逐字|原文|金额|预算|日期|几号|多少钱|\b(?:serial|identifier|verbatim|amount|date|budget)\b")
             .is_match(&normalize(self.query));
         let matching = search::lexical(scope, &expression, &codes)?;
-        let skipped = self.preface(scope, &mut bundle, &expression, exact)?;
-        originals.profiles(&bundle, skipped);
-        originals.pins(scope, &mut bundle)?;
+        let skipped = self.preface(scope, &mut packet, &expression, exact)?;
+        originals.profiles(packet.value(), skipped);
+        originals.pins(scope, &mut packet)?;
         let raw = if exact && !expression.is_empty() {
             let hits = originals.candidates(scope, &expression, &matching.blocked_echoes)?;
             let limit = if !codes.all.is_empty() && matching.priority == 0 {
@@ -190,7 +196,7 @@ impl<'a> Request<'a> {
             } else {
                 budget / 2
             };
-            originals.add(&mut bundle, &hits, true, budget, limit);
+            originals.add(&mut packet, &hits, true, budget, limit);
             Some(hits)
         } else {
             None
@@ -198,8 +204,8 @@ impl<'a> Request<'a> {
         let mut mixed = search::fuse(scope, &matching.records, vectors)?;
         if matching.priority > 0 {
             let leading = &matching.records[..matching.priority];
-            self.add_records(scope, &mut bundle, leading)?;
-            let shown = !bundle["memories"].as_array().unwrap().is_empty();
+            self.add_records(scope, &mut packet, leading)?;
+            let shown = !packet.layer("memories").is_empty();
             mixed.retain(|row| shown && !leading.iter().any(|m| m.id == row.id));
         }
         let ranked = heat::rank(ledger, scope.db, mixed)?;
@@ -213,50 +219,47 @@ impl<'a> Request<'a> {
                 .iter()
                 .rposition(|r| r.kind == "fact")
                 .map_or(0, |i| i + 1);
-            self.add_records(scope, &mut bundle, &ranked[..split])?;
+            self.add_records(scope, &mut packet, &ranked[..split])?;
             rest = &ranked[split..];
-            let count = bundle["evidence"].as_array().unwrap().len();
+            let count = packet.layer("evidence").len();
             let total = if self.deep {
                 budget
             } else {
-                budget.min(size(&bundle) + 1024)
+                budget.min(packet.bytes() + 1024)
             };
-            originals.add(&mut bundle, &[newer], false, total, total);
-            supplemented = bundle["evidence"].as_array().unwrap().len() > count;
+            originals.add(&mut packet, &[newer], false, total, total);
+            supplemented = packet.layer("evidence").len() > count;
         }
-        self.add_records(scope, &mut bundle, rest)?;
-        let sparse =
-            bundle["memories"].as_array().unwrap().len() < 2 && (!supplemented || ranked.len() < 2);
+        self.add_records(scope, &mut packet, rest)?;
+        let sparse = packet.layer("memories").len() < 2 && (!supplemented || ranked.len() < 2);
         if !expression.is_empty()
-            && (self.deep || sparse || (exact && bundle["evidence"].as_array().unwrap().is_empty()))
+            && (self.deep || sparse || (exact && packet.layer("evidence").is_empty()))
         {
             let hits = match raw {
                 Some(rows) => rows,
                 None => originals.candidates(scope, &expression, &matching.blocked_echoes)?,
             };
-            originals.add(&mut bundle, &hits, false, budget, budget);
+            originals.add(&mut packet, &hits, false, budget, budget);
         }
         if !exact && !self.deep && matching.records.is_empty() && vectors.is_empty() {
-            originals.situated(scope, &mut bundle)?;
+            originals.situated(scope, &mut packet)?;
         }
-        originals.filter(scope, &mut bundle)?;
+        originals.filter(scope, &mut packet)?;
         if self.access.egress && !self.deep {
-            originals.history_hint(scope, &mut bundle)?;
+            originals.history_hint(scope, &mut packet)?;
         }
         // Navigation never steals space from current facts or their sources.
-        bundle["topic_index"] = json!([]);
-        if size(&bundle) >= self.access.budget {
-            bundle.as_object_mut().unwrap().remove("topic_index");
+        packet.insert_layer("topic_index");
+        if packet.bytes() >= self.access.budget {
+            packet.remove_empty_layer("topic_index");
         } else {
             for row in topics::index(scope, false, self.access.egress)? {
-                bundle["topic_index"].as_array_mut().unwrap().push(row);
-                if size(&bundle) > self.access.budget {
-                    bundle["topic_index"].as_array_mut().unwrap().pop();
+                if !packet.try_push_raw("topic_index", row, self.access.budget) {
                     break;
                 }
             }
         }
-        Ok(bundle)
+        Ok(packet.into_value())
     }
 }
 

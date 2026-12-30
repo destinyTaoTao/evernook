@@ -12,13 +12,12 @@ pub(crate) fn byte_range(text: &str, start: usize, end: usize) -> Range<usize> {
     if text.is_ascii() {
         return start.min(text.len())..end.min(text.len());
     }
-    let index = |n| {
-        text.char_indices()
-            .nth(n)
-            .map(|(i, _)| i)
-            .unwrap_or(text.len())
+    let mut chars = text.char_indices();
+    let Some((lo, _)) = chars.nth(start) else {
+        return text.len()..text.len();
     };
-    index(start)..index(end)
+    let hi = chars.nth(end - start - 1).map_or(text.len(), |(i, _)| i);
+    lo..hi
 }
 
 pub(crate) fn part(text: &str, start: usize, end: usize) -> &str {
@@ -163,15 +162,48 @@ pub(crate) fn han_runs(s: &str) -> impl Iterator<Item = &str> {
     s.split(|c| !is_han(c)).filter(|r| !r.is_empty())
 }
 
-pub fn han_bigrams(text: &str, skipped: bool) -> HashSet<String> {
+pub fn han_bigrams(text: &str, skipped: bool) -> HashSet<(char, char)> {
     let mut pairs = HashSet::new();
-    let distances: &[usize] = if skipped { &[2, 3] } else { &[1] };
     for run in han_runs(&normalize(text)) {
-        let chars: Vec<_> = run.chars().collect();
-        for d in distances {
-            for w in chars.windows(d + 1) {
-                pairs.insert(format!("{}{}", w[0], w[*d]));
+        if !skipped {
+            let mut iter = run.chars();
+            if let Some(mut prev) = iter.next() {
+                for c in iter {
+                    pairs.insert((prev, c));
+                    prev = c;
+                }
             }
+        } else {
+            let mut ring = ['\0'; 3];
+            for (count, c) in run.chars().enumerate() {
+                if count >= 2 {
+                    pairs.insert((ring[(count - 2) % 3], c));
+                }
+                if count >= 3 {
+                    pairs.insert((ring[(count - 3) % 3], c));
+                }
+                ring[count % 3] = c;
+            }
+        }
+    }
+    pairs
+}
+
+pub(crate) fn han_all_bigrams(text: &str) -> HashSet<(char, char)> {
+    let mut pairs = HashSet::new();
+    for run in han_runs(&normalize(text)) {
+        let mut ring = ['\0'; 3];
+        for (count, c) in run.chars().enumerate() {
+            if count >= 1 {
+                pairs.insert((ring[(count - 1) % 3], c));
+            }
+            if count >= 2 {
+                pairs.insert((ring[(count - 2) % 3], c));
+            }
+            if count >= 3 {
+                pairs.insert((ring[(count - 3) % 3], c));
+            }
+            ring[count % 3] = c;
         }
     }
     pairs
@@ -303,4 +335,55 @@ pub fn conflicting_code_subject(head: &str, statements: &[&str]) -> bool {
             && !text.contains(name)
             && !head.contains(other)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_pass_byte_range_matches_unicode_scalar_slices() {
+        let samples = ["", "abcdef", "甲📚乙，丙丁", "🧭编号ＡＢ-２４"];
+        for s in samples {
+            let chars: Vec<char> = s.chars().collect();
+            for start in 0..=chars.len() + 2 {
+                for end in 0..=chars.len() + 2 {
+                    let expected: String = if start >= end || start >= chars.len() {
+                        String::new()
+                    } else {
+                        chars[start..end.min(chars.len())].iter().collect()
+                    };
+                    assert_eq!(part(s, start, end), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn han_bigrams_tuple_pairs_cover_adjacent_and_skipped_distances() {
+        assert_eq!(
+            han_bigrams("甲乙丙丁", false),
+            HashSet::from([('甲', '乙'), ('乙', '丙'), ('丙', '丁')])
+        );
+        assert_eq!(
+            han_bigrams("甲乙丙丁", true),
+            HashSet::from([('甲', '丙'), ('乙', '丁'), ('甲', '丁')])
+        );
+        assert_eq!(
+            han_all_bigrams("甲乙丙丁"),
+            HashSet::from([
+                ('甲', '乙'),
+                ('乙', '丙'),
+                ('丙', '丁'),
+                ('甲', '丙'),
+                ('乙', '丁'),
+                ('甲', '丁'),
+            ])
+        );
+        assert_eq!(
+            han_bigrams("甲乙,丙丁", false),
+            HashSet::from([('甲', '乙'), ('丙', '丁')])
+        );
+        assert!(han_bigrams("abc 123", false).is_empty());
+    }
 }

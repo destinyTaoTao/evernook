@@ -3,8 +3,9 @@
 use crate::{
     admission::literal_action,
     arguments::ceiling as validate_ceiling,
-    citations,
-    record::{ACTIONS, Record, SUMMARIES, by_id, exists, head, rows, spans},
+    citations::{self, Interval},
+    projection::{SnapshotKey, compute_snapshot_key},
+    record::{ACTIONS, Record, SUMMARIES, by_id, exists, head, rows},
 };
 use evernook_storage::{Result, now};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -132,6 +133,9 @@ pub(crate) struct Scope<'a> {
     pub ceiling: i64,
     pub exclude: Option<&'a str>,
     cache: RefCell<HashMap<(String, String), Option<Record>>>,
+    snapshot: RefCell<Option<Option<SnapshotKey>>>,
+    available_cache: RefCell<HashMap<String, Option<Vec<Interval>>>>,
+    supported_cache: RefCell<HashMap<String, bool>>,
 }
 
 impl<'a> Scope<'a> {
@@ -142,7 +146,31 @@ impl<'a> Scope<'a> {
             ceiling,
             exclude,
             cache: RefCell::new(HashMap::new()),
+            snapshot: RefCell::new(None),
+            available_cache: RefCell::new(HashMap::new()),
+            supported_cache: RefCell::new(HashMap::new()),
         }
+    }
+
+    pub(crate) fn snapshot_key(&self) -> Result<Option<SnapshotKey>> {
+        if let Some(cached) = self.snapshot.borrow().as_ref() {
+            return Ok(cached.clone());
+        }
+        let key = compute_snapshot_key(self)?;
+        *self.snapshot.borrow_mut() = Some(key.clone());
+        Ok(key)
+    }
+
+    pub(crate) fn cached_available(&self, evidence: &str) -> Option<Option<Vec<Interval>>> {
+        self.available_cache.borrow().get(evidence).cloned()
+    }
+
+    pub(crate) fn store_available(&self, evidence: String, value: Option<Vec<Interval>>) {
+        let mut cache = self.available_cache.borrow_mut();
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(evidence, value);
     }
 
     pub fn visible(&self, m: &Record, review: bool) -> Result<bool> {
@@ -242,9 +270,19 @@ impl<'a> Scope<'a> {
         let row = self.direct(kind, slot)?;
         if let Some(m) = &row
             && SUMMARIES.contains(&kind)
-            && !citations::supported(self, &spans(self.db, &m.id)?, &[])?
         {
-            return Ok(None);
+            if let Some(&ok) = self.supported_cache.borrow().get(&m.id) {
+                return Ok(if ok { row } else { None });
+            }
+            let ok = citations::supported_memory(self, &m.id)?;
+            let mut cache = self.supported_cache.borrow_mut();
+            if cache.len() >= 256 {
+                cache.clear();
+            }
+            cache.insert(m.id.clone(), ok);
+            if !ok {
+                return Ok(None);
+            }
         }
         Ok(row)
     }

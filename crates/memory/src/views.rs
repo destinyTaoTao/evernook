@@ -2,6 +2,7 @@
 //! revision-checked changes in the ledger, never inferred from a refresh.
 use crate::{
     arguments as args,
+    changes::checkpoint_at,
     record::{Record, head, ids, index},
     search, topics,
     visibility::Scope,
@@ -18,11 +19,120 @@ use std::{
     fs::{self, File},
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
+    time::SystemTime,
 };
 
 const START: &str = "<!-- edit -->";
 const END: &str = "<!-- end edit -->";
 const LIMIT: usize = 262144;
+const VIEWS: [(&str, &str); 4] = [
+    ("SOUL", "soul"),
+    ("USER", "user"),
+    ("ACTIVE", "active"),
+    ("MEMORY", "index"),
+];
+const MAX_EXPORT_CACHE: usize = 32;
+
+#[derive(Clone, Eq, PartialEq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct ExportStamp {
+    checkpoint: String,
+    owner_soul: Option<String>,
+    owner_user: Option<String>,
+}
+
+struct ExportEntry {
+    db: ExportStamp,
+    files: [FileStamp; 4],
+    tick: u64,
+}
+
+#[derive(Default)]
+struct ExportCache {
+    tick: u64,
+    entries: HashMap<(PathBuf, String), ExportEntry>,
+}
+
+static EXPORT_CACHE: LazyLock<Mutex<ExportCache>> = LazyLock::new(Mutex::default);
+
+fn cache_key(ledger: &Ledger) -> (PathBuf, String) {
+    (ledger.root.clone(), ledger.identity.clone())
+}
+
+fn file_stamps(dir: &Path) -> Option<[FileStamp; 4]> {
+    let mut stamps = Vec::with_capacity(4);
+    for (name, _) in VIEWS {
+        let path = dir.join(format!("{name}.md"));
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file() || meta.is_symlink() {
+            return None;
+        }
+        stamps.push(FileStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        });
+    }
+    stamps.try_into().ok()
+}
+
+fn export_paths(dir: &Path) -> Value {
+    let mut paths = json!({});
+    for (name, _) in VIEWS {
+        paths[name] = json!(dir.join(format!("{name}.md")));
+    }
+    paths
+}
+
+fn db_stamp(db: &Connection, at: &str) -> Result<ExportStamp> {
+    Ok(ExportStamp {
+        checkpoint: checkpoint_at(db, 0, Some(at))?,
+        owner_soul: head(db, "soul", "owner")?.map(|m| m.id),
+        owner_user: head(db, "user", "owner")?.map(|m| m.id),
+    })
+}
+
+fn cache_matches(ledger: &Ledger, db: &ExportStamp, files: &[FileStamp; 4]) -> bool {
+    let mut cache = EXPORT_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let key = cache_key(ledger);
+    cache.tick = cache.tick.wrapping_add(1);
+    let tick = cache.tick;
+    if let Some(entry) = cache.entries.get_mut(&key)
+        && entry.db == *db
+        && entry.files == *files
+    {
+        entry.tick = tick;
+        return true;
+    }
+    false
+}
+
+fn cache_store(ledger: &Ledger, db: ExportStamp, files: [FileStamp; 4]) {
+    let mut cache = EXPORT_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.tick = cache.tick.wrapping_add(1);
+    let tick = cache.tick;
+    let key = cache_key(ledger);
+    if !cache.entries.contains_key(&key)
+        && cache.entries.len() >= MAX_EXPORT_CACHE
+        && let Some(oldest) = cache
+            .entries
+            .iter()
+            .min_by_key(|(_, e)| e.tick)
+            .map(|(k, _)| k.clone())
+    {
+        cache.entries.remove(&oldest);
+    }
+    cache.entries.insert(key, ExportEntry { db, files, tick });
+}
 
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -178,21 +288,24 @@ fn remember(db: &Connection, name: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn export(ledger: &Ledger, data: &Value) -> Result<Value> {
-    args::fields(data, &[], &["automatic"])?;
-    let automatic = args::boolean(data, "automatic", false)?;
+fn export_inner(ledger: &Ledger, automatic: bool) -> Result<(Value, bool)> {
     let dir = directory(ledger)?;
-    ledger.write(|db| {
+    if automatic && let Some(files) = file_stamps(&dir) {
+        let current = ledger.read(|db| {
+            let at = now();
+            db_stamp(db, &at)
+        })?;
+        if cache_matches(ledger, &current, &files) {
+            return Ok((export_paths(&dir), false));
+        }
+    }
+    let (paths, stamp) = ledger.write(|db| {
         let mut paths = json!({});
         let at = now();
+        let stamp = db_stamp(db, &at)?;
         let scope = Scope::new(db, &at, 0, None);
         let groups = view_records(&scope)?;
-        for (name, kind) in [
-            ("SOUL", "soul"),
-            ("USER", "user"),
-            ("ACTIVE", "active"),
-            ("MEMORY", "index"),
-        ] {
+        for (name, kind) in VIEWS {
             let text = if name == "MEMORY" {
                 directory_text(&scope)?
             } else {
@@ -226,8 +339,24 @@ pub(crate) fn export(ledger: &Ledger, data: &Value) -> Result<Value> {
             }
             remember(db, name, bytes)?;
         }
-        Ok(paths)
-    })
+        Ok((paths, stamp))
+    })?;
+    if let Some(files) = file_stamps(&dir) {
+        cache_store(ledger, stamp, files);
+    }
+    Ok((paths, true))
+}
+
+/// Skip idle periodic view exports when the Normal checkpoint and view file
+/// metadata are unchanged; returns `true` when an export pass actually ran.
+pub fn export_if_changed(ledger: &Ledger) -> Result<bool> {
+    Ok(export_inner(ledger, true)?.1)
+}
+
+pub(crate) fn export(ledger: &Ledger, data: &Value) -> Result<Value> {
+    args::fields(data, &[], &["automatic"])?;
+    let automatic = args::boolean(data, "automatic", false)?;
+    Ok(export_inner(ledger, automatic)?.0)
 }
 
 pub(crate) fn import(ledger: &Ledger, data: &Value) -> Result<Value> {

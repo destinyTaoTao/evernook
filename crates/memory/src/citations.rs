@@ -224,6 +224,20 @@ pub(crate) fn available(
     evidence: &str,
     retiring: &[String],
 ) -> Result<Option<Vec<Interval>>> {
+    available_with_body(scope, evidence, None, retiring)
+}
+
+pub(crate) fn available_with_body(
+    scope: &Scope<'_>,
+    evidence: &str,
+    body: Option<&str>,
+    retiring: &[String],
+) -> Result<Option<Vec<Interval>>> {
+    if retiring.is_empty()
+        && let Some(cached) = scope.cached_available(evidence)
+    {
+        return Ok(cached);
+    }
     let db = scope.db;
     let mut stmt=db.prepare_cached(&format!("SELECT m.kind,m.slot,m.id,r.start,r.end,prior.body AS previous,
         CASE WHEN m.kind IN ('episode','experience','insight') THEN m.body END AS literal FROM refs r
@@ -253,18 +267,25 @@ pub(crate) fn available(
             memory: key,
         });
     }
-    if refs.iter().all(|r| r.literal.is_some()) {
-        return Ok(None);
+    let projected = if refs.iter().all(|r| r.literal.is_some()) {
+        None
+    } else if let Some(text) = body {
+        project(text, &refs)
+    } else {
+        let text: String = db
+            .query_row(
+                "SELECT body FROM evidence WHERE id=? AND hidden=0 AND privacy<=?",
+                (evidence, scope.ceiling),
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or("invalid_evidence")?;
+        project(&text, &refs)
+    };
+    if retiring.is_empty() {
+        scope.store_available(evidence.to_owned(), projected.clone());
     }
-    let text: String = db
-        .query_row(
-            "SELECT body FROM evidence WHERE id=? AND hidden=0 AND privacy<=?",
-            (evidence, scope.ceiling),
-            |r| r.get(0),
-        )
-        .optional()?
-        .ok_or("invalid_evidence")?;
-    Ok(project(&text, &refs))
+    Ok(projected)
 }
 
 pub(crate) fn restricted_answer(
@@ -280,6 +301,57 @@ pub(crate) fn restricted_answer(
         .query_row(params![user,scope.ceiling],|r|r.get::<_,bool>(0)).optional()?;
     // No alignment between the assistant reply and the user's character offsets.
     Ok(hidden.is_some() && (hidden == Some(true) || available(scope, &user, retiring)?.is_some()))
+}
+
+struct RefSource {
+    id: String,
+    start: usize,
+    end: usize,
+    meta: Option<(String, String, String)>,
+}
+
+pub(crate) fn supported_memory(scope: &Scope<'_>, memory: &str) -> Result<bool> {
+    let rows: Vec<RefSource> = {
+        let mut stmt = scope.db.prepare_cached(
+            "SELECT r.evidence,r.start,r.end,e.role,e.source,e.body FROM refs r
+            LEFT JOIN evidence e ON e.id=r.evidence AND e.hidden=0 AND e.privacy<=?2
+            WHERE r.memory=?1 ORDER BY r.evidence,r.start,r.end",
+        )?;
+        stmt.query_map((memory, scope.ceiling), |row| {
+            let role: Option<String> = row.get(3)?;
+            let source: Option<String> = row.get(4)?;
+            let body: Option<String> = row.get(5)?;
+            let meta = role.and_then(|r| Some((r, source?, body?)));
+            Ok(RefSource {
+                id: row.get(0)?,
+                start: row.get::<_, u32>(1)? as usize,
+                end: row.get::<_, u32>(2)? as usize,
+                meta,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for RefSource {
+        id,
+        start,
+        end,
+        meta,
+    } in rows
+    {
+        let Some((role, source, body)) = meta else {
+            return Ok(false);
+        };
+        if role == "assistant" && source.starts_with("turn.") && restricted_answer(scope, &id, &[])?
+        {
+            return Ok(false);
+        }
+        if available_with_body(scope, &id, Some(&body), &[])?
+            .is_some_and(|allowed| !allowed.into_iter().any(|s| contains(s, (start, end))))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub(crate) fn supported(scope: &Scope<'_>, refs: &[Span], retiring: &[String]) -> Result<bool> {

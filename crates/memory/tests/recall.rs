@@ -628,3 +628,79 @@ fn directed_original_selection_uses_visible_context_and_explicit_query_terms() {
             .contains(other.as_str().unwrap())
     );
 }
+
+#[test]
+fn equal_rank_original_candidates_preserve_descending_recorded_order_and_budget_caps() {
+    let f = Fixture::create();
+    // Create 18 originals with identical body so FTS5 BM25 scores tie
+    // identically, with distinct recorded timestamps.
+    let mut ids = Vec::new();
+    for i in 0..18 {
+        let id = f.capture("山谷观测站巡检记录");
+        f.ledger
+            .write(|db| {
+                db.execute(
+                    "UPDATE evidence SET recorded=?1 WHERE id=?2",
+                    (
+                        format!("2026-02-01T00:00:{i:02}.000000+00:00"),
+                        id.as_str().unwrap(),
+                    ),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        ids.push(id.as_str().unwrap().to_owned());
+    }
+    // Exclude the newest (#17); top 12 must be #16 down to #5 in exact recorded DESC order.
+    let packet = f
+        .recall(
+            "context",
+            json!({
+                "query": "山谷观测站 巡检记录",
+                "deep": true,
+                "budget": 16384,
+                "exclude_evidence": ids[17]
+            }),
+        )
+        .unwrap();
+    let got: Vec<&str> = packet["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_str().unwrap())
+        .collect();
+    let expected: Vec<&str> = (5..17).rev().map(|i| ids[i].as_str()).collect();
+    assert_eq!(got, expected);
+    assert!(bytes(&packet) <= 16384);
+
+    // Verify exact byte cap on read_fact with include_quotes around the 1-byte
+    // "true"/"false" boundary using a quote long enough to exceed the 512B minimum budget.
+    let long_body = format!("山谷观测站位于北坡，{}", "说明文字".repeat(120));
+    let long_id = f.adopt("fact", "station_long", &long_body, json!({}));
+    let full_long = f
+        .recall(
+            "read_fact",
+            json!({"slot": format!("fact:{long_id}"), "include_quotes": true, "budget": 8192}),
+        )
+        .unwrap();
+    assert_eq!(full_long["truncated"], false);
+    let full_len = bytes(&full_long);
+    assert!(full_len > 512);
+    // Budget == full_len fits untruncated; budget == full_len - 1 must truncate cleanly within cap.
+    let fit = f
+        .recall(
+            "read_fact",
+            json!({"slot": format!("fact:{long_id}"), "include_quotes": true, "budget": full_len}),
+        )
+        .unwrap();
+    assert_eq!(fit["truncated"], false);
+    assert_eq!(bytes(&fit), full_len);
+    let tight = f
+        .recall(
+            "read_fact",
+            json!({"slot": format!("fact:{long_id}"), "include_quotes": true, "budget": full_len - 1}),
+        )
+        .unwrap();
+    assert_eq!(tight["truncated"], true);
+    assert!(bytes(&tight) < full_len);
+}

@@ -226,7 +226,7 @@ impl Graph {
     fn finish(mut self, scope: &Scope<'_>, selected: &[Selected], total: usize) -> Result<Value> {
         let keys = ids(selected)?;
         let links = links(scope.db, selected, &keys)?;
-        self.remaining -= size(&json!(self.originals));
+        self.remaining -= size(&self.originals);
         // Preserve the input order and transfer only the visible previews.
         let sql=format!("SELECT l.pos,l.start,l.end,{EV_FIELDS},substr(e.body,1,281) AS text FROM (
             SELECT i.key AS pos,r.evidence,r.start,r.end FROM json_each(?2) i JOIN refs r ON r.memory=i.value

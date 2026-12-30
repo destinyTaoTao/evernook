@@ -145,3 +145,56 @@ fn unchanged_background_export_does_not_create_a_database_commit() {
     export(&f, true, "USER");
     assert_eq!(before, revision());
 }
+
+#[test]
+fn export_if_changed_skips_idle_work_and_exports_on_changes_or_hand_edits() {
+    let f = Fixture::create();
+    // Initial run exports and creates all four files.
+    assert!(evernook_memory::export_if_changed(&f.ledger).unwrap());
+    let soul_path = f.ledger.root.join("views").join("SOUL.md");
+    let memory_path = f.ledger.root.join("views").join("MEMORY.md");
+    assert!(soul_path.is_file());
+    assert!(memory_path.is_file());
+
+    // Idle call skips write lock and file rewrites.
+    let monitor =
+        rusqlite::Connection::open(f.ledger.root.join(evernook_storage::DATABASE)).unwrap();
+    let data_version = || {
+        monitor
+            .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    let v_before = data_version();
+    assert!(!evernook_memory::export_if_changed(&f.ledger).unwrap());
+    assert_eq!(v_before, data_version());
+
+    // Hand-editing a file invalidates the file-metadata guard; automatic export
+    // runs, preserves the draft, and subsequent idle calls skip again.
+    let before = fs::read_to_string(&soul_path).unwrap();
+    let edited = before.replace("<!-- end edit -->", "手写草稿\n<!-- end edit -->");
+    fs::write(&soul_path, &edited).unwrap();
+    assert!(evernook_memory::export_if_changed(&f.ledger).unwrap());
+    assert_eq!(fs::read_to_string(&soul_path).unwrap(), edited);
+    assert!(!evernook_memory::export_if_changed(&f.ledger).unwrap());
+
+    // Manual force-export always bypasses the idle guard and overwrites hand edits.
+    export(&f, false, "SOUL");
+    assert_eq!(fs::read_to_string(&soul_path).unwrap(), before);
+    assert!(!evernook_memory::export_if_changed(&f.ledger).unwrap());
+
+    // Adopting a new Normal memory invalidates the checkpoint and triggers export.
+    f.adopt("soul", "tone", "语气温和清晰", json!({}));
+    assert!(evernook_memory::export_if_changed(&f.ledger).unwrap());
+    assert!(
+        fs::read_to_string(&soul_path)
+            .unwrap()
+            .contains("语气温和清晰")
+    );
+    assert!(!evernook_memory::export_if_changed(&f.ledger).unwrap());
+
+    // Deleting a view file triggers recreation on next check.
+    fs::remove_file(&memory_path).unwrap();
+    assert!(evernook_memory::export_if_changed(&f.ledger).unwrap());
+    assert!(memory_path.is_file());
+    assert!(!evernook_memory::export_if_changed(&f.ledger).unwrap());
+}

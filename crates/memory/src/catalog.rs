@@ -11,7 +11,9 @@ use base64::{
     engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
 };
 use chrono::{Duration, Local, NaiveDate, SecondsFormat, TimeZone};
-use evernook_storage::{Result, authorize, bounded_text, now, timestamp};
+use evernook_storage::{
+    Result, authorize, bounded_text, lexical::query_expression, now, timestamp,
+};
 use rusqlite::{Connection, OptionalExtension, params_from_iter, types::Value as Param};
 use serde_json::{Value, json};
 
@@ -300,16 +302,12 @@ pub(crate) fn evidence(scope: &Scope<'_>, data: &Value, user_only: bool) -> Resu
     } else {
         EV_FIELDS
     };
+    if !sessions && let Some(pattern) = search {
+        return evidence_search(db, filter, fields, &page, pattern, user_only);
+    }
     let projection = if sessions {
         format!("SELECT e.entry,e.session,e.branch,count(*) AS count,min(e.recorded) AS first_at,
             max(e.recorded) AS last_at FROM evidence e WHERE {} GROUP BY e.entry,e.session,e.branch",filter.condition())
-    } else if let Some(search) = search {
-        let param = filter.bind(search);
-        let pos = format!("instr(lower(e.body),lower({param}))");
-        format!(
-            "SELECT {fields},e.body AS text,{pos} AS position FROM evidence e WHERE {} AND {pos}>0",
-            filter.condition()
-        )
     } else {
         format!(
             "SELECT {fields},substr(e.body,1,600) AS text,length(e.body)>600 AS clipped
@@ -349,25 +347,93 @@ pub(crate) fn evidence(scope: &Scope<'_>, data: &Value, user_only: bool) -> Resu
     sql.push_str(&format!(" ORDER BY {order} LIMIT ?"));
     filter.params.push(Param::Integer(page.limit as i64 + 1));
     let mut items = rows(db, &sql, params_from_iter(&filter.params))?;
-    for item in &mut items {
-        if let Some(pattern) = search {
-            let body = item["text"].take();
-            let pos = item
-                .as_object_mut()
-                .unwrap()
-                .remove("position")
-                .unwrap()
-                .as_u64()
-                .unwrap();
-            hit(item, body.as_str().unwrap(), pos as usize, pattern);
-        }
-        if user_only {
+    if user_only {
+        for item in &mut items {
             item["kind"] = json!("evidence");
             item["state"] = json!("evidence");
             item["action"] = json!("assert");
             item["clipped"] = json!(item["clipped"] == true || item["clipped"] == 1);
         }
     }
+    page.finish(items, total, keys)
+}
+
+fn evidence_search(
+    db: &Connection,
+    mut filter: Filter,
+    fields: &str,
+    page: &Page,
+    pattern: &str,
+    user_only: bool,
+) -> Result<Value> {
+    let fts = query_expression(pattern, true);
+    let from = if fts.is_empty() {
+        "evidence e"
+    } else {
+        let expr = filter.bind(&fts);
+        filter
+            .predicates
+            .insert(0, format!("original_search MATCH {expr}"));
+        "original_search s CROSS JOIN evidence e ON e.id=s.id"
+    };
+    let param = filter.bind(pattern);
+    let pos = format!("instr(lower(e.body),lower({param}))");
+    let boundary = if let Some(key) = &page.cursor {
+        let when = filter.bind(&key[0]);
+        let id = filter.bind(&key[1]);
+        format!("WHERE (recorded,id)<({when},{id})")
+    } else {
+        String::new()
+    };
+    let limit_index = filter.params.len() + 1;
+    let sql = format!(
+        "WITH matched AS MATERIALIZED (
+            SELECT e.rowid AS rid,e.recorded,e.id,{pos} AS position
+            FROM {from} WHERE {} AND {pos}>0),
+        page AS (SELECT rid,recorded,id,position FROM matched {boundary}
+            ORDER BY recorded DESC,id DESC LIMIT ?{limit_index})
+        SELECT {fields},e.body AS text,p.position,n.total
+        FROM (SELECT count(*) AS total FROM matched) n
+        LEFT JOIN page p ON 1
+        LEFT JOIN evidence e ON e.rowid=p.rid
+        ORDER BY p.recorded DESC,p.id DESC",
+        filter.condition()
+    );
+    filter.params.push(Param::Integer(page.limit as i64 + 1));
+    let mut total = 0;
+    let mut items = Vec::new();
+    for mut item in rows(db, &sql, params_from_iter(&filter.params))? {
+        total = item
+            .as_object_mut()
+            .unwrap()
+            .remove("total")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        if item["id"].is_null() {
+            continue;
+        }
+        let body = item["text"].take();
+        let pos = item
+            .as_object_mut()
+            .unwrap()
+            .remove("position")
+            .unwrap()
+            .as_u64()
+            .unwrap();
+        hit(&mut item, body.as_str().unwrap(), pos as usize, pattern);
+        if user_only {
+            item["kind"] = json!("evidence");
+            item["state"] = json!("evidence");
+            item["action"] = json!("assert");
+            item["clipped"] = json!(item["clipped"] == true || item["clipped"] == 1);
+        }
+        items.push(item);
+    }
+    let keys: &[&str] = if user_only {
+        &["recorded", "id"]
+    } else {
+        &["recorded_at", "id"]
+    };
     page.finish(items, total, keys)
 }
 
