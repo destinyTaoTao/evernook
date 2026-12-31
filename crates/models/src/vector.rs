@@ -263,12 +263,15 @@ impl Models {
             .router
             .selected("embedding", 0, args["remote_embedding"] != true)
             .is_some();
-        let ids = if enabled {
-            self.vector_ids(token, args)?
+        let hits = if enabled {
+            self.vector_hits(token, args)?
+                .into_iter()
+                .map(|(id, similarity)| evernook_memory::VectorHit { id, similarity })
+                .collect()
         } else {
             Vec::new()
         };
-        evernook_memory::context(&self.ledger, token, args, &ids)
+        evernook_memory::context_scored(&self.ledger, token, args, &hits)
     }
 
     /// Select the HNSW storage precision (`"f32"`, `"f16"` or `"i8"`) for
