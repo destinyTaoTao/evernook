@@ -1,6 +1,8 @@
 //! Durable worker. Claims and outcomes are short write transactions. There is
 //! no database transaction or controller mutex held across an HTTP call.
 mod publish;
+pub(crate) mod reconcile;
+mod reflect;
 
 use crate::{
     Models,
@@ -157,7 +159,11 @@ impl Attempt {
                 self.mark(privacy, "waiting_model");
                 continue;
             };
-            let page = match self.job.prepare(ledger, privacy, provider, ids)? {
+            let semantic = reconcile::prefetch_semantic(ledger, router, &self.job, privacy, ids);
+            let page = match self
+                .job
+                .prepare(ledger, privacy, provider, ids, &semantic)?
+            {
                 Prepared::Ready(page) => page,
                 Prepared::Empty => {
                     self.mark(privacy, "no_visible_sources");
@@ -193,14 +199,50 @@ impl Attempt {
                     size: s.text.chars().count(),
                 }));
             }
-            self.drafts.extend(drafts::convert(
+            let mut converted = drafts::convert(
                 &page,
                 &self.job.id,
                 privacy,
                 provider.remote,
                 output,
                 &mut self.conversion,
-            ));
+            );
+            reconcile::dedup_semantic(
+                ledger,
+                router,
+                privacy,
+                &mut converted,
+                &page,
+                &mut self.validation,
+            );
+            let existing_slots: HashSet<(String, String)> = converted
+                .iter()
+                .filter_map(|d| {
+                    Some((
+                        d["kind"].as_str()?.to_owned(),
+                        d["slot"].as_str()?.to_owned(),
+                    ))
+                })
+                .collect();
+            self.drafts.extend(converted);
+            if self.job.daily() && provider.reflect {
+                match reflect::run(
+                    ledger,
+                    router,
+                    &self.job,
+                    privacy,
+                    provider,
+                    &existing_slots,
+                    &mut self.conversion,
+                ) {
+                    Ok(disputes) => self.drafts.extend(disputes),
+                    Err(error) => {
+                        if self.failure.is_none() {
+                            self.failure = Some(error);
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }

@@ -40,6 +40,7 @@ pub fn draft_error(code: &str) -> &str {
         | "fact_revision_conflict"
         | "fact_already_exists"
         | "proposal_revision_conflict"
+        | "duplicate_fact"
         | "duplicate_fact_revision"
         | "invalid_change_date"
         | "invalid_correction_date"

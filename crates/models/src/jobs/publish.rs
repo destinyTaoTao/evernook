@@ -1,5 +1,5 @@
 //! Publish derived rows, source receipts and run diagnostics atomically.
-use super::{Attempt, after};
+use super::{Attempt, after, reconcile};
 use crate::{
     SOURCE_WINDOW,
     drafts::{key, revision},
@@ -10,16 +10,26 @@ use evernook_memory::{fact_at, propose};
 use evernook_storage::{Result, now};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 fn duplicate(db: &Connection, target: &Value, draft: &Value) -> Result<bool> {
     if !matches!(draft["action"].as_str(), Some("correct" | "change"))
         || target["action"] == "dispute"
-        || draft["text"] != target["body"]
         || !draft["valid_at"].is_null()
         || !draft["expires_at"].is_null()
         || !target["expires"].is_null()
     {
+        return Ok(false);
+    }
+    let Some(draft_text) = draft["text"].as_str() else {
+        return Ok(false);
+    };
+    let Some(target_body) = target["body"].as_str() else {
+        return Ok(false);
+    };
+    let exact_text = draft_text == target_body;
+    let norm_same = reconcile::same_fact_text(draft_text, target_body);
+    if !exact_text && !norm_same {
         return Ok(false);
     }
     let key = target["id"].as_str().ok_or("invalid_draft")?;
@@ -29,6 +39,9 @@ fn duplicate(db: &Connection, target: &Value, draft: &Value) -> Result<bool> {
             .exists([key, topic])?
     {
         return Ok(false);
+    }
+    if norm_same {
+        return Ok(true);
     }
     let mut stmt = db.prepare_cached("SELECT evidence,start,end FROM refs WHERE memory=?1")?;
     let original = stmt
@@ -54,7 +67,12 @@ fn duplicate(db: &Connection, target: &Value, draft: &Value) -> Result<bool> {
     Ok(original == supplied)
 }
 
-fn publish(db: &Connection, draft: &Value, at: &str) -> Result<String> {
+fn publish(
+    db: &Connection,
+    draft: &Value,
+    at: &str,
+    seen_asserts: &mut HashSet<(i64, String, Vec<String>)>,
+) -> Result<String> {
     if revision(draft) {
         let tier = draft["privacy"].as_i64().ok_or("invalid_privacy")?;
         let slot = draft["slot"].as_str().ok_or("invalid_draft")?;
@@ -64,6 +82,9 @@ fn publish(db: &Connection, draft: &Value, at: &str) -> Result<String> {
         if duplicate(db, &target, draft)? {
             return Err("duplicate_fact_revision".into());
         }
+    }
+    if let Some(reason) = reconcile::publish_dedup(db, draft, at, seen_asserts)? {
+        return Err(reason.into());
     }
     propose(db, draft)
 }
@@ -160,6 +181,7 @@ impl Attempt {
             )
         };
         let at = now();
+        let mut seen_asserts = HashSet::new();
         for (index, draft) in self.drafts.iter_mut().enumerate() {
             // A resumed dream partition may start at index zero in a later run.
             let page = if daily {
@@ -176,7 +198,7 @@ impl Attempt {
                 batch.clone()
             };
             draft["draft_id"] = json!(key("memory", &[&self.job.id, &page, &index.to_string()]));
-            match publish(db, draft, &at) {
+            match publish(db, draft, &at, &mut seen_asserts) {
                 Ok(id) => self.outputs.push(id),
                 Err(e)
                     if matches!(

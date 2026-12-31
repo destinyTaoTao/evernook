@@ -43,6 +43,10 @@ fn normalized(text: &str) -> (String, Vec<usize>) {
     (normalized, offsets)
 }
 
+pub(crate) fn normalized_text(text: &str) -> String {
+    normalized(text).0
+}
+
 fn unique_index(text: &str, needle: &str) -> Option<usize> {
     let first = text.find(needle)?;
     let next = first + text[first..].chars().next()?.len_utf8();
@@ -145,6 +149,22 @@ impl<'a> Citation<'a> {
     fn value(&self) -> Value {
         json!({"id":self.source.id,"start":self.start,"end":self.end,"quote":self.quote})
     }
+}
+
+/// Verify a raw citation span against a prepared page with the exact same
+/// Unicode-offset and remote-redaction rules used for ordinary drafts.
+pub(crate) fn verified_citation<'a>(
+    page: &'a Page,
+    input: &Value,
+    remote: bool,
+) -> Result<(&'a Source, usize, usize, Value)> {
+    let citation = Citation::checked(page, input, remote)?;
+    Ok((
+        citation.source,
+        citation.start,
+        citation.end,
+        citation.value(),
+    ))
 }
 
 fn merge_of(item: &Value, page: &Page, daily: bool, kind: &str) -> Result<Option<Value>> {

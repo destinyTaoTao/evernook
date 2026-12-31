@@ -93,6 +93,32 @@ fn remove_item<T>(rows: &mut Vec<T>, projected: &mut Vec<Value>, index: usize) -
 
 const INVALID: &str = "invalid_model_response";
 
+pub(crate) fn decode_json_object(protocol: Protocol, response: Value) -> Result<Value> {
+    static THINK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)^\s*<think\b[^>]*>.*?</think>\s*").unwrap());
+    static FENCE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)^\x60{3}(?:json)?\s*(.*?)\s*\x60{3}$").unwrap());
+    let reply = protocol.chat().chat_reply(&response);
+    if reply.truncated {
+        return Err("model_output_truncated".into());
+    }
+    let content = reply
+        .content
+        .filter(|s| s.chars().count() <= 65536)
+        .ok_or(INVALID)?;
+    let cleaned = THINK.replace(&content, "");
+    let cleaned = cleaned.trim().trim_start_matches('\u{feff}');
+    let data = FENCE
+        .captures(cleaned)
+        .and_then(|c| c.get(1))
+        .map_or(cleaned, |c| c.as_str());
+    let parsed: Value = serde_json::from_str(data).map_err(|_| INVALID)?;
+    if !parsed.is_object() {
+        return Err(INVALID.into());
+    }
+    Ok(parsed)
+}
+
 impl Request {
     fn slot(&mut self, kind: &str, remote: bool, idx: usize, slot: &str) -> String {
         if !remote {
@@ -104,25 +130,7 @@ impl Request {
         alias
     }
     fn decode(&self, response: Value) -> Result<Vec<Value>> {
-        static THINK: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"(?is)^\s*<think\b[^>]*>.*?</think>\s*").unwrap());
-        static FENCE: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"(?is)^\x60{3}(?:json)?\s*(.*?)\s*\x60{3}$").unwrap());
-        let reply = self.protocol.chat().chat_reply(&response);
-        if reply.truncated {
-            return Err("model_output_truncated".into());
-        }
-        let content = reply
-            .content
-            .filter(|s| s.chars().count() <= 65536)
-            .ok_or(INVALID)?;
-        let cleaned = THINK.replace(&content, "");
-        let cleaned = cleaned.trim().trim_start_matches('\u{feff}');
-        let data = FENCE
-            .captures(cleaned)
-            .and_then(|c| c.get(1))
-            .map_or(cleaned, |c| c.as_str());
-        let mut parsed: Value = serde_json::from_str(data).map_err(|_| INVALID)?;
+        let mut parsed = decode_json_object(self.protocol, response)?;
         let mut drafts = parsed
             .get_mut("drafts")
             .and_then(Value::as_array_mut)
@@ -217,7 +225,7 @@ impl Page {
             active_items: active,
             background: history,
         };
-        let system = prompt::system(task)?;
+        let system = prompt::system_for(task, provider.prompt_profile())?;
         let user = serde_json::to_string(&input)?;
         let schema = if structured {
             Some(schema::drafts(task).ok_or("invalid_model_task")?)

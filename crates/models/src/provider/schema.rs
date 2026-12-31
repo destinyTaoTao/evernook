@@ -42,6 +42,34 @@ pub fn drafts(task: &str) -> Option<Value> {
     }))
 }
 
+/// JSON Schema for the optional dream contradiction-reflection pass.
+pub fn reflection() -> Value {
+    json!({
+        "type":"object",
+        "properties":{"contradictions":{"type":"array","maxItems":8,"items":{
+            "type":"object",
+            "properties":{
+                "target_id":{"type":"string","minLength":1},
+                "other_id":{"type":"string","minLength":1},
+                "text":{"type":"string","minLength":1},
+                "sources":{"type":"array","minItems":2,"maxItems":12,"items":{
+                    "type":"object",
+                    "properties":{
+                        "id":{"type":"string","minLength":1},
+                        "quote":{"type":"string","minLength":1}
+                    },
+                    "required":["id","quote"],
+                    "additionalProperties":false
+                }}
+            },
+            "required":["target_id","other_id","text","sources"],
+            "additionalProperties":false
+        }}},
+        "required":["contradictions"],
+        "additionalProperties":false
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

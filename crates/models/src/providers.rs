@@ -1,6 +1,6 @@
 //! A file can describe several routes. Selecting a remote route also requires
 //! an independent grant for that specific task.
-use crate::{provider::Protocol, schedule};
+use crate::{prompt::PromptProfile, provider::Protocol, schedule};
 use evernook_storage::{
     Ledger, Result, bounded_text, credential_signal, id, verify_private_file, write_private,
 };
@@ -143,6 +143,13 @@ pub(crate) struct Provider {
     /// Ollama only: context window passed as `options.num_ctx`.
     #[serde(default)]
     pub num_ctx: Option<u32>,
+    /// Chat prompt profile: `"standard"` (default) or `"compact"` (3B-8B local).
+    #[serde(default)]
+    pub prompt_profile: Option<PromptProfile>,
+    /// Dream only: opt-in reflection pass surfacing fact contradictions as
+    /// pending `dispute` proposals citing both sides' evidence.
+    #[serde(default)]
+    pub reflect: bool,
 }
 
 const REMOTE_TIMEOUT: f64 = 12.;
@@ -183,10 +190,19 @@ impl Provider {
     pub fn temperature(&self) -> Value {
         self.temperature.map_or(Value::from(0), Value::from)
     }
+    pub fn prompt_profile(&self) -> PromptProfile {
+        self.prompt_profile.unwrap_or_default()
+    }
 
     fn validate_for(&self, task: &str) -> Result<()> {
         if !self.protocol().supports(task) {
             return Err("provider_protocol_unsupported".into());
+        }
+        if !matches!(task, "micro" | "dream") && self.prompt_profile.is_some() {
+            return Err(INVALID.into());
+        }
+        if task != "dream" && self.reflect {
+            return Err(INVALID.into());
         }
         self.validate()
     }
@@ -328,11 +344,15 @@ impl Router {
             let mut tiers = serde_json::Map::new();
             for (tier, privacy) in [("normal", 0), ("private", 1)] {
                 if let Some(p) = self.selected(task, privacy, false) {
-                    tiers.insert(
-                        tier.into(),
-                        serde_json::json!({"route":if p.remote {"remote"} else {"local"},
-                            "protocol":p.protocol().name(),"model":p.model}),
-                    );
+                    let mut entry = serde_json::json!({"route":if p.remote {"remote"} else {"local"},
+                        "protocol":p.protocol().name(),"model":p.model});
+                    if p.prompt_profile() != PromptProfile::Standard {
+                        entry["prompt_profile"] = serde_json::json!(p.prompt_profile().name());
+                    }
+                    if p.reflect {
+                        entry["reflect"] = serde_json::json!(true);
+                    }
+                    tiers.insert(tier.into(), entry);
                 }
             }
             if !tiers.is_empty() {
@@ -416,6 +436,10 @@ struct Route {
     keep_alive: Option<KeepAlive>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     num_ctx: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt_profile: Option<PromptProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reflect: Option<bool>,
 }
 
 /// Per-task override in `routes`. A remote override needs its own consent;
@@ -454,6 +478,10 @@ struct TaskRoute {
     keep_alive: Option<KeepAlive>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     num_ctx: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt_profile: Option<PromptProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reflect: Option<bool>,
     #[serde(default)]
     consent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -475,6 +503,8 @@ struct EndpointSpec<'a> {
     retries: Option<u8>,
     keep_alive: Option<KeepAlive>,
     num_ctx: Option<u32>,
+    prompt_profile: Option<PromptProfile>,
+    reflect: Option<bool>,
     remote: bool,
 }
 
@@ -501,13 +531,15 @@ fn endpoint(spec: EndpointSpec<'_>, task: &str) -> Result<Provider> {
         retries: spec.retries,
         keep_alive: spec.keep_alive,
         num_ctx: spec.num_ctx,
+        prompt_profile: spec.prompt_profile,
+        reflect: spec.reflect.unwrap_or(false),
     };
     provider.validate_for(task)?;
     Ok(provider)
 }
 
 impl Route {
-    fn provider(&self, task: &str) -> Result<Provider> {
+    fn provider(&self, task: &str, shared: bool) -> Result<Provider> {
         endpoint(
             EndpointSpec {
                 base_url: &self.base_url,
@@ -524,6 +556,12 @@ impl Route {
                 retries: self.retries,
                 keep_alive: self.keep_alive.clone(),
                 num_ctx: self.num_ctx,
+                prompt_profile: self.prompt_profile,
+                reflect: if shared && task != "dream" {
+                    None
+                } else {
+                    self.reflect
+                },
                 remote: false,
             },
             task,
@@ -607,6 +645,10 @@ pub(crate) struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     num_ctx: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt_profile: Option<PromptProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reflect: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     local: Option<Route>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     routes: BTreeMap<String, TaskRoute>,
@@ -634,6 +676,8 @@ impl Settings {
             retries: None,
             keep_alive: None,
             num_ctx: None,
+            prompt_profile: None,
+            reflect: None,
             local: None,
             routes: BTreeMap::new(),
         }
@@ -661,7 +705,7 @@ impl Settings {
             return Err(INVALID.into());
         }
         if let Some(local) = &settings.local {
-            local.provider("micro")?;
+            local.provider("dream", true)?;
         }
         let mut router = Router::default();
         for (task, enabled) in [("micro", settings.micro), ("dream", settings.dream)] {
@@ -687,6 +731,8 @@ impl Settings {
                     retries: settings.retries,
                     keep_alive: settings.keep_alive.clone(),
                     num_ctx: settings.num_ctx,
+                    prompt_profile: settings.prompt_profile,
+                    reflect: (task == "dream").then_some(settings.reflect).flatten(),
                     remote,
                 },
                 task,
@@ -694,7 +740,7 @@ impl Settings {
             let local = settings
                 .local
                 .as_ref()
-                .map(|route| route.provider(task))
+                .map(|route| route.provider(task, true))
                 .transpose()?;
             router.install(task, primary, local)?;
         }
@@ -722,16 +768,20 @@ impl Settings {
                     retries: route.retries,
                     keep_alive: route.keep_alive.clone(),
                     num_ctx: route.num_ctx,
+                    prompt_profile: route.prompt_profile,
+                    reflect: route.reflect,
                     remote: task_remote,
                 },
                 task,
             )?;
-            let fallback = route.local.as_ref().or_else(|| {
-                (task_remote && matches!(task.as_str(), "micro" | "dream"))
-                    .then_some(settings.local.as_ref())
-                    .flatten()
-            });
-            let local = fallback.map(|r| r.provider(task)).transpose()?;
+            let (fallback, shared) = match route.local.as_ref() {
+                Some(local) => (Some(local), false),
+                None if task_remote && matches!(task.as_str(), "micro" | "dream") => {
+                    (settings.local.as_ref(), true)
+                }
+                None => (None, false),
+            };
+            let local = fallback.map(|r| r.provider(task, shared)).transpose()?;
             router.install(task, primary, local)?;
             route.consent = task_remote;
         }

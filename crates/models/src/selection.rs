@@ -5,7 +5,10 @@ use crate::dispatch::now;
 use crate::{
     SOURCE_WINDOW,
     clues::{FactClues, code_subject, complete_words},
-    jobs::Job,
+    jobs::{
+        Job,
+        reconcile::{self, SemanticHit},
+    },
     page::{Page, Source, preview},
     providers::Provider,
 };
@@ -52,7 +55,7 @@ fn source(row: &rusqlite::Row<'_>) -> rusqlite::Result<Source> {
 }
 
 impl Job {
-    fn sources(&self, db: &Connection, privacy: i64) -> Result<Vec<Source>> {
+    pub(crate) fn sources(&self, db: &Connection, privacy: i64) -> Result<Vec<Source>> {
         if self.daily() {
             let since = DateTime::parse_from_rfc3339(&self.cutoff)
                 .ok()
@@ -102,7 +105,7 @@ impl Job {
         provider: &Provider,
         ids: &HashSet<String>,
         at: &str,
-        expand: bool,
+        semantic: Option<&[SemanticHit]>,
     ) -> Result<Option<Page>> {
         let mut page = Page::default();
         let mut batch = self.sources(db, privacy)?;
@@ -157,7 +160,9 @@ impl Job {
         }
         page.fit_budget(&self.kind, privacy, provider, anchors);
         linked.retain(|id, _| page.context_ids().any(|kept| kept == id));
-        if expand && recent.len() == HEADS {
+        if let Some(semantic) = semantic
+            && recent.len() == HEADS
+        {
             supplement(
                 db,
                 &mut page,
@@ -166,6 +171,7 @@ impl Job {
                 provider,
                 at,
                 &self.kind,
+                semantic,
             )?;
         }
         if !self.daily() {
@@ -428,6 +434,7 @@ fn related(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn supplement(
     db: &Connection,
     page: &mut Page,
@@ -436,9 +443,29 @@ fn supplement(
     provider: &Provider,
     at: &str,
     task: &str,
+    semantic: &[SemanticHit],
 ) -> Result<()> {
     let privacy = page.sources.first().ok_or(INVALID)?.privacy;
-    let (matched, related) = related(db, page, boundary, provider.remote, at, privacy)?;
+    let (mut matched, lexical) = related(db, page, boundary, provider.remote, at, privacy)?;
+    let (entity_matched, entity_rows) =
+        reconcile::entity_related(db, page, boundary, provider.remote, at, privacy)?;
+    matched.extend(entity_matched);
+    let semantic_rows = reconcile::semantic_related(db, semantic, boundary, at, privacy)?;
+
+    let mut seen: HashSet<String> = page
+        .facts
+        .iter()
+        .filter_map(|f| f["id"].as_str().map(str::to_owned))
+        .collect();
+    let mut candidates = Vec::new();
+    for row in lexical.into_iter().chain(entity_rows).chain(semantic_rows) {
+        if let Some(id) = row["id"].as_str()
+            && seen.insert(id.to_owned())
+        {
+            candidates.push(row);
+        }
+    }
+
     let mut replaceable: Vec<_> = page
         .facts
         .iter()
@@ -448,7 +475,7 @@ fn supplement(
         .map(str::to_string)
         .collect();
     let mut added = 0;
-    for row in related {
+    for row in candidates {
         let evicted = if page.facts.len() == HEADS {
             let Some(key) = replaceable.last() else {
                 break;
@@ -492,10 +519,20 @@ fn supplement(
     Ok(())
 }
 
+pub(crate) fn snapshot_deadline(
+    db: &Connection,
+    at: &str,
+    until: &str,
+    privacy: i64,
+    history: bool,
+) -> Result<String> {
+    deadline(db, at, until, privacy, history)
+}
+
 fn deadline(db: &Connection, at: &str, until: &str, privacy: i64, history: bool) -> Result<String> {
     // Time can change the visible version without any WAL write. Include
     // future decisions after a clock rollback, including private successors.
-    let edges = db.query_row(
+    let mut stmt = db.prepare_cached(
         "SELECT min(m.valid) FILTER(WHERE m.valid>?1),
         min(m.expires) FILTER(WHERE m.expires>?1),
         min(m.decided) FILTER(WHERE m.kind='fact' AND m.decided>?1),
@@ -503,9 +540,15 @@ fn deadline(db: &Connection, at: &str, until: &str, privacy: i64, history: bool)
         FROM memories m WHERE (m.state='active' OR (?2 AND m.kind='user' AND m.state='pending' AND m.base IS NOT NULL))
         AND (m.privacy<=?3 OR (m.kind='fact' AND EXISTS (
         SELECT 1 FROM memories p WHERE p.kind='fact' AND p.slot=m.slot AND p.state='active' AND p.privacy=0)))",
-        params![at, history, privacy],
-        |r| Ok([r.get::<_, Option<String>>(0)?, r.get(1)?, r.get(2)?, r.get(3)?]),
     )?;
+    let edges = stmt.query_row(params![at, history, privacy], |r| {
+        Ok([
+            r.get::<_, Option<String>>(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+        ])
+    })?;
     Ok(edges
         .into_iter()
         .flatten()
@@ -527,6 +570,7 @@ impl Job {
         privacy: i64,
         provider: &Provider,
         ids: &HashSet<String>,
+        semantic: &[SemanticHit],
     ) -> Result<Prepared> {
         for optimistic in [true, false] {
             let select = |db: &Connection| -> Result<_> {
@@ -541,7 +585,15 @@ impl Job {
                 // Sample after the first read establishes the WAL snapshot.
                 let at = now();
                 let until = held.flatten().filter(|end| *end > at).ok_or(EXPIRED)?;
-                let Some(page) = self.select(db, privacy, provider, ids, &at, optimistic)? else {
+                let Some(page) = self.select(
+                    db,
+                    privacy,
+                    provider,
+                    ids,
+                    &at,
+                    optimistic.then_some(semantic),
+                )?
+                else {
                     return Ok(None);
                 };
                 let end = if page.context_ids().next().is_some() {
