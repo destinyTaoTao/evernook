@@ -32,6 +32,17 @@ fn latest(db: &Connection, tier: i64) -> Result<i64> {
     )?)
 }
 
+fn pruned_floor(db: &Connection, tier: i64) -> Result<i64> {
+    if !db.table_exists(None, "catalog_prune_floor")? {
+        return Ok(0);
+    }
+    Ok(db
+        .prepare_cached(
+            "SELECT coalesce((SELECT floor FROM catalog_prune_floor WHERE ceiling=?1), 0)",
+        )?
+        .query_row([tier], |r| r.get(0))?)
+}
+
 fn boundary(scope: &Scope<'_>, key: &[u8]) -> Result<String> {
     let mut edge = String::new();
     let db = scope.db;
@@ -121,6 +132,7 @@ pub(crate) fn query(db: &Connection, tier: i64, data: &Value) -> Result<Value> {
     let clock = boundary(&scope, &key)?;
     let mut previous = clock.as_str();
     let mut seq = 0;
+    let floor = pruned_floor(db, tier)?;
     if !data["cursor"].is_null() {
         let cursor = data["cursor"].as_str().ok_or("invalid_cursor")?;
         let parts = re!(r"^[01]\.(0|[1-9][0-9]{0,18})\.([0-9a-f]{32})\.[0-9a-f]{32}$")
@@ -129,9 +141,14 @@ pub(crate) fn query(db: &Connection, tier: i64, data: &Value) -> Result<Value> {
         seq = parts[1].parse::<i64>().map_err(|_| "invalid_cursor")?;
         previous = parts.get(2).unwrap().as_str();
         let expected = token(&key, tier, seq, previous);
-        if !bool::from(expected.as_bytes().ct_eq(cursor.as_bytes())) || seq > latest(db, tier)? {
+        if !bool::from(expected.as_bytes().ct_eq(cursor.as_bytes()))
+            || seq > latest(db, tier)?
+            || seq < floor
+        {
             return Err("invalid_cursor".into());
         }
+    } else if floor > 0 {
+        return Err("invalid_cursor".into());
     }
     let mut stmt = db.prepare(
         "SELECT seq,resource,operation,id FROM catalog_changes
@@ -159,4 +176,69 @@ pub(crate) fn query(db: &Connection, tier: i64, data: &Value) -> Result<Value> {
         json!({"items":result,"next_cursor":token(&key,tier,seq,&clock),"has_more":more,
         "refresh_memories":!result.is_empty() || previous!=clock}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evernook_storage::{Ledger, capture_local, id};
+
+    #[test]
+    fn pruned_floor_rejects_stale_cursors_while_allowing_exact_boundary() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ledger = Ledger::create(dir.path().join("book"))?;
+        let mut cursors = Vec::new();
+        for i in 0..5 {
+            ledger.write(|db| {
+                capture_local(
+                    db,
+                    "@notes",
+                    &json!({"session": "prune", "source": id(), "role": "user", "text": format!("条目 {i}")}),
+                )?;
+                Ok(())
+            })?;
+            cursors.push(ledger.read(|db| checkpoint(db, 0))?);
+        }
+
+        // Simulate `prune_catalog_changes(keep_last=2)` keeping seq 4..=5 and recording floor=3.
+        ledger.write(|db| {
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS catalog_prune_floor(
+                    ceiling INTEGER PRIMARY KEY,
+                    floor INTEGER NOT NULL
+                 );
+                 DELETE FROM catalog_changes WHERE ceiling=0 AND seq<=3;
+                 INSERT OR REPLACE INTO catalog_prune_floor(ceiling, floor) VALUES (0, 3);",
+            )?;
+            Ok(())
+        })?;
+
+        ledger.read(|db| {
+            // Cursors before the pruned floor (seq 1, 2) and null cursor must fail with invalid_cursor.
+            for stale in [&cursors[0], &cursors[1]] {
+                let err =
+                    query(db, 0, &json!({"resource": "changes", "cursor": stale})).unwrap_err();
+                assert_eq!(err.0, "invalid_cursor");
+            }
+            let err_null = query(db, 0, &json!({"resource": "changes"})).unwrap_err();
+            assert_eq!(err_null.0, "invalid_cursor");
+
+            // Exact boundary cursor (seq == floor == 3) still succeeds and replays seq 4, 5.
+            let boundary = query(
+                db,
+                0,
+                &json!({"resource": "changes", "cursor": &cursors[2]}),
+            )?;
+            assert_eq!(boundary["items"].as_array().unwrap().len(), 2);
+
+            // Post-floor cursor (seq == 4) succeeds and replays seq 5.
+            let post = query(
+                db,
+                0,
+                &json!({"resource": "changes", "cursor": &cursors[3]}),
+            )?;
+            assert_eq!(post["items"].as_array().unwrap().len(), 1);
+            Ok(())
+        })
+    }
 }

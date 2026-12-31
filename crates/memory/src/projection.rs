@@ -277,8 +277,26 @@ impl ReadCache {
             && entry.next_time_boundary == key.next_time_boundary
     }
 
+    fn sweep_stale_for_ledger(&mut self, key: &SnapshotKey) {
+        self.entries.retain(|k, entry| {
+            if k.identity != key.identity {
+                return true;
+            }
+            if k.generation != key.generation {
+                return false;
+            }
+            if k.tier == key.tier {
+                return true;
+            }
+            entry.change_seq >= key.change_seq
+                && entry.fact_block_seq >= key.fact_block_seq
+                && entry.memory_block_seq >= key.memory_block_seq
+        });
+    }
+
     fn slot_mut(&mut self, key: &SnapshotKey) -> Option<&mut CachedProjection> {
         let stamp = self.next_tick();
+        self.sweep_stale_for_ledger(key);
         let outer = LedgerTierKey {
             identity: key.identity.clone(),
             generation: key.generation.clone(),
@@ -333,6 +351,16 @@ impl ReadCache {
 }
 
 static READ_CACHE: LazyLock<Mutex<ReadCache>> = LazyLock::new(Mutex::default);
+
+/// Evict all cached projection entries (across every privacy tier and
+/// generation) for `identity` from the process-global read cache. Call after
+/// purge or maintenance so withdrawn/purged plaintext does not linger in RAM.
+pub fn invalidate_read_cache(identity: &str) {
+    let mut cache = READ_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.entries.retain(|k, _| k.identity != identity);
+}
 
 #[cfg(test)]
 pub(crate) static RECENT_COMPUTES: std::sync::atomic::AtomicUsize =
@@ -742,6 +770,63 @@ mod tests {
             assert_eq!(post["user"].len(), 1);
             Ok(())
         })
+    }
+
+    #[test]
+    fn read_cache_evicts_other_tiers_on_advance_and_on_explicit_invalidate() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ledger = Ledger::create(dir.path().join("book"))?;
+        add_memory(&ledger, "soul", "tone", "温和简洁", json!({}))?;
+        let identity: String =
+            ledger.read(|db| Ok(db.query_row("SELECT identity FROM ledger", [], |r| r.get(0))?))?;
+        let t = now();
+
+        // Populate tier=1 (Private) cache slot.
+        ledger.read(|db| {
+            let _ = search::recent(&Scope::new(db, &t, 1, None))?;
+            Ok(())
+        })?;
+        {
+            let cache = READ_CACHE.lock().unwrap();
+            assert!(
+                cache
+                    .entries
+                    .keys()
+                    .any(|k| k.identity == identity && k.tier == 1)
+            );
+        }
+
+        // A Normal write advances change_seq; a subsequent Normal (tier=0) read
+        // sweeps the now-stale tier=1 entry out of RAM automatically.
+        add_memory(&ledger, "user", "fmt", "要点列表", json!({}))?;
+        let t2 = now();
+        ledger.read(|db| {
+            let _ = search::recent(&Scope::new(db, &t2, 0, None))?;
+            Ok(())
+        })?;
+        {
+            let cache = READ_CACHE.lock().unwrap();
+            assert!(
+                !cache
+                    .entries
+                    .keys()
+                    .any(|k| k.identity == identity && k.tier == 1)
+            );
+            assert!(
+                cache
+                    .entries
+                    .keys()
+                    .any(|k| k.identity == identity && k.tier == 0)
+            );
+        }
+
+        // Explicit invalidate_read_cache clears all remaining entries for this ledger.
+        invalidate_read_cache(&identity);
+        {
+            let cache = READ_CACHE.lock().unwrap();
+            assert!(!cache.entries.keys().any(|k| k.identity == identity));
+        }
+        Ok(())
     }
 
     #[test]

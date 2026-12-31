@@ -22,30 +22,52 @@ struct EntityRow {
     privacy: i64,
 }
 
-fn find_entities(
+fn egress_text(egress: bool, text: &str) -> Option<String> {
+    if egress {
+        redact_for_egress(text).ok()
+    } else {
+        Some(text.to_owned())
+    }
+}
+
+fn find_entity_by_id(
     db: &Connection,
     tier: i64,
-    id: Option<&str>,
-    name: Option<&str>,
+    eid: &str,
     kind: Option<&str>,
 ) -> Result<Vec<EntityRow>> {
-    let mut rows = Vec::new();
-    if let Some(eid) = id {
-        let mut stmt = db.prepare_cached(
-            "SELECT id,canonical,kind,privacy FROM entities
-             WHERE id=?1 AND privacy<=?2 AND (?3 IS NULL OR kind=?3)",
-        )?;
-        for r in stmt.query_map(params![eid, tier, kind], |row| {
+    let mut stmt = db.prepare_cached(
+        "SELECT id,canonical,kind,privacy FROM entities
+         WHERE id=?1 AND privacy<=?2 AND (?3 IS NULL OR kind=?3)",
+    )?;
+    let rows = stmt
+        .query_map(params![eid, tier, kind], |row| {
             Ok(EntityRow {
                 id: row.get(0)?,
                 canonical: row.get(1)?,
                 kind: row.get(2)?,
                 privacy: row.get(3)?,
             })
-        })? {
-            rows.push(r?);
-        }
-        return Ok(rows);
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Resolve entities by `id` or `name` while verifying that any alias-only match
+/// is backed by at least one visible memory satisfying `alias_memory_visible`.
+fn find_entities_checked<F>(
+    db: &Connection,
+    tier: i64,
+    id: Option<&str>,
+    name: Option<&str>,
+    kind: Option<&str>,
+    mut alias_memory_visible: F,
+) -> Result<Vec<EntityRow>>
+where
+    F: FnMut(&str) -> Result<bool>,
+{
+    if let Some(eid) = id {
+        return find_entity_by_id(db, tier, eid, kind);
     }
     let Some(name) = name else {
         return Err("invalid_arguments".into());
@@ -54,24 +76,67 @@ fn find_entities(
     if norm.is_empty() {
         return Ok(Vec::new());
     }
-    let mut stmt = db.prepare_cached(
-        "SELECT DISTINCT e.id,e.canonical,e.kind,e.privacy FROM entities e
-         WHERE e.privacy<=?1 AND (?2 IS NULL OR e.kind=?2)
-           AND (e.canonical=?3 OR EXISTS (
-               SELECT 1 FROM entity_aliases a
-               WHERE a.entity=e.id AND (a.alias=?3 OR a.alias=?4)))
-         ORDER BY e.privacy ASC,e.kind ASC,e.id ASC LIMIT 16",
-    )?;
-    for r in stmt.query_map(params![tier, kind, &norm, name.trim()], |row| {
-        Ok(EntityRow {
-            id: row.get(0)?,
-            canonical: row.get(1)?,
-            kind: row.get(2)?,
-            privacy: row.get(3)?,
-        })
-    })? {
-        rows.push(r?);
+
+    let mut rows: Vec<EntityRow> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT id,canonical,kind,privacy FROM entities
+             WHERE privacy<=?1 AND (?2 IS NULL OR kind=?2) AND canonical=?3
+             ORDER BY privacy ASC,kind ASC,id ASC LIMIT 16",
+        )?;
+        stmt.query_map(params![tier, kind, &norm], |row| {
+            Ok(EntityRow {
+                id: row.get(0)?,
+                canonical: row.get(1)?,
+                kind: row.get(2)?,
+                privacy: row.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    if rows.len() < 16 {
+        let mut seen: HashSet<String> = rows.iter().map(|e| e.id.clone()).collect();
+        let alias_candidates: Vec<(EntityRow, String)> = {
+            let mut stmt = db.prepare_cached(
+                "SELECT e.id,e.canonical,e.kind,e.privacy,a.memory
+                 FROM entity_aliases a
+                 JOIN entities e ON e.id=a.entity
+                 WHERE e.privacy<=?1 AND (?2 IS NULL OR e.kind=?2)
+                   AND e.canonical<>?3 AND (a.alias=?3 OR a.alias=?4)
+                 ORDER BY e.privacy ASC,e.kind ASC,e.id ASC",
+            )?;
+            stmt.query_map(params![tier, kind, &norm, name.trim()], |row| {
+                Ok((
+                    EntityRow {
+                        id: row.get(0)?,
+                        canonical: row.get(1)?,
+                        kind: row.get(2)?,
+                        privacy: row.get(3)?,
+                    },
+                    row.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (ent, mem_id) in alias_candidates {
+            if rows.len() >= 16 {
+                break;
+            }
+            if seen.contains(&ent.id) {
+                continue;
+            }
+            if alias_memory_visible(&mem_id)? && seen.insert(ent.id.clone()) {
+                rows.push(ent);
+            }
+        }
+        rows.sort_by(|a, b| {
+            a.privacy
+                .cmp(&b.privacy)
+                .then_with(|| a.kind.cmp(&b.kind))
+                .then_with(|| a.id.cmp(&b.id))
+        });
     }
+
     Ok(rows)
 }
 
@@ -183,8 +248,20 @@ pub(crate) fn read_entity_in(db: &Connection, token: &str, data: &Value) -> Resu
     let access = Access::read(db, token, data, 8192)?;
     let at = now();
     let scope = Scope::new(db, &at, access.tier, lookup.exclude);
-    let matches = find_entities(db, access.tier, lookup.id, lookup.name, lookup.kind)?;
     let mut cache: HashMap<String, Option<Record>> = HashMap::new();
+    let matches = find_entities_checked(
+        db,
+        access.tier,
+        lookup.id,
+        lookup.name,
+        lookup.kind,
+        |mem_id| {
+            let Some(row) = verify_current_record(&scope, mem_id, &mut cache)? else {
+                return Ok(false);
+            };
+            Ok(!access.egress || redact_for_egress(&row.body).is_ok())
+        },
+    )?;
     let mut packet = Packet::new(json!({"entities": [], "truncated": false}), &["entities"]);
 
     for ent in matches {
@@ -206,14 +283,9 @@ pub(crate) fn read_entity_in(db: &Connection, token: &str, data: &Value) -> Resu
             let Some(row) = verify_current_record(&scope, &mem_id, &mut cache)? else {
                 continue;
             };
-            let text = if access.egress {
-                let Ok(redacted) = redact_for_egress(&row.body) else {
-                    packet.set_truncated(true);
-                    continue;
-                };
-                redacted
-            } else {
-                row.body.clone()
+            let Some(text) = egress_text(access.egress, &row.body) else {
+                packet.set_truncated(true);
+                continue;
             };
             let mut item = json!({
                 "memory_id": row.id,
@@ -256,16 +328,16 @@ pub(crate) fn read_entity_in(db: &Connection, token: &str, data: &Value) -> Resu
         let mut peer_ids = HashSet::new();
         let mut live_edges = Vec::new();
         for edge in raw_edges {
-            if verify_current_record(&scope, &edge.memory, &mut cache)?.is_none() {
+            let Some(row) = verify_current_record(&scope, &edge.memory, &mut cache)? else {
+                continue;
+            };
+            if access.egress && redact_for_egress(&row.body).is_err() {
+                packet.set_truncated(true);
                 continue;
             }
             peer_ids.insert(edge.src.clone());
             peer_ids.insert(edge.dst.clone());
             live_edges.push(edge);
-        }
-        if mentions.is_empty() && live_edges.is_empty() {
-            // Fully retracted, hidden, expired, or unauthorized: omit completely.
-            continue;
         }
         let peer_vec: Vec<String> = peer_ids.into_iter().collect();
         let labels = entity_label_map(db, &peer_vec, access.tier)?;
@@ -275,20 +347,18 @@ pub(crate) fn read_entity_in(db: &Connection, token: &str, data: &Value) -> Resu
             else {
                 continue;
             };
-            let src_name = if access.egress {
-                redact_for_egress(&src_ent.canonical).unwrap_or_default()
-            } else {
-                src_ent.canonical.clone()
-            };
-            let dst_name = if access.egress {
-                redact_for_egress(&dst_ent.canonical).unwrap_or_default()
-            } else {
-                dst_ent.canonical.clone()
+            let (Some(src_name), Some(dst_name), Some(predicate)) = (
+                egress_text(access.egress, &src_ent.canonical),
+                egress_text(access.egress, &dst_ent.canonical),
+                egress_text(access.egress, &edge.predicate),
+            ) else {
+                packet.set_truncated(true);
+                continue;
             };
             edges_json.push(json!({
                 "src": edge.src,
                 "src_name": src_name,
-                "predicate": edge.predicate,
+                "predicate": predicate,
                 "dst": edge.dst,
                 "dst_name": dst_name,
                 "memory_id": edge.memory,
@@ -297,8 +367,12 @@ pub(crate) fn read_entity_in(db: &Connection, token: &str, data: &Value) -> Resu
                 "known_at": edge.known_at,
             }));
         }
+        if mentions.is_empty() && edges_json.is_empty() {
+            // Fully retracted, hidden, expired, egress-blocked, or unauthorized: omit completely.
+            continue;
+        }
 
-        // 3. Collect aliases backed by currently visible memories.
+        // 3. Collect aliases backed by currently visible, egress-safe memories.
         let raw_aliases: Vec<(String, String)> = {
             let mut stmt = db.prepare_cached(
                 "SELECT alias,memory FROM entity_aliases WHERE entity=?1 ORDER BY alias ASC",
@@ -309,30 +383,23 @@ pub(crate) fn read_entity_in(db: &Connection, token: &str, data: &Value) -> Resu
         let mut aliases = Vec::new();
         let mut alias_seen = HashSet::new();
         for (alias, mem_id) in raw_aliases {
-            if verify_current_record(&scope, &mem_id, &mut cache)?.is_none() {
+            let Some(row) = verify_current_record(&scope, &mem_id, &mut cache)? else {
+                continue;
+            };
+            if access.egress && redact_for_egress(&row.body).is_err() {
                 continue;
             }
-            let safe_alias = if access.egress {
-                let Ok(redacted) = redact_for_egress(&alias) else {
-                    continue;
-                };
-                redacted
-            } else {
-                alias
+            let Some(safe_alias) = egress_text(access.egress, &alias) else {
+                continue;
             };
             if alias_seen.insert(safe_alias.clone()) {
                 aliases.push(safe_alias);
             }
         }
 
-        let canonical = if access.egress {
-            let Ok(redacted) = redact_for_egress(&ent.canonical) else {
-                packet.set_truncated(true);
-                continue;
-            };
-            redacted
-        } else {
-            ent.canonical.clone()
+        let Some(canonical) = egress_text(access.egress, &ent.canonical) else {
+            packet.set_truncated(true);
+            continue;
         };
         let card = json!({
             "id": ent.id,
@@ -380,8 +447,26 @@ pub(crate) fn entity_timeline_in(db: &Connection, token: &str, data: &Value) -> 
         .transpose()?
         .unwrap_or_else(|| valid_at.clone());
 
-    let scope = Scope::new(db, &valid_at, access.tier, lookup.exclude);
-    let matches = find_entities(db, access.tier, lookup.id, lookup.name, lookup.kind)?;
+    let scope = Scope::new_as_of(db, &known_at, &valid_at, access.tier, lookup.exclude);
+    let matches = find_entities_checked(
+        db,
+        access.tier,
+        lookup.id,
+        lookup.name,
+        lookup.kind,
+        |mem_id| {
+            let Some(row) = scope.readable(mem_id)? else {
+                return Ok(false);
+            };
+            if row.decided.as_deref().unwrap_or(&row.known) > known_at.as_str() {
+                return Ok(false);
+            }
+            if !include_historical && scope.classify(&row)? != "current" {
+                return Ok(false);
+            }
+            Ok(!access.egress || redact_for_egress(&row.body).is_ok())
+        },
+    )?;
     if matches.is_empty() {
         return Ok(json!({
             "entities": [],
@@ -391,27 +476,71 @@ pub(crate) fn entity_timeline_in(db: &Connection, token: &str, data: &Value) -> 
         }));
     }
 
-    let entity_ids: Vec<String> = matches.iter().map(|e| e.id.clone()).collect();
+    let mut packet = Packet::new(
+        json!({"entities": [], "events": [], "edges": [], "truncated": false}),
+        &["entities", "events", "edges"],
+    );
+
+    // Filter out entities whose canonical name cannot cross egress before querying.
+    let mut safe_matches: Vec<(EntityRow, String)> = Vec::new();
+    for ent in matches {
+        let Some(canonical) = egress_text(access.egress, &ent.canonical) else {
+            packet.set_truncated(true);
+            continue;
+        };
+        safe_matches.push((ent, canonical));
+    }
+    if safe_matches.is_empty() {
+        return Ok(packet.into_value());
+    }
+
+    let entity_ids: Vec<String> = safe_matches.iter().map(|(e, _)| e.id.clone()).collect();
     let encoded_entities = serde_json::to_string(&entity_ids)?;
 
-    // Gather all distinct candidate memory IDs linked via mentions or edges.
-    let mem_ids: Vec<String> = {
+    // Gather candidate (memory, entity) pairs linked via mentions or edges.
+    let mention_links: Vec<(String, String)> = {
         let mut stmt = db.prepare_cached(
             "WITH target AS (SELECT value FROM json_each(?1))
-             SELECT DISTINCT id FROM (
-                 SELECT em.memory AS id FROM entity_mentions em WHERE em.entity IN target
-                 UNION
-                 SELECT ee.memory AS id FROM entity_edges ee
-                 WHERE ee.privacy<=?2 AND (ee.src IN target OR ee.dst IN target)
-             )",
+             SELECT DISTINCT em.memory, em.entity FROM entity_mentions em
+             WHERE em.entity IN target",
         )?;
-        stmt.query_map(params![encoded_entities, access.tier], |r| r.get(0))?
+        stmt.query_map([&encoded_entities], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
+    let raw_edges: Vec<RawEdgeRow> = {
+        let mut stmt = db.prepare_cached(
+            "WITH target AS (SELECT value FROM json_each(?1))
+             SELECT src,predicate,dst,memory,valid_from,invalid_at,known_at
+             FROM entity_edges
+             WHERE privacy<=?2 AND known_at<=?3 AND (src IN target OR dst IN target)
+             ORDER BY valid_from ASC,known_at ASC LIMIT 64",
+        )?;
+        stmt.query_map(params![&encoded_entities, access.tier, &known_at], |r| {
+            Ok(RawEdgeRow {
+                src: r.get(0)?,
+                predicate: r.get(1)?,
+                dst: r.get(2)?,
+                memory: r.get(3)?,
+                valid_from: r.get(4)?,
+                invalid_at: r.get(5)?,
+                known_at: r.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    let mut mem_id_set: HashSet<String> = HashSet::new();
+    let mut entities_by_mention: HashMap<String, Vec<String>> = HashMap::new();
+    for (mid, eid) in mention_links {
+        mem_id_set.insert(mid.clone());
+        entities_by_mention.entry(mid).or_default().push(eid);
+    }
+    for edge in &raw_edges {
+        mem_id_set.insert(edge.memory.clone());
+    }
 
     let mut readable_records: Vec<(Record, String)> = Vec::new();
-    let mut readable_ids: HashSet<String> = HashSet::new();
-    for mid in mem_ids {
+    for mid in mem_id_set {
         let Some(row) = scope.readable(&mid)? else {
             continue;
         };
@@ -422,17 +551,11 @@ pub(crate) fn entity_timeline_in(db: &Connection, token: &str, data: &Value) -> 
         if !include_historical && status != "current" {
             continue;
         }
-        readable_ids.insert(row.id.clone());
         readable_records.push((row, status));
     }
 
     if readable_records.is_empty() {
-        return Ok(json!({
-            "entities": [],
-            "events": [],
-            "edges": [],
-            "truncated": false
-        }));
+        return Ok(packet.into_value());
     }
 
     readable_records.sort_by(|(a, _), (b, _)| {
@@ -448,20 +571,97 @@ pub(crate) fn entity_timeline_in(db: &Connection, token: &str, data: &Value) -> 
         .collect();
     let refs_map = fetch_refs(db, &keys)?;
 
-    let mut packet = Packet::new(
-        json!({"entities": [], "events": [], "edges": [], "truncated": false}),
-        &["entities", "events", "edges"],
-    );
+    let mut surviving_events: Vec<(String, Value)> = Vec::new();
+    let mut egress_ok_ids: HashSet<String> = HashSet::new();
+    let mut current_ids: HashSet<String> = HashSet::new();
+    for (row, status) in readable_records {
+        let sources = refs_map.get(&row.id).cloned().unwrap_or_default();
+        let mut item = row.item_with_sources(sources);
+        item["topic"] = json!(row.topic);
+        item["status"] = json!(status);
+        item["current"] = json!(status == "current");
+        if access.egress && egress_item(&row.kind, &mut item).is_err() {
+            packet.set_truncated(true);
+            continue;
+        }
+        if status == "current" {
+            current_ids.insert(row.id.clone());
+        }
+        egress_ok_ids.insert(row.id.clone());
+        surviving_events.push((row.id, item));
+    }
 
-    for ent in &matches {
-        let canonical = if access.egress {
-            let Ok(redacted) = redact_for_egress(&ent.canonical) else {
-                continue;
-            };
-            redacted
-        } else {
-            ent.canonical.clone()
+    let mut peer_ids = HashSet::new();
+    let mut filtered_edges = Vec::new();
+    for edge in raw_edges {
+        if !egress_ok_ids.contains(&edge.memory) {
+            continue;
+        }
+        let active_now = current_ids.contains(&edge.memory)
+            && edge.valid_from.as_str() <= valid_at.as_str()
+            && edge
+                .invalid_at
+                .as_deref()
+                .is_none_or(|inv| inv > valid_at.as_str());
+        if !include_historical && !active_now {
+            continue;
+        }
+        peer_ids.insert(edge.src.clone());
+        peer_ids.insert(edge.dst.clone());
+        filtered_edges.push((edge, active_now));
+    }
+
+    let peer_vec: Vec<String> = peer_ids.into_iter().collect();
+    let labels = entity_label_map(db, &peer_vec, access.tier)?;
+    let mut surviving_edges: Vec<(String, String, Value)> = Vec::new();
+    for (edge, active_now) in filtered_edges {
+        let (Some(src_ent), Some(dst_ent)) = (labels.get(&edge.src), labels.get(&edge.dst)) else {
+            continue;
         };
+        let (Some(src_name), Some(dst_name), Some(predicate)) = (
+            egress_text(access.egress, &src_ent.canonical),
+            egress_text(access.egress, &dst_ent.canonical),
+            egress_text(access.egress, &edge.predicate),
+        ) else {
+            packet.set_truncated(true);
+            continue;
+        };
+        surviving_edges.push((
+            edge.src.clone(),
+            edge.dst.clone(),
+            json!({
+                "src": edge.src,
+                "src_name": src_name,
+                "predicate": predicate,
+                "dst": edge.dst,
+                "dst_name": dst_name,
+                "memory_id": edge.memory,
+                "valid_from": edge.valid_from,
+                "invalid_at": edge.invalid_at,
+                "known_at": edge.known_at,
+                "current": active_now,
+            }),
+        ));
+    }
+
+    // Only emit entities actually referenced by at least one surviving event or edge.
+    let mut active_entity_ids: HashSet<String> = HashSet::new();
+    for (mid, _) in &surviving_events {
+        if let Some(eids) = entities_by_mention.get(mid) {
+            for eid in eids {
+                active_entity_ids.insert(eid.clone());
+            }
+        }
+    }
+    for (src, dst, _) in &surviving_edges {
+        active_entity_ids.insert(src.clone());
+        active_entity_ids.insert(dst.clone());
+    }
+
+    for (ent, canonical) in safe_matches {
+        if !active_entity_ids.contains(&ent.id) {
+            continue;
+        }
         packet.add(
             "entities",
             json!({
@@ -476,94 +676,11 @@ pub(crate) fn entity_timeline_in(db: &Connection, token: &str, data: &Value) -> 
             1,
         );
     }
-
-    for (row, status) in readable_records {
-        let sources = refs_map.get(&row.id).cloned().unwrap_or_default();
-        let mut item = row.item_with_sources(sources);
-        item["topic"] = json!(row.topic);
-        item["status"] = json!(status);
-        item["current"] = json!(status == "current");
-        if access.egress && egress_item(&row.kind, &mut item).is_err() {
-            packet.set_truncated(true);
-            continue;
-        }
+    for (_, item) in surviving_events {
         packet.add("events", item, access.budget, access.budget, false, 1);
     }
-
-    let raw_edges: Vec<RawEdgeRow> = {
-        let mut stmt = db.prepare_cached(
-            "WITH target AS (SELECT value FROM json_each(?1))
-             SELECT src,predicate,dst,memory,valid_from,invalid_at,known_at
-             FROM entity_edges
-             WHERE privacy<=?2 AND known_at<=?3 AND (src IN target OR dst IN target)
-             ORDER BY valid_from ASC,known_at ASC LIMIT 64",
-        )?;
-        stmt.query_map(params![encoded_entities, access.tier, &known_at], |r| {
-            Ok(RawEdgeRow {
-                src: r.get(0)?,
-                predicate: r.get(1)?,
-                dst: r.get(2)?,
-                memory: r.get(3)?,
-                valid_from: r.get(4)?,
-                invalid_at: r.get(5)?,
-                known_at: r.get(6)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let mut peer_ids = HashSet::new();
-    let mut filtered_edges = Vec::new();
-    for edge in raw_edges {
-        if !readable_ids.contains(&edge.memory) {
-            continue;
-        }
-        let active_now = edge.valid_from.as_str() <= valid_at.as_str()
-            && edge
-                .invalid_at
-                .as_deref()
-                .is_none_or(|inv| inv > valid_at.as_str());
-        if !include_historical && !active_now {
-            continue;
-        }
-        peer_ids.insert(edge.src.clone());
-        peer_ids.insert(edge.dst.clone());
-        filtered_edges.push((edge, active_now));
-    }
-    let peer_vec: Vec<String> = peer_ids.into_iter().collect();
-    let labels = entity_label_map(db, &peer_vec, access.tier)?;
-    for (edge, active_now) in filtered_edges {
-        let (Some(src_ent), Some(dst_ent)) = (labels.get(&edge.src), labels.get(&edge.dst)) else {
-            continue;
-        };
-        let src_name = if access.egress {
-            redact_for_egress(&src_ent.canonical).unwrap_or_default()
-        } else {
-            src_ent.canonical.clone()
-        };
-        let dst_name = if access.egress {
-            redact_for_egress(&dst_ent.canonical).unwrap_or_default()
-        } else {
-            dst_ent.canonical.clone()
-        };
-        packet.add(
-            "edges",
-            json!({
-                "src": edge.src,
-                "src_name": src_name,
-                "predicate": edge.predicate,
-                "dst": edge.dst,
-                "dst_name": dst_name,
-                "memory_id": edge.memory,
-                "valid_from": edge.valid_from,
-                "invalid_at": edge.invalid_at,
-                "known_at": edge.known_at,
-                "current": active_now,
-            }),
-            access.budget,
-            access.budget,
-            false,
-            1,
-        );
+    for (_, _, edge_json) in surviving_edges {
+        packet.add("edges", edge_json, access.budget, access.budget, false, 1);
     }
 
     Ok(packet.into_value())
@@ -666,6 +783,17 @@ pub(crate) fn catalog_entities(scope: &Scope<'_>, data: &Value) -> Result<Value>
                 aliases.push(alias);
             }
         }
+        // Prevent alias oracle: if `search` was supplied, only admit this entity
+        // when `canonical` or at least one currently-visible alias matches `search`.
+        if let Some(needle) = &search {
+            let matches_canonical = ent.canonical.to_lowercase().contains(needle.as_str());
+            let matches_visible_alias = aliases
+                .iter()
+                .any(|a| normalize_text(a).contains(needle.as_str()));
+            if !matches_canonical && !matches_visible_alias {
+                continue;
+            }
+        }
         let weight = mentions + edges;
         visible.push(VisibleEntity {
             ent,
@@ -721,7 +849,7 @@ pub(crate) fn catalog_entities(scope: &Scope<'_>, data: &Value) -> Result<Value>
 /// Returns entity metadata, readable memories, bi-temporal edges, and chronological timeline.
 pub(crate) fn catalog_entity_detail(scope: &Scope<'_>, id: &str) -> Result<Value> {
     let db = scope.db;
-    let matches = find_entities(db, scope.ceiling, Some(id), None, None)?;
+    let matches = find_entity_by_id(db, scope.ceiling, id, None)?;
     let Some(ent) = matches.into_iter().next() else {
         return Err("item_unavailable".into());
     };
