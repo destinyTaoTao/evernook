@@ -73,6 +73,18 @@ pub fn schema_version(db: &Connection) -> Result<i64> {
 
 fn install_v1_extensions(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("extensions.sql"))?;
+    // If the floor table was lost, persist the recoverable boundary in the
+    // same transaction as its recreation. Preserve any recorded exact floor.
+    for ceiling in [0, 1] {
+        let floor = catalog_prune_floor(db, ceiling)?;
+        if floor > 0 {
+            db.execute(
+                "INSERT INTO catalog_prune_floor(ceiling,floor) VALUES (?1,?2)
+                 ON CONFLICT(ceiling) DO NOTHING",
+                params![ceiling, floor],
+            )?;
+        }
+    }
     if !db.table_exists(None, "action_facts")? {
         db.execute_batch(
             "CREATE TABLE action_facts(
@@ -288,18 +300,24 @@ pub(crate) fn ensure_current(db: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-/// Return the highest `catalog_changes.seq` pruned for `ceiling` (0 if none).
+/// Return the safe replay boundary for `ceiling` (0 if unpruned).
 /// Sync cursors with `seq < floor` have missed pruned events and must fail with
 /// `invalid_cursor` to trigger a full catalog resync.
 pub fn catalog_prune_floor(conn: &Connection, ceiling: i64) -> Result<i64> {
-    if !conn.table_exists(None, "catalog_prune_floor")? {
-        return Ok(0);
+    if conn.table_exists(None, "catalog_prune_floor")?
+        && let Some(floor) = conn
+            .prepare_cached("SELECT floor FROM catalog_prune_floor WHERE ceiling = ?1")?
+            .query_row([ceiling], |r| r.get(0))
+            .optional()?
+    {
+        return Ok(floor);
     }
-    let floor: Option<i64> = conn
-        .prepare_cached("SELECT floor FROM catalog_prune_floor WHERE ceiling = ?1")?
-        .query_row([ceiling], |r| r.get(0))
-        .optional()?;
-    Ok(floor.unwrap_or(0))
+    // Older repairs recreated an empty table. Each ceiling starts at 1 and
+    // pruning retains at least the newest row. With gaps, prefer a rescan to
+    // accepting a cursor that might have missed a removal.
+    Ok(conn
+        .prepare_cached("SELECT coalesce(min(seq), 1) - 1 FROM catalog_changes WHERE ceiling = ?1")?
+        .query_row([ceiling], |r| r.get(0))?)
 }
 
 /// Prune older rows from `catalog_changes` per privacy ceiling while always

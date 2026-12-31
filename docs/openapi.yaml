@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: EverNook Local Loopback API
-  version: "0.7.1"
+  version: "0.7.2"
   description: >
     Standardized loopback-only (127.0.0.1) REST v1 and MCP Streamable HTTP surface for EverNook.
     All endpoints enforce strict loopback Host/Origin checks (rejecting browser cross-origin and
@@ -136,7 +136,8 @@ paths:
       summary: Batch-fetch full visible memories (L2 drilldown) by ID
       description: >
         Dispatches to `read_items` (`egress=true` by default). Re-verifies visibility, privacy tier,
-        current-version status, and egress redaction for 1..=32 memory IDs on one read snapshot.
+        effective version, and egress redaction for 1..=32 memory IDs on one read snapshot.
+        Only facts use as_of. Other items and source permissions are checked at read time.
         Requires `recall` scope.
       requestBody:
         required: true
@@ -165,6 +166,10 @@ paths:
                   default: true
                 exclude_evidence:
                   type: [string, "null"]
+                as_of:
+                  type: [string, "null"]
+                  format: date-time
+                  description: Pass the as_of from recall to fetch historical facts. Omit or use null for current versions.
       responses:
         "200":
           description: Batch of authorized memory items and optional verbatim quotes
@@ -174,6 +179,10 @@ paths:
                 type: object
                 required: [items, truncated]
                 properties:
+                  as_of:
+                    type: string
+                    format: date-time
+                    description: Normalized UTC instant when a non-null as_of was supplied.
                   items:
                     type: array
                     items:

@@ -7,7 +7,7 @@ use crate::{
     redact_for_egress, source_span,
     visibility::Scope,
 };
-use evernook_storage::{Ledger, Result, identifier, now};
+use evernook_storage::{Ledger, Result, identifier, now, timestamp};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -228,14 +228,25 @@ pub(crate) fn evidence_payload(
 
 /// Batch drilldown operation (`read_items`) for progressive disclosure.
 /// Re-verifies credentials, privacy tier, source/dependency visibility, and
-/// current-version status on a single read snapshot.
+/// effective version on a single read snapshot. Only facts use `as_of`.
 pub(crate) fn read_items_in(db: &Connection, token: &str, data: &Value) -> Result<Value> {
     args::fields(
         data,
         &["ids"],
-        &["include_quotes", "budget", "egress", "exclude_evidence"],
+        &[
+            "include_quotes",
+            "budget",
+            "egress",
+            "exclude_evidence",
+            "as_of",
+        ],
     )?;
     let access = Access::read(db, token, data, 16384)?;
+    let as_of = match &data["as_of"] {
+        Value::Null => None,
+        Value::String(value) => Some(timestamp(value)?),
+        _ => return Err("invalid_timestamp".into()),
+    };
     let include_quotes = args::boolean(data, "include_quotes", false)?;
     let exclude = args::optional(data, "exclude_evidence")?;
     if let Some(id) = exclude {
@@ -257,12 +268,20 @@ pub(crate) fn read_items_in(db: &Connection, token: &str, data: &Value) -> Resul
 
     let at = now();
     let scope = Scope::new(db, &at, access.tier, exclude);
+    let historical = as_of
+        .as_deref()
+        .map(|valid| Scope::new_as_of(db, &at, valid, access.tier, exclude));
     let mut verified = Vec::new();
     for key in requested {
         let Some(row) = scope.readable(key)? else {
             continue;
         };
-        if row.state == "active" && scope.classify(&row)? == "current" {
+        // Summaries may depend on a fact. Keep those checks on today's versions.
+        let versions = historical
+            .as_ref()
+            .filter(|_| row.kind == "fact")
+            .unwrap_or(&scope);
+        if row.state == "active" && versions.classify(&row)? == "current" {
             verified.push(row);
         }
     }
@@ -275,7 +294,11 @@ pub(crate) fn read_items_in(db: &Connection, token: &str, data: &Value) -> Resul
         HashMap::new()
     };
 
-    let mut packet = Packet::new(json!({"items": [], "truncated": false}), &["items"]);
+    let mut header = json!({"items": [], "truncated": false});
+    if let Some(valid) = as_of {
+        header["as_of"] = Value::String(valid);
+    }
+    let mut packet = Packet::new(header, &["items"]);
     for row in verified {
         let sources = refs.get(&row.id).cloned().unwrap_or_default();
         let mut item = row.item_with_sources(sources);

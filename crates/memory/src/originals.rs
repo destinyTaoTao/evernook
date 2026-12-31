@@ -190,6 +190,39 @@ impl<'a> Originals<'a> {
         Ok(best.map(|span| Hit { source, span }))
     }
 
+    /// A small owner CLI budget may fit only one source. Prefer a real match
+    /// over its paraphrased summary or an earlier, unrelated citation.
+    pub fn first_topic_match(
+        &self,
+        scope: &Scope<'_>,
+        packet: &mut Packet,
+        visible_keys: &[&str],
+        expression: &str,
+        seen: &mut HashSet<String>,
+    ) -> Result<()> {
+        let exact = if self.codes.all.is_empty() {
+            ""
+        } else {
+            // A partial match must not displace the current version found by an old code.
+            "AND code_match(e.body)"
+        };
+        let sql = format!(
+            "SELECT e.id FROM original_search f JOIN evidence e ON e.rowid=f.rowid
+             WHERE original_search MATCH ?1 AND e.hidden=0 AND e.privacy<=?2
+               AND e.id IS NOT ?3 AND e.id IN (
+                   SELECT evidence FROM refs WHERE memory IN (SELECT value FROM json_each(?4))
+               )
+             {exact} ORDER BY f.rank,e.recorded DESC,e.id LIMIT 1"
+        );
+        let selected = serde_json::to_string(visible_keys)?;
+        let refs = crate::record::rows(
+            scope.db,
+            &sql,
+            (expression, scope.ceiling, scope.exclude, selected),
+        )?;
+        self.topic(scope, packet, &refs, seen)
+    }
+
     pub fn topic(
         &self,
         scope: &Scope<'_>,

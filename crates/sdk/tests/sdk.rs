@@ -161,6 +161,11 @@ fn loopback_rest_client_covers_all_typed_endpoints_and_keep_alive() -> Result<()
     let spec: Value = reader.openapi()?;
     assert_eq!(spec["openapi"], "3.1.0");
     assert!(spec["paths"]["/v1/items"]["post"].is_object());
+    assert!(
+        spec["paths"]["/v1/items"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+            ["properties"]["as_of"]
+            .is_object()
+    );
     assert!(spec["paths"]["/v1/entities/{entity}"]["get"].is_object());
     assert!(spec["paths"]["/v1/entities/{entity}/timeline"]["get"].is_object());
 
@@ -466,6 +471,29 @@ fn recall_as_of_roundtrips_through_embedded_and_rest_clients() -> Result<()> {
     let rest_hist = client.recall(&req)?;
     assert_eq!(rest_hist.as_of.as_deref(), Some(expected_ts.as_str()));
     assert!(rest_hist.memories.iter().any(|m| m["id"] == old_id));
+
+    let index = client.recall(&req.detail(DetailLevel::Index))?;
+    let item = &index.memories[0];
+    assert_eq!(item["id"], old_id);
+    let as_of = index.as_of.as_deref().unwrap();
+    let items =
+        ReadItemsRequest::new([item["id"].as_str().unwrap(), new_id.as_str()]).include_quotes(true);
+    for batch in [
+        engine.read_items_at(&reader_tok, &items, as_of)?,
+        client.read_items_at(&items, as_of)?,
+    ] {
+        assert!(!batch.truncated);
+        assert_eq!(batch.items.len(), 1);
+        assert_eq!(batch.items[0]["id"], old_id);
+        assert_eq!(batch.items[0]["quotes"][0]["text"], old_text);
+    }
+    for batch in [
+        engine.read_items(&reader_tok, &items)?,
+        client.read_items(&items)?,
+    ] {
+        assert_eq!(batch.items.len(), 1);
+        assert_eq!(batch.items[0]["id"], new_id);
+    }
 
     let current = client.recall(&RecallRequest::new("门禁编号"))?;
     assert_eq!(current.as_of, None);

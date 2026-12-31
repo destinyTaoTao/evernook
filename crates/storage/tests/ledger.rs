@@ -635,6 +635,18 @@ fn prune_catalog_changes_preserves_watermark_and_monotonic_cursors() -> Result<(
         11,
         "ceiling 1 prune floor must record highest deleted seq"
     );
+    // Reopening after losing only the floor table recovers both independent watermarks.
+    ledger.write(|db| Ok(db.execute_batch("DROP TABLE catalog_prune_floor")?))?;
+    let reopened = Ledger::open(&ledger.root)?;
+    reopened.read(|db| {
+        let mut rows =
+            db.prepare("SELECT ceiling,floor FROM catalog_prune_floor ORDER BY ceiling")?;
+        let floors = rows
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(floors, vec![(0, 6), (1, 11)]);
+        Ok(())
+    })?;
 
     // Even with keep_last <= 0, the latest watermark row per ceiling is NEVER removed.
     assert_eq!(ledger.prune_catalog_changes(0)?, 6);

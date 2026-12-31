@@ -90,6 +90,18 @@ impl EmbeddedEngine {
         Ok(serde_json::from_value(raw)?)
     }
 
+    /// Pass the RFC 3339 `as_of` returned by recall to read the same fact versions.
+    /// Permissions, sources and non-fact items are always checked at read time.
+    pub fn read_items_at(
+        &self,
+        token: &str,
+        req: &ReadItemsRequest,
+        as_of: &str,
+    ) -> Result<ReadItemsResponse> {
+        let raw = memory::read_items(&self.ledger, token, &req.at_args(as_of)?)?;
+        Ok(serde_json::from_value(raw)?)
+    }
+
     pub fn entity(&self, token: &str, query: &EntityQuery) -> Result<EntityResponse> {
         let args = entity_query_args(
             &query.target,

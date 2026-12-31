@@ -1189,6 +1189,45 @@ fn mcp_http_matches_stdio_matched_profiles_and_entity_schema_defaults() -> Resul
     assert_eq!(hist["text"], old_text);
     assert_eq!(hist["quotes"][0]["text"], old_text);
 
+    // Carry the historical index's instant into the full read without granting today's version.
+    let lookup = |id: u64, name: &str, arguments: Value| {
+        let reply = json_req(
+            port,
+            "POST",
+            "/mcp",
+            Some(&reader_tok),
+            &[("Mcp-Session-Id", &sid)],
+            Some(&json!({
+                "jsonrpc":"2.0", "id":id, "method":"tools/call",
+                "params":{"name":name, "arguments":arguments}
+            })),
+        );
+        assert_eq!(reply.status, 200);
+        let body = reply.json();
+        assert_eq!(body["result"]["isError"], false, "{body}");
+        body["result"]["structuredContent"].clone()
+    };
+    let index = lookup(
+        6,
+        "recall",
+        json!({"query":"GT-101", "detail":"index", "as_of":"2025-02-01T00:00:00Z"}),
+    );
+    let old_id = &index["memories"][0]["id"];
+    assert_eq!(*old_id, old_fact);
+    let items = lookup(
+        7,
+        "read_items",
+        json!({"ids":[old_id,new_fact], "as_of":index["as_of"], "include_quotes":true}),
+    );
+    assert_eq!(items["as_of"], index["as_of"]);
+    assert_eq!(items["items"].as_array().unwrap().len(), 1);
+    assert_eq!(items["items"][0]["id"], old_fact);
+    assert_eq!(items["items"][0]["quotes"][0]["text"], old_text);
+    assert_eq!(
+        lookup(8, "read_items", json!({"ids":[old_id],"as_of":null}))["items"],
+        json!([])
+    );
+
     // 4. `entity` with exact materialized schema defaults succeeds over HTTP `/mcp`.
     let entity = json_req(
         port,

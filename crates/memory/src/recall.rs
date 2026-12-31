@@ -22,7 +22,7 @@ use evernook_storage::{
 };
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 enum Snapshot {
     Packet(Value),
@@ -37,6 +37,7 @@ struct Request<'a> {
     deep: bool,
     matched: bool,
     detail: DetailLevel,
+    owner_full: bool,
     similarity_floor: Option<f32>,
     as_of: Option<String>,
 }
@@ -102,6 +103,7 @@ impl<'a> Request<'a> {
             deep,
             matched: false,
             detail,
+            owner_full: detail == DetailLevel::Full,
             similarity_floor,
             as_of,
         })
@@ -186,9 +188,36 @@ impl<'a> Request<'a> {
             deep,
             matched,
             detail,
+            owner_full: false,
             similarity_floor,
             as_of,
         })
+    }
+
+    fn memory_refs(&self, scope: &Scope<'_>, keys: &[&str]) -> Result<HashMap<String, Vec<Value>>> {
+        if !self.owner_full || keys.is_empty() {
+            return fetch_refs(scope.db, keys);
+        }
+        // Only the owner's full CLI format carries source role and occurrence time.
+        let mut stmt = scope.db.prepare_cached(
+            "SELECT r.memory,e.id,r.start,r.end,e.role,e.occurred
+             FROM refs r JOIN evidence e ON e.id=r.evidence
+             WHERE r.memory IN (SELECT value FROM json_each(?1))
+               AND e.hidden=0 AND e.privacy<=?2 AND e.id IS NOT ?3
+             ORDER BY r.memory,e.occurred,e.id,r.start,r.end",
+        )?;
+        let mut rows = stmt.query((serde_json::to_string(keys)?, scope.ceiling, scope.exclude))?;
+        let mut refs = HashMap::<String, Vec<Value>>::new();
+        while let Some(row) = rows.next()? {
+            refs.entry(row.get(0)?).or_default().push(json!({
+                "id": row.get::<_, String>(1)?,
+                "start": row.get::<_, i64>(2)?,
+                "end": row.get::<_, i64>(3)?,
+                "role": row.get::<_, String>(4)?,
+                "occurred_at": row.get::<_, String>(5)?,
+            }));
+        }
+        Ok(refs)
     }
 
     fn pack_memory(
@@ -200,12 +229,24 @@ impl<'a> Request<'a> {
         total: usize,
         limit: usize,
     ) {
-        let Ok((payload, need_egress)) =
+        let Ok((mut payload, need_egress)) =
             memory_payload(layer, row, sources, self.detail, self.access.egress)
         else {
             packet.set_truncated(true);
             return;
         };
+        if self.owner_full && layer == "memories" {
+            // The local CLI reports the original ledger timestamp, whereas RPC
+            // uses the decision time. Count all local fields in the packet budget.
+            payload["known_at"] = json!(row.known);
+            payload["topic"] = json!(row.topic);
+            if row.kind == "fact" {
+                payload["fact_key"] = json!(format!("fact:{}", row.id));
+            }
+            if row.expires.is_none() {
+                payload.as_object_mut().unwrap().remove("expires_at");
+            }
+        }
         packet.add(layer, payload, total, limit, need_egress, 1);
     }
 
@@ -219,7 +260,7 @@ impl<'a> Request<'a> {
             return Ok(());
         }
         let keys: Vec<&str> = records.iter().map(|r| r.id.as_str()).collect();
-        let refs = fetch_refs(scope.db, &keys)?;
+        let refs = self.memory_refs(scope, &keys)?;
         for row in records {
             let sources = refs.get(&row.id).cloned().unwrap_or_default();
             self.pack_memory(
@@ -314,30 +355,55 @@ impl<'a> Request<'a> {
             Originals::new(self.query, &codes, self.access, self.matched, self.detail);
         let budget = self.access.budget;
         if let Some(topic) = self.topic {
-            let mut records = topics::ranked(
-                scope,
-                topic,
-                self.query,
-                &expression,
-                &codes,
-                self.deep,
-                vectors,
-                self.similarity_floor,
-            )?;
+            let rank = |deep| {
+                topics::ranked(
+                    scope,
+                    topic,
+                    self.query,
+                    &expression,
+                    &codes,
+                    deep,
+                    vectors,
+                    self.similarity_floor,
+                )
+            };
+            let mut records = rank(self.deep)?;
+            // A code can occur only in a quoted source. Retry sparse local
+            // searches on this same authorized snapshot, including zero hits.
+            let fallback = self.owner_full && !self.deep && records.len() < 2;
+            let source_only = fallback && records.is_empty();
+            if fallback {
+                records = rank(true)?;
+            }
             packet.set_truncated(records.len() > 48);
             records.truncate(48);
             let keys: Vec<&str> = records.iter().map(|r| r.id.as_str()).collect();
-            let refs_map = fetch_refs(scope.db, &keys)?;
+            let refs_map = self.memory_refs(scope, &keys)?;
             let mut seen = HashSet::new();
+            if self.owner_full
+                && (fallback || self.deep)
+                && !keys.is_empty()
+                && !expression.is_empty()
+            {
+                let missing_code = !codes.all.is_empty()
+                    && !records
+                        .iter()
+                        .any(|r| codes.find(&r.body, (0, usize::MAX)).is_some());
+                if source_only || missing_code {
+                    originals.first_topic_match(
+                        scope,
+                        &mut packet,
+                        &keys,
+                        &expression,
+                        &mut seen,
+                    )?;
+                }
+            }
             for row in records {
                 let sources = refs_map.get(&row.id).cloned().unwrap_or_default();
-                let topic_refs = if self.deep {
-                    sources.clone()
-                } else {
-                    Vec::new()
-                };
+                let topic_refs = (self.deep || fallback).then(|| sources.clone());
                 self.pack_memory(&mut packet, "memories", &row, sources, budget, budget);
-                if self.deep {
+                if let Some(topic_refs) = topic_refs {
                     originals.topic(scope, &mut packet, &topic_refs, &mut seen)?;
                 }
             }

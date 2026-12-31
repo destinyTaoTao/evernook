@@ -61,6 +61,7 @@ fn stdio_lists_only_read_tools_without_querying_the_ledger() {
         tools[0]["inputSchema"]["properties"]["topic"]["examples"],
         json!(evernook_memory::TOPICS)
     );
+    assert!(tools[4]["inputSchema"]["properties"]["as_of"].is_object());
     assert_eq!(replies[2]["error"]["code"], -32602);
     assert_eq!(replies[3]["result"]["isError"], true);
     assert_eq!(
@@ -112,6 +113,11 @@ fn stdio_without_matched_profiles_exposes_read_items_and_entity_read_only() {
     let server = crate::serve(&ledger, 0, |_, op, args| match op {
         "read_items" => {
             assert_eq!(args["egress"], true);
+            if args["ids"][0] == "m2" {
+                assert_eq!(args["as_of"], "2024-02-01T00:00:00Z");
+            } else {
+                assert!(args.get("as_of").is_none());
+            }
             Ok(json!({"items": [{"id": args["ids"][0], "text": "合成条目"}], "truncated": false}))
         }
         "entity" => {
@@ -132,6 +138,7 @@ fn stdio_without_matched_profiles_exposes_read_items_and_entity_read_only() {
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_items","arguments":{"ids":["m1"]}}}),
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"entity","arguments":{"name":"PRJ-402"}}}),
         json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"entity","arguments":{"name":"PRJ-402","timeline":true}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"read_items","arguments":{"ids":["m2"],"as_of":"2024-02-01T00:00:00Z"}}}),
     ] {
         serde_json::to_writer(&mut input, &msg).unwrap();
         input.push(b'\n');
@@ -175,6 +182,10 @@ fn stdio_without_matched_profiles_exposes_read_items_and_entity_read_only() {
         "PRJ-402"
     );
     assert_eq!(replies[3]["result"]["isError"], false);
+    assert_eq!(
+        replies[4]["result"]["structuredContent"]["items"][0]["id"],
+        "m2"
+    );
 }
 
 fn call(name: &str, arguments: Value) -> Value {

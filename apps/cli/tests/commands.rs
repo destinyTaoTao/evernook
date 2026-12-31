@@ -257,6 +257,85 @@ fn authenticated_service_restricts_rpc_and_recovers_after_an_interrupted_session
 }
 
 #[test]
+fn local_recall_finds_topic_originals_when_no_summary_matches() {
+    let d = TempDir::new().unwrap();
+    let path = d.path().join("topic-originals");
+    let book = evernook_storage::Ledger::create(&path).unwrap();
+    let add = |topic: &str, privacy: i64| {
+        book.write(|db| {
+            let text = "项目 TP-408 已完成验收。";
+            let key = evernook_storage::id();
+            let (id, _) = evernook_storage::capture_local(db, "@notes", &json!({
+                "session":"topic","source":key,"role":"user","text":text,"privacy":privacy
+            }))?;
+            evernook_memory::propose(db, &json!({
+                "kind":"episode","slot":key,"topic":topic,"text":"验收已完成。","privacy":privacy,
+                "materialize":true,
+                "refs":[{"id":id,"start":0,"end":text.chars().count(),"quote":text}]
+            }))?;
+            Ok(id)
+        }).unwrap()
+    };
+    let work = add("工作项目", 0);
+    let private = add("工作项目", 1);
+    add("日常生活", 0);
+    let hidden = add("工作项目", 0);
+    book.hide(&hidden, false).unwrap();
+    let mut args = vec![
+        "recall",
+        "TP-408",
+        "--data-dir",
+        path.to_str().unwrap(),
+        "--topic",
+        "工作项目",
+    ];
+    let sparse = run(&args, "");
+    assert_eq!(sparse["evidence"].as_array().unwrap().len(), 1);
+    assert_eq!(sparse["evidence"][0]["id"], work);
+    let mut limited = args.clone();
+    limited.extend_from_slice(&["--budget", "640"]);
+    let tight = run(&limited, "");
+    assert_eq!(tight["evidence"][0]["id"], work);
+    assert!(serde_json::to_vec(&tight).unwrap().len() <= 640);
+    assert_eq!(tight["truncated"], true);
+    args.push("--private");
+    let local = run(&args, "");
+    let hits = local["evidence"].as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert!(hits.iter().any(|e| e["id"] == private));
+
+    // A non-matching, earlier citation must not take the only available slot.
+    let target = book
+        .write(|db| {
+            let mut refs = Vec::new();
+            for (source, text) in [
+                ("first", "完成准备工作。"),
+                ("second", "验收单 QR-729 已归档。"),
+            ] {
+                let (id, _) = evernook_storage::capture_local(
+                    db,
+                    "@notes",
+                    &json!({
+                        "session":"multiple","source":source,"role":"user","text":text
+                    }),
+                )?;
+                refs.push(json!({"id":id,"start":0,"end":text.chars().count(),"quote":text}));
+            }
+            evernook_memory::propose(
+                db,
+                &json!({
+                    "kind":"episode","slot":"archive","topic":"工作项目","text":"资料归档。",
+                    "materialize":true,"refs":refs
+                }),
+            )?;
+            Ok(refs[1]["id"].clone())
+        })
+        .unwrap();
+    limited[1] = "QR-729";
+    assert_eq!(run(&limited, "")["evidence"][0]["id"], target);
+}
+
+#[test]
 fn local_recall_scopes_sparse_and_deep_originals_to_visible_topic_references() {
     let d = TempDir::new().unwrap();
     let path = d.path().join("topic-ledger");
@@ -829,6 +908,53 @@ fn local_recall_supports_as_of_detail_temporal_intent_and_entity_graph() {
     }
     evernook_memory::owner(&book, "rebuild_graph", &json!({})).unwrap();
 
+    // Owner CLI full records retain the original local JSON contract, independently of RPC.
+    let (known, decided, topic, occurred): (String, String, String, String) = book
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT m.known,m.decided,t.topic,e.occurred FROM memories m
+             JOIN memory_topics t ON t.memory=m.id JOIN refs r ON r.memory=m.id
+             JOIN evidence e ON r.evidence=e.id WHERE m.id=?",
+                [&new_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?)
+        })
+        .unwrap();
+    for extra in [
+        &[][..],
+        &["--topic", topic.as_str(), "--detail", "full"][..],
+    ] {
+        let mut args = vec!["recall", "SW-202", "--data-dir", root];
+        args.extend_from_slice(extra);
+        let packet = run(&args, "");
+        let fact = &packet["memories"][0];
+        assert_eq!(fact["id"], new_id);
+        assert_eq!(fact["topic"], topic);
+        assert_eq!(fact["fact_key"], format!("fact:{new_id}"));
+        assert_eq!(fact["known_at"], known);
+        assert_eq!(fact["sources"][0]["role"], "user");
+        assert_eq!(fact["sources"][0]["occurred_at"], occurred);
+        args.extend_from_slice(&["--budget", "512"]);
+        let tight = run(&args, "");
+        assert!(serde_json::to_vec(&tight).unwrap().len() <= 512);
+        assert_eq!(tight["truncated"], true);
+    }
+    let reader = book.pair("local-reader", &["recall"]).unwrap();
+    let rpc = evernook_memory::rpc(
+        &book,
+        &reader,
+        "context",
+        &json!({"query":"SW-202","egress":false}),
+    )
+    .unwrap();
+    let fact = &rpc["memories"][0];
+    assert_eq!(fact["id"], new_id);
+    assert_eq!(fact["known_at"], decided);
+    assert!(fact.get("topic").is_none());
+    assert!(fact.get("fact_key").is_none());
+    assert!(fact["sources"][0].get("role").is_none());
+    assert!(fact["sources"][0].get("occurred_at").is_none());
+
     // `--as-of` evaluates fact validity at 2025-03-01 (returns SW-101, not SW-202).
     let hist = run(
         &[
@@ -904,6 +1030,27 @@ fn local_recall_supports_as_of_detail_temporal_intent_and_entity_graph() {
             .any(|m| m["id"] == g2_id),
         "expected 2-hop entity neighbor via PPR: {graph}"
     );
+
+    // A partial source match must not displace a valid old-code alias.
+    run(&["note", root, "--topic", &topic], "另一条编号 SW-101Z");
+    for budget in ["512", "640"] {
+        let old_code = run(
+            &[
+                "recall",
+                "SW-101",
+                "--data-dir",
+                root,
+                "--topic",
+                &topic,
+                "--deep",
+                "--budget",
+                budget,
+            ],
+            "",
+        );
+        assert!(old_code.to_string().contains("SW-202"), "{old_code}");
+        assert!(!old_code.to_string().contains("SW-101Z"));
+    }
 
     // Invalid `--detail` or `--as-of` fails cleanly with non-zero exit code.
     rejected(

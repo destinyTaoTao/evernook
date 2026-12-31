@@ -444,6 +444,56 @@ fn cursor_replay_is_scoped_and_does_not_disclose_shadowing_private_records() {
 }
 
 #[test]
+fn missing_prune_floor_cannot_hide_missed_removals_from_change_subscribers() {
+    let f = Fixture::create();
+    let public = f.ledger.pair("browser", &["browse"]).unwrap();
+    let private = f.ledger.pair("local", &["browse", "private"]).unwrap();
+    let source = f
+        .ledger
+        .capture(
+            &f.writer,
+            &json!({"session":"s","source":"p","role":"user","text":"私密样本","privacy":1}),
+        )
+        .unwrap();
+    let stale = f.ledger.read(|db| checkpoint(db, 1)).unwrap();
+    f.ledger
+        .hide(source["id"].as_str().unwrap(), false)
+        .unwrap();
+    let boundary = f.ledger.read(|db| checkpoint(db, 1)).unwrap();
+    let current = f.capture("普通样本");
+    assert_eq!(f.ledger.prune_catalog_changes(1).unwrap(), 2);
+    f.ledger
+        .write(|db| Ok(db.execute_batch("DROP TABLE catalog_prune_floor")?))
+        .unwrap();
+
+    let check = |book: &Ledger| {
+        let poll = |token: &str, cursor: Option<&str>| {
+            let mut args = json!({"resource":"changes"});
+            if let Some(cursor) = cursor {
+                args["cursor"] = json!(cursor);
+            }
+            rpc(book, token, "browse", &args)
+        };
+        assert_eq!(
+            poll(&private, Some(&stale)).unwrap_err().0,
+            "invalid_cursor"
+        );
+        assert_eq!(poll(&private, None).unwrap_err().0, "invalid_cursor");
+        let retained = json!([{"resource":"evidence","operation":"upsert","id":current}]);
+        assert_eq!(poll(&private, Some(&boundary)).unwrap()["items"], retained);
+        assert_eq!(poll(&public, None).unwrap()["items"], retained);
+    };
+    check(&f.ledger);
+    let reopened = Ledger::open(&f.ledger.root).unwrap();
+    check(&reopened);
+    // Older repairs may already have recreated the table without its rows.
+    reopened
+        .write(|db| Ok(db.execute_batch("DELETE FROM catalog_prune_floor")?))
+        .unwrap();
+    check(&reopened);
+}
+
+#[test]
 fn desktop_revision_binds_the_exact_unicode_span_and_rechecks_the_reviewed_turn() {
     let f = Fixture::create();
     let phrase = "  第一行📚\r\n第二行  ";

@@ -292,6 +292,159 @@ fn actr_heat_prefers_durable_confirmed_facts_over_equally_old_episodes_without_d
 }
 
 #[test]
+fn read_items_rechecks_indexed_facts_at_the_requested_instant() {
+    let f = Fixture::create();
+    let body = "实验楼入口是东门，联系 lab@example.org。";
+    let refs = json!([{"id":f.capture(body),"start":0,"end":body.chars().count(),"quote":body}]);
+    let old = f.adopt(
+        "fact",
+        "lab_gate",
+        body,
+        json!({"valid_at": "2024-01-01T00:00:00Z", "refs":refs}),
+    );
+    let summary = f.adopt("episode", "old_gate", "从东门入楼。", json!({"refs":refs}));
+    let new = f.adopt(
+        "fact",
+        "lab_gate",
+        "实验楼入口改为北门。",
+        json!({"action":"change", "target":old, "valid_at":"2024-06-01T00:00:00Z"}),
+    );
+    let note = f.adopt("episode", "lab_note", "今日领取门卡。", json!({}));
+    let private = f
+        .owner("note", json!({"text":"私密记录", "privacy":"private"}))
+        .unwrap();
+    let point = "2024-02-01T08:00:00+08:00";
+    let index = f
+        .recall(
+            "context",
+            json!({"query":"实验楼入口", "detail":"index", "as_of":point}),
+        )
+        .unwrap();
+    let id = &index["memories"][0]["id"];
+    assert_eq!(*id, old);
+    let request = json!({
+        "ids":[id, new, private["memory"], note, summary, id],
+        "as_of":index["as_of"], "include_quotes":true
+    });
+    let batch = f.recall("read_items", request.clone()).unwrap();
+    assert_eq!(batch["as_of"], index["as_of"]);
+    assert_eq!(batch["items"].as_array().unwrap().len(), 2);
+    assert_eq!(batch["items"][0]["id"], old);
+    assert_eq!(batch["items"][1]["id"], note);
+    assert_eq!(
+        batch["items"][0]["quotes"][0]["text"],
+        batch["items"][0]["text"]
+    );
+    assert!(
+        batch["items"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("[redacted]")
+    );
+    assert!(!batch.to_string().contains("lab@example.org"));
+    let limited = f
+        .recall(
+            "read_items",
+            json!({
+                "ids":[old], "as_of":point, "include_quotes":true, "budget":512
+            }),
+        )
+        .unwrap();
+    assert_eq!(limited["as_of"], index["as_of"]);
+    assert!(bytes(&limited) <= 512);
+    assert_eq!(limited["truncated"], true);
+    let current = f.recall("read_items", json!({"ids":[old, new]})).unwrap();
+    assert_eq!(current["items"].as_array().unwrap().len(), 1);
+    assert_eq!(current["items"][0]["id"], new);
+    assert!(current.get("as_of").is_none());
+    assert_eq!(
+        f.recall("read_items", json!({"ids":[old, new],"as_of":null}))
+            .unwrap(),
+        current
+    );
+    let source = batch["items"][0]["sources"][0]["id"].as_str().unwrap();
+    let excluded = f
+        .recall(
+            "read_items",
+            json!({"ids":[old,new], "as_of":point, "exclude_evidence":source}),
+        )
+        .unwrap();
+    assert_eq!(excluded["items"], json!([]));
+    f.ledger.hide(source, false).unwrap();
+    let withdrawn = f.recall("read_items", request).unwrap();
+    assert_eq!(withdrawn["items"], json!([batch["items"][1]]));
+    for invalid in [json!("not-a-date"), json!(true)] {
+        assert_eq!(
+            f.recall("read_items", json!({"ids":[old],"as_of":invalid}))
+                .unwrap_err()
+                .0,
+            "invalid_timestamp"
+        );
+    }
+}
+
+#[test]
+fn read_items_at_never_falls_back_from_corrected_private_or_expired_facts() {
+    let f = Fixture::create();
+    let wrong = f.adopt(
+        "fact",
+        "desk",
+        "东区。",
+        json!({"valid_at":"2024-01-01T00:00:00Z"}),
+    );
+    let fixed = f.adopt(
+        "fact",
+        "desk",
+        "西区。",
+        json!({"action":"correct","target":wrong}),
+    );
+    let text = "改到北区。";
+    let source = f
+        .ledger
+        .capture(
+            &f.writer,
+            &json!({
+                "session":"s","source":"desk","role":"user","privacy":1,"text":text
+            }),
+        )
+        .unwrap();
+    let private = f.adopt(
+        "fact",
+        "desk",
+        text,
+        json!({
+            "action":"change","target":fixed,"valid_at":"2024-02-01T00:00:00Z",
+            "expires_at":"2024-03-01T00:00:00Z",
+            "refs":[{"id":source["id"],"start":0,"end":text.chars().count(),"quote":text}]
+        }),
+    );
+    let token = f
+        .ledger
+        .pair("local_reader", &["recall", "private"])
+        .unwrap();
+    let lookup = |as_of: &str, egress: bool| {
+        let batch = read_items(
+            &f.ledger,
+            &token,
+            &json!({
+                "ids":[wrong,fixed,private], "as_of":as_of, "egress":egress
+            }),
+        )
+        .unwrap();
+        batch["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(lookup("2024-01-01T00:00:00Z", true), [fixed.as_str()]);
+    assert!(lookup("2024-02-01T00:00:00Z", true).is_empty());
+    assert_eq!(lookup("2024-02-01T00:00:00Z", false), [private.as_str()]);
+    assert!(lookup("2024-03-01T00:00:00Z", false).is_empty());
+}
+
+#[test]
 fn progressive_disclosure_index_summary_and_read_items_enforce_bounds_and_visibility() {
     let f = Fixture::create();
     let long_fact_body = format!(

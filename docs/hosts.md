@@ -1,6 +1,6 @@
 # 宿主接入
 
-EverNook 0.7.1 在本机 `127.0.0.1` 提供服务。Codex、Claude Code、OpenCode、dsh 和自建助手可以共享一个账本。每个入口单独配对，默认只开放普通记忆的只读 MCP。需要留存问答时，再为选定的工作区或会话启用采集。
+EverNook 0.7.2 在本机 `127.0.0.1` 提供服务。Codex、Claude Code、OpenCode、dsh 和自建助手可以共享一个账本。每个入口单独配对，默认只开放普通记忆的只读 MCP。需要留存问答时，再为选定的工作区或会话启用采集。
 
 | 接入目的 | 从这里开始 |
 | --- | --- |
@@ -20,7 +20,7 @@ EverNook 0.7.1 在本机 `127.0.0.1` 提供服务。Codex、Claude Code、OpenCo
 
 先固定程序位置，再配对。生成的片段使用绝对路径。采集钩子调用主程序。MCP 优先调用同目录的 `evernook-mcp`，参数保留首个 `mcp`。找不到可用的独立程序时，生成器会选用当前主程序的 `mcp` 子命令。同一新库中已经由 0.6 主程序生成的同路径片段可以继续使用，增加独立 MCP 后也不会自动重写。
 
-**从旧版切换时先隔离验证。** 0.7.1 与 0.6.2 共用默认目录，普通打开会迁移旧账本。试用新版时仅在独立目录操作，旧版主库、发件箱和宿主配置保持原状。旧版 Python 或虚拟环境生成的命令和钩子不能当作新版配置直接使用。为 0.7.1 选新库、新入口名和单独的宿主配置，重新生成并核对可执行文件、参数、令牌文件和端口，再手动合并所需片段。不要把旧命令前缀、令牌或发件箱复制到新库，也不要把同一会话同时接到两套采集器。旧服务已占用 18765 时，可用另一空闲端口启动独立的 0.7.1 服务。桌面版需要该端口空闲。
+**从旧版切换时先隔离验证。** 0.7.2 与 0.6.2 共用默认目录，普通打开会迁移旧账本。试用新版时仅在独立目录操作，旧版主库、发件箱和宿主配置保持原状。旧版 Python 或虚拟环境生成的命令和钩子不能当作新版配置直接使用。为 0.7.2 选新库、新入口名和单独的宿主配置，重新生成并核对可执行文件、参数、令牌文件和端口，再手动合并所需片段。不要把旧命令前缀、令牌或发件箱复制到新库，也不要把同一会话同时接到两套采集器。旧服务已占用 18765 时，可用另一空闲端口启动独立的 0.7.2 服务。桌面版需要该端口空闲。
 
 ### 从旧版切换三个日用入口
 
@@ -177,13 +177,15 @@ MCP 使用标准输入输出，每行一条 JSON-RPC 消息。工具只读，强
 | 工具 | 可用参数 | 默认字节预算 |
 | --- | --- | --- |
 | `recall` | 必填 `query`。可选 `topic`、`deep`、`detail`（`index`/`summary`/`full`）、`as_of`、`format`、`budget`。`format` 可用 `json`（默认）或 `markdown` | 16,384 |
-| `read_items` | 必填 `ids`（记忆 ID 列表）。可选 `include_quotes`、`budget`，用于从 L0/L1 索引按需批量回读完整正文与引文 | 16,384 |
+| `read_items` | 必填 `ids`（1 至 32 个记忆 ID）。可选 `as_of`、`include_quotes`、`budget`，用于从索引或摘要按需批量回读完整正文与引文 | 16,384 |
 | `entity` | 可选 `name`（规范名或别名）、`id`（`ent:<24 hex>`，与 `name` 至少提供其一）、`kind`、`timeline`（是否按双时态时间线返回）、`valid_at`、`known_at`、`include_historical`、`budget` | 8,192 |
 | `memory_map` | 可选 `budget`，用于浏览允许查看的主题及摘录 | 4,096 |
 | `read_topic` | 必填 `topic`。可选 `memory_id`、`budget`。指定条目可按当前权限核对引文 | 8,192 |
 | `read_fact` | 必填 `slot`。可选 `valid_at`、`known_at`、`previous`、`previous_for`、`include_quotes`、`budget` | 8,192 |
 
-`budget` 为 512 到 65,536 的整数，按服务端完整记忆包的 UTF-8 字节数计算。带 `topic` 的 `recall` 只返回该主题的当前匹配项，`deep=true` 可查关联原话。追查改动前的原句时，将获准的事实键原样传给 `read_fact`，设置 `previous=true` 和 `include_quotes=true`。Markdown 引文行标注角色、发生时间、来源 ID 和起止字符，换行等不可见字符按 JSON 字符串转义。
+`budget` 为 512 到 65,536 的整数，按服务端完整记忆包的 UTF-8 字节数计算。带 `topic` 的 `recall` 只返回该主题内的匹配项，`deep=true` 可查关联原话。追查改动前的原句时，将获准的事实键原样传给 `read_fact`，设置 `previous=true` 和 `include_quotes=true`。Markdown 引文行标注角色、发生时间、来源 ID 和起止字符，换行等不可见字符按 JSON 字符串转义。
+
+从历史索引或摘要回读时，将 `recall` 回执中的 `as_of` 原样传给 `read_items`（REST 为 `POST /v1/items`）。该字段是带时区的 RFC 3339 时间戳，响应按 UTC 微秒精度返回。只有事实按指定生效时点选版，其他记忆、来源、权限及已知更正均按本次读取时的状态核验。已撤回的来源不会恢复。省略或传 `null` 时只读当前版本，响应省略该字段。未命中的 ID 会被跳过，不会换成另一版。Rust SDK 保留原有 `read_items` 用法，历史查询使用 `client.read_items_at(&request, as_of)` 或 `engine.read_items_at(token, &request, as_of)`。
 
 当用户明确追问变更前的集合安排，例如「换地点前我们在哪儿碰头？」时，`recall` 可在唯一的现版事实上标记 `check_previous=true`。这条事实只说明现在的安排。用该键调用 `read_fact` 时，传 `previous=true` 和 `previous_for` 原问题，只有用户明确要求核对原句才用 `include_quotes=true`。绑定问题的读取只适用于普通外发、完整事实键和当前时间，不与 `valid_at`、`known_at` 混用。自动追溯是有限的中文短句能力，遇到多个安排、待审变化、多次调整后追问最初值、暂缺依据等情况应澄清。省略 `previous_for` 时保留按键或槽的原有显式读取语义。
 
@@ -325,7 +327,7 @@ Rust 宿主用 `evernook_host::Client::new(port, token)?` 建立客户端，调�
 | session.end | session，可选 branch | capture |
 | pin | evidence，来自当前入口的用户原话 ID | capture |
 | context | query，可选 topic、budget、deep、egress、remote_embedding、remote_rerank、exclude_evidence、matched_profiles、detail、as_of、similarity_floor | recall |
-| read_items | ids，可选 include_quotes、budget、egress。批量读取指定可见记忆与可选引文 | recall |
+| read_items | ids，可选 as_of、include_quotes、budget、egress、exclude_evidence。批量读取指定可见记忆与可选引文 | recall |
 | entity | id 或 name（至少提供其一），可选 kind、budget、egress、exclude_evidence。按规范名、别名或实体 ID 查可见实体、关联记忆与当前关系边 | recall |
 | entity_timeline | id 或 name（至少提供其一），可选 kind、valid_at、known_at、include_historical、budget、egress、exclude_evidence。查实体双时态时间线 | recall |
 | memory_map | 可选 budget、egress。返回当前可见主题、数量、更新时间和摘录 | recall |

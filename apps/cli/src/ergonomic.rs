@@ -311,21 +311,7 @@ pub fn recall_local(
     if let Some(level) = detail {
         args["detail"] = json!(level);
     }
-    let mut packet = memory::owner_context(book, private, &args)?;
-    // Preserve sparse-topic original evidence fallback for full-detail CLI lookups.
-    let full_detail = detail.is_none() || detail == Some("full");
-    if topic.is_some()
-        && !deep
-        && full_detail
-        && packet["memories"]
-            .as_array()
-            .is_some_and(|rows| rows.len() == 1)
-        && packet["evidence"].as_array().is_some_and(Vec::is_empty)
-    {
-        args["deep"] = json!(true);
-        packet = memory::owner_context(book, private, &args)?;
-    }
-    Ok(packet)
+    memory::owner_context(book, private, &args)
 }
 
 /// Query current facts (either a specific slot or all current visible facts).

@@ -1,6 +1,6 @@
 # 当前架构
 
-0.7.1 使用一个 [Cargo 工作区](../Cargo.toml)。桌面窗口、服务和只读 MCP 是独立的原生进程，便于宿主按需连接和隔离权限。用户只需打开桌面应用。关闭主窗口会留在托盘，退出时由父进程关闭管道并等待核心结束。dsh 是可选的外部 Node.js 宿主。静态界面沿用 HTML、CSS 和 JavaScript。
+0.7.2 使用一个 [Cargo 工作区](../Cargo.toml)。桌面窗口、服务和只读 MCP 是独立的原生进程，便于宿主按需连接和隔离权限。用户只需打开桌面应用。关闭主窗口会留在托盘，退出时由父进程关闭管道并等待核心结束。dsh 是可选的外部 Node.js 宿主。静态界面沿用 HTML、CSS 和 JavaScript。
 
 SQLite 是证据、控制和版本的权威来源。新库默认使用 `EverNookData-0.6`，保存在仓库外的本机专用目录。初始化只接收不存在的目录。Windows 检查固定 NTFS、文件类型和当前用户 DACL，macOS 检查本地卷、所有者、模式及扩展 ACL。RPC 只监听 127.0.0.1。请求与应答均用配对密钥认证加密，逐请求核验权限，客户端只接受绑定到本次请求的应答。
 
@@ -272,14 +272,17 @@ Stage 3 在不引入独立图数据库、不放松隐私边界的前提下，补
 4. **沉淀前向检索、确定性去重、梦境反思与精简提示（`crates/models/src/jobs/{reconcile,reflect}.rs`、`prompt.rs`）**：微沉淀与每日梦境在选材阶段通过语义向量 + 实体图谱前向拉取历史相关事实与情景；发布前保留数字和符号做正文比较，仅普通新增断言在排除数量、日期和常见否定等情形后再按余弦相似度 ≥ 0.95 辅助去重；可选 `reflect: true` 在每日梦境中检测冲突并生成待审 `dispute` 提案（永不自动覆盖或自动采纳）；支持 `prompt_profile: "compact"` 压缩规则提示词体积。
 5. **Rust SDK、扩展 REST/MCP、桌面与观察台 UI（`crates/sdk`、`crates/host`、`apps/{cli,desktop}`）**：新增 `evernook-sdk`（远程 `EverNookClient` 与内嵌 `EmbeddedEngine`）及 [integrations/sdk/README.md](../integrations/sdk/README.md) 的 `curl` / TypeScript / Python 示例；REST 新增 `POST /v1/items`、`GET /v1/entities/{entity}`、`GET /v1/entities/{entity}/timeline` 并同步更新 [openapi.yaml](openapi.yaml)；MCP 新增 `read_items`、`entity` 工具及 `recall` 的 `detail` / `as_of` 参数；桌面“整理与模型”支持多协议按任务×隐私混合路由、连通探测与 `prompt_profile` / `reflect` 配置；观察台新增实体探索视图；CLI 新增 `evernook entity`、`evernook graph rebuild`、`evernook models list`；Maneki 验收测试夹具迁移至纯 Rust 环回服务，移除 Node 夹具脚本。
 
-### 0.7.1 运行边界
+### 0.7.2 运行边界
 
+- 本机 `recall --topic` 的完整模式在摘要命中不足两条时，会在同一读事务补查该主题引用的原话。完整 JSON 包含原有的主题、事实键和引文角色、发生时间，均计入预算。对外 RPC 沿用原有字段。
+- 历史事实可用索引回执的 `as_of` 和记忆 ID 调用 `read_items` 核对。它按指定时间选择事实版本，按当前权限、撤回状态和证据可见性复核。未指定时点仍只回读现行版本。英文 `since YYYY` 的终点为本地次日零点，忽略未来起始年和无效日历范围。
+- 变更日志已裁剪且裁剪记录丢失时，从各隐私层保留的最早序号恢复安全边界。旧游标返回 `invalid_cursor` 后，客户端需从目录首页重新同步，以免遗漏撤回。
 - 重排先读候选，释放数据库连接后调用模型，再用新读事务复核权限和可见性。远端重排需路由授权和当次 `remote_rerank=true`。查询向量外发使用独立的 `remote_embedding` 授权。模型每次重试和协议降级前复查来源，已发送的请求不能撤回。
 - 默认匹配画像仍允许一般问题走图谱与时间窗。精确查询、情境线索和常见当前值问法限制扩展。历史回执保留 `as_of`，索引、摘要和历史查询均不签发当前值快捷回执。图谱时间线按获知截止时刻可读的修订计算失效日。
 - `graph rebuild` 默认使用规则。显式指定模型配置时，命令行仅用本机模型补充当前可见的普通记忆，提交前再检查同一版本。增量与完整重建按记忆序号维护相同的邻居范围。
 - `backup` 只读打开原账本。旧版快照在恢复目标迁移，常规打开旧库仍触发迁移。物理删除提交后若 WAL 截断受阻，返回 `purge_checkpoint_pending`，允许用同一 ID 重试。REST 和 SDK 可用目录首页的检查点恢复已裁剪的变更订阅。
 
-[本版实施和验收记录](release-0.7.1.md)
+[0.7.1 实施和验收记录](release-0.7.1.md)
 
 ### 0.7.0 加固后本机实测与验收边界（Windows x64，Release）
 

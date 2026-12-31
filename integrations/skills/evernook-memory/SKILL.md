@@ -33,6 +33,8 @@ Do not call it for general knowledge, or to "check" every turn.
    specific point in time.
 3. **Drill down.** `read_items` batch-fetches full visible memories (and
    optional quotes) by memory IDs returned from `recall(detail="index"|"summary")`.
+   For historical facts, copy the receipt's `as_of` into `read_items`. Omit it
+   for current versions. A missing ID may have become unavailable since recall.
    `read_topic` with a topic from the map or a receipt lists current memories;
    add `memory_id` to get the cited quotes for one entry. `read_fact` reads one
    fact by the `slot`/fact key a receipt returned in `structuredContent.fact_keys`

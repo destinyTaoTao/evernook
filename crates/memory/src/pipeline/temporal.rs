@@ -404,16 +404,14 @@ pub fn parse_temporal_window(query: &str, anchor: DateTime<FixedOffset>) -> Opti
             ) else {
                 continue;
             };
-            if !valid_year(y1) || !(1..=12).contains(&m1) {
-                continue;
-            }
             let d1: Option<u32> = cap.name("d1").and_then(|m| m.as_str().parse().ok());
             let y2: i32 = cap
                 .name("y2")
                 .and_then(|m| m.as_str().parse().ok())
                 .unwrap_or(y1);
             let d2: Option<u32> = cap.name("d2").and_then(|m| m.as_str().parse().ok());
-            if !valid_year(y2) || !(1..=12).contains(&m2) {
+            if !valid_year(y1) || !valid_year(y2) || !(1..=12).contains(&m2) {
+                blocked.push(full.range());
                 continue;
             }
             // Validate calendar dates before checking `blocked` so an invalid
@@ -437,6 +435,7 @@ pub fn parse_temporal_window(query: &str, anchor: DateTime<FixedOffset>) -> Opti
             if let Some(w) = day_window(start, end, offset, "explicit_range") {
                 return Some(w);
             }
+            blocked.push(full.range());
         }
     }
 
@@ -456,9 +455,6 @@ pub fn parse_temporal_window(query: &str, anchor: DateTime<FixedOffset>) -> Opti
             let (Ok(y1), Ok(m1)) = (cap["y1"].parse::<i32>(), cap["m1"].parse::<u32>()) else {
                 continue;
             };
-            if !valid_year(y1) || !(1..=12).contains(&m1) {
-                continue;
-            }
             let d1: Option<u32> = cap.name("d1").and_then(|m| m.as_str().parse().ok());
             let y2: i32 = cap
                 .name("y2")
@@ -470,7 +466,8 @@ pub fn parse_temporal_window(query: &str, anchor: DateTime<FixedOffset>) -> Opti
                 continue;
             }
             let end_month = m2.unwrap_or(m1);
-            if !valid_year(y2) || !(1..=12).contains(&end_month) {
+            if !valid_year(y1) || !valid_year(y2) || !(1..=12).contains(&end_month) {
+                blocked.push(full.range());
                 continue;
             }
             let Some(start) = NaiveDate::from_ymd_opt(y1, m1, d1.unwrap_or(1)) else {
@@ -487,6 +484,7 @@ pub fn parse_temporal_window(query: &str, anchor: DateTime<FixedOffset>) -> Opti
             if let Some(w) = day_window(start, end, offset, "explicit_range") {
                 return Some(w);
             }
+            blocked.push(full.range());
         }
     }
 
@@ -546,9 +544,6 @@ pub fn parse_temporal_window(query: &str, anchor: DateTime<FixedOffset>) -> Opti
             .captures_iter(trimmed)
             {
                 let full = cap.get(0)?;
-                if overlaps(&full.range(), &blocked) {
-                    continue;
-                }
                 let (s1, s2) = match (cap.name("b1"), cap.name("b2")) {
                     (Some(a), Some(b)) => (a.as_str(), b.as_str()),
                     _ => match (cap.name("f1"), cap.name("f2")) {
@@ -556,12 +551,24 @@ pub fn parse_temporal_window(query: &str, anchor: DateTime<FixedOffset>) -> Opti
                         _ => continue,
                     },
                 };
-                if let (Some(start), Some(end)) = (
-                    parse_en_endpoint(s1, today, false),
-                    parse_en_endpoint(s2, today, true),
-                ) && let Some(w) = day_window(start, end, offset, "explicit_range")
+                if !overlaps(&full.range(), &blocked)
+                    && let Some(start) = parse_en_endpoint(s1, today, false)
+                    && let Some(end) = parse_en_endpoint(s2, today, true)
+                    && let Some(w) = day_window(start, end, offset, "explicit_range")
                 {
                     return Some(w);
+                }
+                // The range regex also accepts ordinary words. Suppress both
+                // endpoints only when both look like dates, so a malformed
+                // date cannot make the other endpoint win over a later cue.
+                if [s1, s2].iter().all(|s| {
+                    s.starts_with(|c: char| c.is_ascii_digit())
+                        || s.split(|c: char| !c.is_ascii_alphabetic())
+                            .next()
+                            .and_then(parse_en_month)
+                            .is_some()
+                }) {
+                    blocked.push(full.range());
                 }
             }
         }
@@ -587,6 +594,8 @@ pub fn parse_temporal_window(query: &str, anchor: DateTime<FixedOffset>) -> Opti
             {
                 return Some(w);
             }
+            // A malformed dotted date is not a valid month prefix.
+            blocked.push(full.range());
         }
     }
     if has_digit && trimmed.contains('年') && trimmed.contains('月') {
@@ -1023,7 +1032,12 @@ pub fn parse_temporal_window(query: &str, anchor: DateTime<FixedOffset>) -> Opti
             if overlaps(&full.range(), &blocked) {
                 continue;
             }
-            if trimmed[full.end()..].starts_with(['-', '/', '.']) {
+            let suffix = &trimmed[full.end()..];
+            if suffix.starts_with(['-', '/'])
+                || suffix
+                    .strip_prefix('.')
+                    .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+            {
                 continue;
             }
             let Ok(y) = cap["y"].parse::<i32>() else {
@@ -1032,13 +1046,7 @@ pub fn parse_temporal_window(query: &str, anchor: DateTime<FixedOffset>) -> Opti
             let is_since = cap["prep"].eq_ignore_ascii_case("since");
             if let Some(start) = NaiveDate::from_ymd_opt(y, 1, 1) {
                 let (end, kind) = if is_since {
-                    (
-                        today
-                            .succ_opt()
-                            .filter(|d| *d > start)
-                            .or_else(|| NaiveDate::from_ymd_opt(y + 1, 1, 1)),
-                        "explicit_range",
-                    )
+                    (today.succ_opt(), "explicit_range")
                 } else {
                     (NaiveDate::from_ymd_opt(y + 1, 1, 1), "explicit_year")
                 };
@@ -1252,6 +1260,50 @@ mod tests {
         assert!(parse_temporal_window("陶艺教室的预约编号", now_utc).is_none());
         assert!(parse_temporal_window("May I ask about Rust?", now_utc).is_none());
         assert!(parse_temporal_window("连续三个月坚持跑步", now_utc).is_none());
+    }
+
+    #[test]
+    fn open_year_respects_sentence_punctuation_and_anchor() {
+        let now = anchor("2026-04-15T00:30:00+08:00");
+        let range = parse_temporal_window("updates since 2025", now).unwrap();
+        assert_eq!(
+            parse_temporal_window("updates since 2025. Next steps?", now),
+            Some(range)
+        );
+        assert!(parse_temporal_window("updates since 2027", now).is_none());
+        assert_eq!(
+            parse_temporal_window("in 2025.03.02", now),
+            parse_temporal_window("2025-03-02", now)
+        );
+        assert!(parse_temporal_window("since 2025.13", now).is_none());
+        assert_eq!(
+            parse_temporal_window("since 2025.02.30 yesterday", now),
+            parse_temporal_window("yesterday", now)
+        );
+    }
+
+    #[test]
+    fn malformed_ranges_never_fall_back_to_the_other_endpoint() {
+        let now = anchor("2026-04-15T00:30:00+08:00");
+        let yesterday = parse_temporal_window("yesterday", now).unwrap();
+        for range in [
+            "between February 30, 2026 and March 1, 2026",
+            "from March 2, 2026 to April 31, 2026",
+            "between 2026-13-01 and 2026-03-02",
+            "2026-13-01..2026-03-02",
+            "2026年1月1日到13月2日",
+        ] {
+            assert_eq!(parse_temporal_window(range, now), None, "{range}");
+            assert_eq!(
+                parse_temporal_window(&format!("{range} yesterday"), now).as_ref(),
+                Some(&yesterday),
+                "{range}"
+            );
+        }
+        assert_eq!(
+            parse_temporal_window("from home to yesterday", now),
+            Some(yesterday)
+        );
     }
 
     #[test]

@@ -252,6 +252,12 @@ impl ReadItemsRequest {
         self.include_quotes = Some(include_quotes);
         self
     }
+
+    pub(crate) fn at_args(&self, as_of: &str) -> serde_json::Result<Value> {
+        let mut args = serde_json::to_value(self)?;
+        args["as_of"] = Value::String(as_of.to_owned());
+        Ok(args)
+    }
 }
 
 /// Response for `POST /v1/items`.

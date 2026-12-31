@@ -5,7 +5,7 @@ use crate::{
     packet::before,
     visibility::{Scope, fact},
 };
-use evernook_storage::{Result, now};
+use evernook_storage::{Result, catalog_prune_floor, now};
 use hmac::{Hmac, Mac};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -30,17 +30,6 @@ fn latest(db: &Connection, tier: i64) -> Result<i64> {
         [tier],
         |r| r.get(0),
     )?)
-}
-
-fn pruned_floor(db: &Connection, tier: i64) -> Result<i64> {
-    if !db.table_exists(None, "catalog_prune_floor")? {
-        return Ok(0);
-    }
-    Ok(db
-        .prepare_cached(
-            "SELECT coalesce((SELECT floor FROM catalog_prune_floor WHERE ceiling=?1), 0)",
-        )?
-        .query_row([tier], |r| r.get(0))?)
 }
 
 fn boundary(scope: &Scope<'_>, key: &[u8]) -> Result<String> {
@@ -132,7 +121,7 @@ pub(crate) fn query(db: &Connection, tier: i64, data: &Value) -> Result<Value> {
     let clock = boundary(&scope, &key)?;
     let mut previous = clock.as_str();
     let mut seq = 0;
-    let floor = pruned_floor(db, tier)?;
+    let floor = catalog_prune_floor(db, tier)?;
     if !data["cursor"].is_null() {
         let cursor = data["cursor"].as_str().ok_or("invalid_cursor")?;
         let parts = re!(r"^[01]\.(0|[1-9][0-9]{0,18})\.([0-9a-f]{32})\.[0-9a-f]{32}$")

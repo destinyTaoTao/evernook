@@ -111,6 +111,8 @@ fn tool(
 fn tools(can_read: bool, can_write: bool) -> Value {
     let budget = |amount| json!({"type":"integer","minimum":512,"maximum":65536,"default":amount});
     let maybe = json!({"anyOf":[{"type":"string"},{"type":"null"}],"default":null});
+    let as_of = json!({"anyOf":[{"type":"string"},{"type":"null"}],"default":null,
+        "description":"Optional RFC 3339 timestamp evaluating fact validity as of that instant. 可选 RFC 3339 时间戳，按该时刻评估事实有效性。"});
     let mut list = Vec::new();
     if can_read {
         list.extend([
@@ -124,7 +126,7 @@ fn tools(can_read: bool, can_write: bool) -> Value {
                         "description":"Optional exact ledger topic filter; leave null unless scoped. 仅在用户明确限定账本主题时填写。可用主题见 examples，事项名称放在 query 中。"},
                     "format":{"type":"string","enum":["json","markdown"],"default":"json","description":"Output format: json or markdown. 返回格式：json 或 markdown。"},
                     "detail":{"type":"string","enum":["index","summary","full"],"default":"full","description":"Progressive disclosure level: index (L0 cards), summary (L1), or full (L2). 渐进披露粒度：index/summary/full。"},
-                    "as_of":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"description":"Optional RFC 3339 timestamp evaluating fact validity as of that instant. 可选 RFC 3339 时间戳，按该时刻评估事实有效性。"}}),
+                    "as_of":as_of}),
                 &["query"],
                 true,
                 false,
@@ -163,10 +165,11 @@ fn tools(can_read: bool, can_write: bool) -> Value {
             ),
             tool(
                 "read_items",
-                "Batch-fetch full visible memories (L2 drilldown) by memory IDs returned from recall(detail=\"index\"|\"summary\"), optionally with verbatim source quotes. 按 ID 批量读取当前可见记忆详情及可选原句（用于渐进披露 L2 下钻）。",
+                "Batch-fetch visible memories and optional quotes by ID from recall(detail=\"index\"|\"summary\"). For historical facts pass the same as_of. 按 ID 批量读取可见记忆详情及可选原句。回读历史事实时沿用召回回执的 as_of。",
                 json!({
                     "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":32,"description":"1 to 32 memory IDs to fetch. 1 到 32 条记忆 ID。"},
                     "include_quotes":{"type":"boolean","default":false,"description":"Include verbatim source quotes. 是否附带原话引文。"},
+                    "as_of":as_of,
                     "budget":budget(16384)
                 }),
                 &["ids"],
@@ -311,7 +314,7 @@ impl<'a> Session<'a> {
                 "include_quotes",
                 "budget",
             ],
-            "read_items" => &["ids", "include_quotes", "budget"],
+            "read_items" => &["ids", "include_quotes", "budget", "as_of"],
             "entity" => &[
                 "name",
                 "id",

@@ -133,6 +133,12 @@ impl EverNookClient {
         self.post("/v1/items", req)
     }
 
+    /// Pass the RFC 3339 `as_of` returned by recall to read the same fact versions.
+    /// Permissions, sources and non-fact items are always checked at read time.
+    pub fn read_items_at(&self, req: &ReadItemsRequest, as_of: &str) -> Result<ReadItemsResponse> {
+        self.post("/v1/items", &req.at_args(as_of)?)
+    }
+
     pub fn entity(&self, query: &EntityQuery) -> Result<EntityResponse> {
         let mut qs = QueryBuilder::new();
         if let Some(v) = &query.kind {
