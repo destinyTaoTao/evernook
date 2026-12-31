@@ -13,7 +13,7 @@
 //! private files via `Index::load` / `Index::save` (falling back to
 //! `view_from_buffer` on non-ASCII Windows paths), eliminating the 2× heap
 //! copy peak while holding zero OS file handles across calls.
-use super::{LIMIT, LOG, Space, check_epoch, purge_epoch};
+use super::{LIMIT, LOG, Space, check_epoch, purge_epoch, simd};
 use crate::embeddings::{MAX_DIMS, decode_normalized_into, normalize_in_place};
 use evernook_storage::{Ledger, Result, create_private_file, id, verify_private_file};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -289,11 +289,12 @@ fn verify_file_digest(path: &Path, stamp: &Stamp) -> Result<fs::Metadata> {
 fn restore_verified_file(path: &Path, native: &str, stamp: &Stamp) -> Result<Index> {
     let before = verify_file_digest(path, stamp)?;
     let meta = Index::metadata(native).map_err(|_| FAILED)?;
-    let index = Index::new(&meta.into()).map_err(|_| FAILED)?;
+    let mut index = Index::new(&meta.into()).map_err(|_| FAILED)?;
     index
         .reserve_capacity_and_threads(1, 1)
         .map_err(|_| FAILED)?;
     index.load(native).map_err(|_| FAILED)?;
+    simd::attach_cosine_metric(&mut index);
     let after = fs::symlink_metadata(path)?;
     let same_file = after.len() == before.len() && after.modified()? == before.modified()?;
     #[cfg(unix)]
@@ -342,7 +343,7 @@ impl Native {
 
     fn view(bytes: Box<[u8]>) -> Result<Self> {
         let meta = Index::metadata_from_buffer(&bytes).map_err(|_| FAILED)?;
-        let index = Index::new(&meta.into()).map_err(|_| FAILED)?;
+        let mut index = Index::new(&meta.into()).map_err(|_| FAILED)?;
         index
             .reserve_capacity_and_threads(1, 1)
             .map_err(|_| FAILED)?;
@@ -351,6 +352,7 @@ impl Native {
         // drops struct fields in declaration order (`index` before `backing`),
         // and `make_owned` drops `index` before releasing `backing`.
         unsafe { index.view_from_buffer(&bytes) }.map_err(|_| FAILED)?;
+        simd::attach_cosine_metric(&mut index);
         Ok(Self::Viewed {
             index,
             backing: bytes,
@@ -364,11 +366,12 @@ impl Native {
             };
             drop(index);
             let meta = Index::metadata_from_buffer(&backing).map_err(|_| FAILED)?;
-            let owned = Index::new(&meta.into()).map_err(|_| FAILED)?;
+            let mut owned = Index::new(&meta.into()).map_err(|_| FAILED)?;
             owned
                 .reserve_capacity_and_threads(1, 1)
                 .map_err(|_| FAILED)?;
             owned.load_from_buffer(&backing).map_err(|_| FAILED)?;
+            simd::attach_cosine_metric(&mut owned);
             drop(backing);
             *self = Self::Owned(owned);
         }
@@ -450,10 +453,11 @@ fn create(dimensions: usize, quant: Quantization, capacity: usize) -> Result<Ind
         quantization: quant.scalar(),
         ..Default::default()
     };
-    let index = Index::new(&options).map_err(|_| FAILED)?;
+    let mut index = Index::new(&options).map_err(|_| FAILED)?;
     index
         .reserve_capacity_and_threads(capacity.max(1), 1)
         .map_err(|_| FAILED)?;
+    simd::attach_cosine_metric(&mut index);
     Ok(index)
 }
 

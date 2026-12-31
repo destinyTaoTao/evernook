@@ -2,6 +2,7 @@
 //! Authorization, budgets, exclusions and visibility are rechecked by the
 //! ledger before returning any memory.
 mod index;
+mod simd;
 
 use index::Quantization;
 
@@ -256,11 +257,11 @@ impl Models {
     }
 
     /// A lexical lookup authorizes and reads in one snapshot. Only a possible
-    /// outbound embedding request needs a separate preflight authorization.
+    /// outbound embedding or rerank request needs a separate preflight
+    /// authorization.
     pub fn context(&self, token: &str, args: &Value) -> Result<Value> {
-        let enabled = self
-            .state()?
-            .router
+        let router = self.state()?.router.clone();
+        let enabled = router
             .selected("embedding", 0, args["remote_embedding"] != true)
             .is_some();
         let hits = if enabled {
@@ -271,7 +272,20 @@ impl Models {
         } else {
             Vec::new()
         };
-        evernook_memory::context_scored(&self.ledger, token, args, &hits)
+        let egress = args.get("egress").and_then(Value::as_bool).unwrap_or(true);
+        let rerank_possible = router.selected("rerank", 0, !egress).is_some()
+            || (!egress && router.selected("rerank", 1, true).is_some());
+        if !rerank_possible {
+            return evernook_memory::context_scored(&self.ledger, token, args, &hits);
+        }
+        let ceiling = validate_context(&self.ledger, token, args)?;
+        let reranker_egress = egress && ceiling == 0;
+        let reranker = crate::rerank_bridge::ModelReranker::new(
+            self,
+            crate::Caller::trusted(reranker_egress),
+            ceiling,
+        );
+        evernook_memory::context_with_reranker(&self.ledger, token, args, &hits, &reranker)
     }
 
     /// Select the HNSW storage precision (`"f32"`, `"f16"` or `"i8"`) for
