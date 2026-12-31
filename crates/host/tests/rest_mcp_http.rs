@@ -1206,3 +1206,200 @@ fn duplicate_or_malformed_content_length_rejects_and_closes_keep_alive() -> Resu
 
     Ok(())
 }
+
+#[test]
+fn mcp_http_enforces_scope_gating_for_browse_confirm_and_capture_only_tokens() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let ledger = Ledger::create(tmp.path().join("mcp-scope-gate"))?;
+    let browse_tok = ledger.pair("browser", &["browse"])?;
+    let confirm_tok = ledger.pair("approver", &["confirm"])?;
+    let capture_only_tok = ledger.pair("writer-only", &["capture"])?;
+    let server = start_full_server(&ledger);
+    let port = server.port();
+
+    // Tokens with neither `recall` nor `capture` must be rejected with 403 and
+    // never receive an Mcp-Session-Id.
+    for (label, tok) in [("browse", &browse_tok), ("confirm", &confirm_tok)] {
+        for body in [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "resources/list"}),
+        ] {
+            let resp = json_req(port, "POST", "/mcp", Some(tok), &[], Some(&body));
+            assert_eq!(resp.status, 403, "{label}: expected 403");
+            assert_eq!(resp.json()["error"]["code"], "permission_denied");
+            assert!(
+                !resp.headers.contains_key("mcp-session-id"),
+                "{label}: must not issue Mcp-Session-Id"
+            );
+        }
+    }
+
+    // A `capture`-only token (without `recall`) may open a session, but sees ONLY
+    // the 3 write tools, empty resources/templates, and no `resources` capability.
+    let init = json_req(
+        port,
+        "POST",
+        "/mcp",
+        Some(&capture_only_tok),
+        &[],
+        Some(&json!({"jsonrpc": "2.0", "id": 10, "method": "initialize"})),
+    );
+    assert_eq!(init.status, 200);
+    let sid = init.headers["mcp-session-id"].clone();
+    assert!(init.json()["result"]["capabilities"]["tools"].is_object());
+    assert!(init.json()["result"]["capabilities"]["resources"].is_null());
+
+    let tools_resp = json_req(
+        port,
+        "POST",
+        "/mcp",
+        Some(&capture_only_tok),
+        &[("Mcp-Session-Id", &sid)],
+        Some(&json!({"jsonrpc": "2.0", "id": 11, "method": "tools/list"})),
+    );
+    assert_eq!(tools_resp.status, 200);
+    let names: Vec<String> = tools_resp.json()["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["remember", "propose_fact", "forget"]);
+
+    let res_list = json_req(
+        port,
+        "POST",
+        "/mcp",
+        Some(&capture_only_tok),
+        &[("Mcp-Session-Id", &sid)],
+        Some(&json!({"jsonrpc": "2.0", "id": 12, "method": "resources/list"})),
+    );
+    assert_eq!(res_list.status, 200);
+    assert!(
+        res_list.json()["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let tpl_list = json_req(
+        port,
+        "POST",
+        "/mcp",
+        Some(&capture_only_tok),
+        &[("Mcp-Session-Id", &sid)],
+        Some(&json!({"jsonrpc": "2.0", "id": 13, "method": "resources/templates/list"})),
+    );
+    assert_eq!(tpl_list.status, 200);
+    assert!(
+        tpl_list.json()["result"]["resourceTemplates"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Calling read tools or reading resources with a `capture`-only token fails cleanly.
+    let denied_recall = json_req(
+        port,
+        "POST",
+        "/mcp",
+        Some(&capture_only_tok),
+        &[("Mcp-Session-Id", &sid)],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {"name": "recall", "arguments": {"query": "anything"}}
+        })),
+    );
+    assert_eq!(denied_recall.status, 200);
+    assert_eq!(denied_recall.json()["error"]["code"], -32602);
+
+    let denied_res = json_req(
+        port,
+        "POST",
+        "/mcp",
+        Some(&capture_only_tok),
+        &[("Mcp-Session-Id", &sid)],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "resources/read",
+            "params": {"uri": "evernook://views/memory"}
+        })),
+    );
+    assert_eq!(denied_res.status, 200);
+    assert_eq!(denied_res.json()["error"]["code"], -32603);
+    assert_eq!(denied_res.json()["error"]["message"], "permission_denied");
+
+    // Write tool `remember` works for the `capture`-only token.
+    let ok_write = json_req(
+        port,
+        "POST",
+        "/mcp",
+        Some(&capture_only_tok),
+        &[("Mcp-Session-Id", &sid)],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": {"name": "remember", "arguments": {"text": "仅采集通道样例 CAP-201。"}}
+        })),
+    );
+    assert_eq!(ok_write.status, 200);
+    assert_eq!(ok_write.json()["result"]["isError"], false);
+
+    Ok(())
+}
+
+#[test]
+fn oversized_post_delivers_413_reliably_without_tcp_reset() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let ledger = Ledger::create(tmp.path().join("oversized-413"))?;
+    let tok = ledger.pair("reader", &["recall"])?;
+    let server = start_full_server(&ledger);
+    let port = server.port();
+
+    // 600 KiB JSON payload exceeds the 512 KiB MAX_REQUEST limit.
+    let big_query = "x".repeat(600 * 1024);
+    let rest_body = format!(r#"{{"query":"{big_query}"}}"#);
+    let mcp_body = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"recall","arguments":{{"query":"{big_query}"}}}}}}"#
+    );
+
+    for (path, body, iterations) in [("/v1/recall", &rest_body, 12usize), ("/mcp", &mcp_body, 4)] {
+        for iter in 0..iterations {
+            let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+
+            let head = format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let mut packet = Vec::with_capacity(head.len() + body.len());
+            packet.extend_from_slice(head.as_bytes());
+            packet.extend_from_slice(body.as_bytes());
+            // Write the entire 600 KiB request before reading the response, matching
+            // blocking HTTP clients such as Python `http.client`.
+            stream.write_all(&packet)?;
+
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw)?;
+            let text = String::from_utf8_lossy(&raw);
+            assert!(
+                text.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
+                "{path} iter {iter}: expected 413, got {} bytes: {:?}",
+                raw.len(),
+                &text[..text.len().min(200)]
+            );
+            assert!(
+                text.contains("\"payload_too_large\""),
+                "{path} iter {iter}: expected payload_too_large envelope, got: {text:?}"
+            );
+        }
+    }
+
+    Ok(())
+}
