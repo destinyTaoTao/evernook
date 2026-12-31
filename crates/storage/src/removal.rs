@@ -59,6 +59,12 @@ pub fn suppress(db: &Connection, key: &str) -> Result<()> {
         "DELETE FROM original_search WHERE rowid IN (SELECT rowid FROM evidence WHERE id=?)",
         [key],
     )?;
+    // contentless_delete=1 records tombstones until segment merge; optimize
+    // scrubs deleted hex-gram tokens out of original_search_data immediately.
+    db.execute(
+        "INSERT INTO original_search(original_search) VALUES('optimize')",
+        [],
+    )?;
     if db.execute("UPDATE evidence SET hidden=1 WHERE id=?", [key])? != 1 {
         return Err("not_found".into());
     }
@@ -117,7 +123,13 @@ impl Ledger {
                 ON CONFLICT(kind,slot) DO UPDATE SET cutoff=max(cutoff,excluded.cutoff);
                 DELETE FROM memory_search WHERE rowid IN (
                     SELECT m.seq FROM memories m JOIN affected a ON a.id=m.id);
+                INSERT INTO original_search(original_search) VALUES('optimize');
+                INSERT INTO memory_search(memory_search) VALUES('optimize');
                 DELETE FROM memories WHERE id IN (SELECT id FROM affected);
+                DELETE FROM entities
+                WHERE NOT EXISTS (SELECT 1 FROM entity_mentions WHERE entity=entities.id)
+                  AND NOT EXISTS (SELECT 1 FROM entity_edges WHERE src=entities.id OR dst=entities.id)
+                  AND NOT EXISTS (SELECT 1 FROM entity_aliases WHERE entity=entities.id);
                 DROP TABLE IF EXISTS temp.affected;")?;
             db.execute("DELETE FROM evidence WHERE id=?",[key])?;
             for dirent in fs::read_dir(&self.root)?{

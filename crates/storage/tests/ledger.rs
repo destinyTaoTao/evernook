@@ -659,3 +659,237 @@ fn prune_catalog_changes_preserves_watermark_and_monotonic_cursors() -> Result<(
     assert_eq!(stats(0)?, (2, 11, 25));
     Ok(())
 }
+
+#[test]
+fn purge_removes_orphan_entities_while_keeping_still_referenced_entities() -> Result<()> {
+    let temp = TempDir::new()?;
+    let ledger = Ledger::create(temp.path().join("purge-entities"))?;
+    let token = ledger.pair("entry", &["capture"])?;
+    let ev_purge = ledger.capture(
+        &token,
+        &serde_json::json!({
+            "session": "s",
+            "source": "u1",
+            "role": "user",
+            "text": "清风手册的编号是 QF-901。"
+        }),
+    )?["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ev_keep = ledger.capture(
+        &token,
+        &serde_json::json!({
+            "session": "s",
+            "source": "u2",
+            "role": "user",
+            "text": "星桥手册依旧有效。"
+        }),
+    )?["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ledger.write(|db| {
+        let ts = "2026-12-30T12:00:00Z";
+        db.execute(
+            "INSERT INTO memories(id,kind,slot,body,action,privacy,valid,known,state,decided)
+             VALUES ('m-purge','fact','f1','清风手册的编号是 QF-901','assert',0,?1,?1,'active',?1)",
+            [ts],
+        )?;
+        db.execute(
+            "INSERT INTO refs(memory,evidence,start,end) VALUES ('m-purge',?1,0,10)",
+            [&ev_purge],
+        )?;
+        db.execute(
+            "INSERT INTO memories(id,kind,slot,body,action,privacy,valid,known,state,decided)
+             VALUES ('m-keep','fact','f2','星桥手册依旧有效','assert',0,?1,?1,'active',?1)",
+            [ts],
+        )?;
+        db.execute(
+            "INSERT INTO refs(memory,evidence,start,end) VALUES ('m-keep',?1,0,8)",
+            [&ev_keep],
+        )?;
+        db.execute_batch(
+            "INSERT INTO entities(id,canonical,kind,privacy) VALUES
+                ('ent-only','清风手册','proper',0),
+                ('ent-shared','星桥手册','proper',0);
+             INSERT INTO entity_aliases(entity,alias,memory) VALUES
+                ('ent-only','QF-901','m-purge'),
+                ('ent-shared','星桥','m-keep');
+             INSERT INTO entity_mentions(entity,memory,start,end) VALUES
+                ('ent-only','m-purge',0,4),
+                ('ent-shared','m-keep',0,4),
+                ('ent-shared','m-purge',0,4);
+             INSERT INTO entity_edges(src,predicate,dst,memory,valid_from,invalid_at,known_at,privacy) VALUES
+                ('ent-only','related','ent-shared','m-purge','2026-12-30T12:00:00Z',NULL,'2026-12-30T12:00:00Z',0);",
+        )?;
+        Ok(())
+    })?;
+
+    ledger.hide(&ev_purge, true)?;
+
+    ledger.read(|db| {
+        let orphan_count: i64 = db.query_row(
+            "SELECT count(*) FROM entities WHERE canonical LIKE '%清风手册%'",
+            [],
+            |r| r.get(0),
+        )?;
+        let kept_count: i64 = db.query_row(
+            "SELECT count(*) FROM entities WHERE id='ent-shared'",
+            [],
+            |r| r.get(0),
+        )?;
+        let purge_mentions: i64 = db.query_row(
+            "SELECT count(*) FROM entity_mentions WHERE memory='m-purge'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(orphan_count, 0, "purged entity canonical must not survive");
+        assert_eq!(kept_count, 1, "still-referenced entity must survive");
+        assert_eq!(purge_mentions, 0);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn purge_and_hide_scrub_contentless_fts_shadow_data_immediately() -> Result<()> {
+    let temp = TempDir::new()?;
+    let ledger = Ledger::create(temp.path().join("purge-fts-scrub"))?;
+    let token = ledger.pair("entry", &["capture"])?;
+    // Distinct CJK characters whose 6-hex-char UTF-8 encodings do not share a
+    // leading prefix with surrounding tokens, so *_data byte presence is unambiguous.
+    let purged_char = "龙";
+    let hidden_char = "鹤";
+    let kept_char = "竹";
+    let ev_purge = ledger.capture(
+        &token,
+        &serde_json::json!({
+            "session": "s",
+            "source": "u1",
+            "role": "user",
+            "text": format!("绝密样本 {purged_char}")
+        }),
+    )?["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ev_hide = ledger.capture(
+        &token,
+        &serde_json::json!({
+            "session": "s",
+            "source": "u2",
+            "role": "user",
+            "text": format!("隐藏样本 {hidden_char}")
+        }),
+    )?["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ledger.capture(
+        &token,
+        &serde_json::json!({
+            "session": "s",
+            "source": "u3",
+            "role": "user",
+            "text": format!("保留样本 {kept_char}")
+        }),
+    )?;
+    ledger.write(|db| {
+        let ts = "2026-12-30T12:00:00Z";
+        let mem_body = format!("派生存证 {purged_char}");
+        db.execute(
+            "INSERT INTO memories(id,kind,slot,body,action,privacy,valid,known,state,decided)
+             VALUES ('m-purge','fact','f1',?1,'assert',0,?2,?2,'active',?2)",
+            rusqlite::params![&mem_body, ts],
+        )?;
+        let seq: i64 = db.query_row("SELECT seq FROM memories WHERE id='m-purge'", [], |r| {
+            r.get(0)
+        })?;
+        db.execute(
+            "INSERT INTO refs(memory,evidence,start,end) VALUES ('m-purge',?1,0,5)",
+            [&ev_purge],
+        )?;
+        db.execute(
+            "INSERT INTO memory_search(rowid,terms) VALUES (?1,?2)",
+            rusqlite::params![seq, lexical::index_terms(&mem_body)],
+        )?;
+        Ok(())
+    })?;
+
+    // FTS5 prefix-compresses consecutive terms sharing leading `xe...` bytes,
+    // so check the 4-hex-char suffix (`be99`, `b9a4`, `a1a5`) of each UTF-8
+    // character — unambiguous in `*_data` before removal and absent afterward.
+    let hex_suffix = |gram: &str| -> Vec<u8> {
+        let mut out = Vec::with_capacity(gram.len() * 2);
+        for b in gram.as_bytes() {
+            out.extend_from_slice(format!("{b:02x}").as_bytes());
+        }
+        out[2..].to_vec()
+    };
+    let contains = |haystack: &[u8], needle: &[u8]| -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    };
+    let purged_hex = hex_suffix(purged_char);
+    let hidden_hex = hex_suffix(hidden_char);
+    let kept_hex = hex_suffix(kept_char);
+
+    let read_shadows = |ledger: &Ledger| -> Result<[Vec<u8>; 4]> {
+        ledger.read(|db| {
+            let collect = |sql: &str| -> Result<Vec<u8>> {
+                let mut stmt = db.prepare(sql)?;
+                let mut buf = Vec::new();
+                let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+                for row in rows {
+                    buf.extend_from_slice(&row?);
+                }
+                Ok(buf)
+            };
+            Ok([
+                collect("SELECT block FROM original_search_data")?,
+                collect("SELECT term FROM original_search_idx")?,
+                collect("SELECT block FROM memory_search_data")?,
+                collect("SELECT term FROM memory_search_idx")?,
+            ])
+        })
+    };
+
+    // Sanity check: before removal, all three tokens are genuinely present in *_data.
+    let [pre_orig, _, pre_mem, _] = read_shadows(&ledger)?;
+    assert!(contains(&pre_orig, &purged_hex));
+    assert!(contains(&pre_orig, &hidden_hex));
+    assert!(contains(&pre_orig, &kept_hex));
+    assert!(contains(&pre_mem, &purged_hex));
+
+    // Purge ev_purge and suppress ev_hide.
+    ledger.hide(&ev_purge, true)?;
+    ledger.hide(&ev_hide, false)?;
+
+    let [orig_data, orig_idx, mem_data, mem_idx] = read_shadows(&ledger)?;
+    assert!(
+        !contains(&orig_data, &purged_hex) && !contains(&orig_idx, &purged_hex),
+        "purged hex-gram leaked in original_search shadow tables"
+    );
+    assert!(
+        !contains(&mem_data, &purged_hex) && !contains(&mem_idx, &purged_hex),
+        "purged hex-gram leaked in memory_search shadow tables"
+    );
+    assert!(
+        !contains(&orig_data, &hidden_hex) && !contains(&orig_idx, &hidden_hex),
+        "hidden hex-gram leaked in original_search shadow tables"
+    );
+    assert!(
+        contains(&orig_data, &kept_hex),
+        "kept entry must remain present in original_search_data"
+    );
+    let kept_matches: i64 = ledger.read(|db| {
+        let expr = lexical::query_expression(kept_char, true);
+        Ok(db.query_row(
+            "SELECT count(*) FROM original_search WHERE original_search MATCH ?1",
+            [&expr],
+            |r| r.get(0),
+        )?)
+    })?;
+    assert_eq!(kept_matches, 1);
+    Ok(())
+}
