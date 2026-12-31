@@ -1010,6 +1010,110 @@ kbd {
   padding: 10px 12px;
 }
 
+.route-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.route-pill {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 3px 10px;
+  overflow-wrap: anywhere;
+}
+
+.probe-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.probe-feedback {
+  margin-top: 0;
+  font-size: 12.5px;
+}
+
+.sub-section {
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.sub-card {
+  margin-top: 12px;
+  padding: 14px;
+  border-radius: 10px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+}
+
+.sub-card > * + *,
+.route-fields > * + * {
+  margin-top: 12px;
+}
+
+.routes-panel {
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.routes-panel summary {
+  cursor: pointer;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+  padding: 4px 0;
+}
+
+.routes-panel > .lead {
+  margin-top: 6px;
+}
+
+.route-list {
+  display: grid;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.route-card {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+}
+
+.route-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.route-head strong {
+  font-size: 13.5px;
+}
+
+.route-head select {
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--ink);
+  font: 13px/1.4 var(--font-sans);
+  border-radius: 8px;
+  padding: 5px 10px;
+}
+
+.route-fields {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
 .history-heading { margin: 24px 0 10px; }
 #model-recent > div {
   display: grid;

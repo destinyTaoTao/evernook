@@ -43,6 +43,7 @@
       <nav class="views" aria-label="观察视图">
         <button type="button" id="overview-tab" aria-controls="overview" aria-pressed="true">系统概览</button>
         <button type="button" id="graph-tab" aria-controls="graph-view" aria-pressed="false">记忆图谱</button>
+        <button type="button" id="entities-tab" aria-controls="records" aria-pressed="false">实体视图</button>
         <button type="button" id="records-tab" aria-controls="records" aria-pressed="false">记忆与原话</button>
       </nav>
       <div class="reading-status">
@@ -69,6 +70,7 @@
         <select id="quick-resource" aria-label="搜索范围">
           <option value="evidence">原话</option>
           <option value="memories">全部记忆</option>
+          <option value="entities">实体</option>
         </select>
         <input id="quick-text" type="search" aria-label="搜索关键词" placeholder="搜索关键词或完整编号…" maxlength="120">
         <kbd aria-hidden="true">/</kbd>
@@ -244,6 +246,7 @@
           <select id="resource">
             <option value="memories">记忆</option>
             <option value="evidence">原话</option>
+            <option value="entities">实体</option>
             <option value="sessions">会话</option>
             <option value="runs" hidden>沉淀运行</option>
           </select>
@@ -254,6 +257,11 @@
         <label id="kind-label">类别
           <select id="filter">
             <option value="">全部类别</option>
+          </select>
+        </label>
+        <label id="entity-kind-label" hidden>实体类型
+          <select id="entity-kind">
+            <option value="">全部类型</option>
           </select>
         </label>
         <label id="state-label">状态

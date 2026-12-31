@@ -190,6 +190,7 @@
         </div>
         <button type="button" class="secondary" id="organize" disabled>立即整理</button>
       </div>
+      <div id="model-routes-summary" class="route-badges" hidden></div>
       <p role="status" id="model-error" class="feedback"></p>
       <form id="model-form" class="card" autocomplete="off">
         <fieldset id="model-settings" disabled>
@@ -202,7 +203,20 @@
           </label>
           <p class="lead" id="model-scope"></p>
           <fieldset id="model-fields" hidden>
-            <label class="field">OpenAI 兼容服务地址
+            <div class="model-provider">
+              <label class="field">接口协议
+                <select id="model-protocol">
+                  <option value="openai">OpenAI 兼容</option>
+                  <option value="ollama">Ollama（原生）</option>
+                  <option value="anthropic">Anthropic</option>
+                  <option value="gemini">Google Gemini</option>
+                </select>
+              </label>
+              <label class="field">请求超时（秒，可选）
+                <input type="number" id="model-timeout" min="0.25" max="300" step="any" placeholder="默认：本机 120 / 远端 12">
+              </label>
+            </div>
+            <label class="field">服务地址
               <input type="url" id="model-url" spellcheck="false" required>
             </label>
             <div class="model-provider">
@@ -211,12 +225,188 @@
                 <input type="text" id="model-env" maxlength="64" placeholder="仅填变量名，请勿输入密钥" spellcheck="false">
               </label>
             </div>
+            <div class="probe-bar">
+              <button type="button" class="secondary" id="model-probe">测试连接</button>
+              <span id="model-probe-status" class="feedback probe-feedback" role="status"></span>
+            </div>
             <div class="model-tasks">
               <label class="check-line"><input type="checkbox" id="model-micro">会话沉淀</label>
               <label class="check-line"><input type="checkbox" id="model-dream">每日梦境</label>
               <label id="schedule" hidden><input type="time" id="model-at" value="21:00" aria-label="每日梦境本机时间"> 本机时间</label>
             </div>
             <p class="lead">会话沉淀整理新对话。每日梦境回顾已有记忆，开启后点击“立即整理”也会请求当天的梦境。</p>
+            <div id="model-local-section" class="sub-section" hidden>
+              <label class="check-line">
+                <input type="checkbox" id="model-local-enabled">
+                为私密记忆配置本机回退模型（远端模式下处理私密分区，仅限本机回环地址）
+              </label>
+              <div id="model-local-fields" class="sub-card" hidden>
+                <div class="model-provider">
+                  <label class="field">本机协议
+                    <select id="model-local-protocol">
+                      <option value="openai">OpenAI 兼容</option>
+                      <option value="ollama">Ollama（原生）</option>
+                      <option value="anthropic">Anthropic</option>
+                      <option value="gemini">Google Gemini</option>
+                    </select>
+                  </label>
+                  <label class="field">超时（秒，可选）
+                    <input type="number" id="model-local-timeout" min="0.25" max="300" step="any" placeholder="默认 120">
+                  </label>
+                </div>
+                <label class="field">本机服务地址
+                  <input type="url" id="model-local-url" placeholder="http://127.0.0.1:11434/v1" spellcheck="false">
+                </label>
+                <div class="model-provider">
+                  <label class="field">模型名称<input type="text" id="model-local-name" spellcheck="false"></label>
+                  <label class="field">密钥环境变量名（可选）
+                    <input type="text" id="model-local-env" maxlength="64" placeholder="仅填变量名" spellcheck="false">
+                  </label>
+                </div>
+                <div class="probe-bar">
+                  <button type="button" class="secondary" id="model-local-probe">测试连接</button>
+                  <span id="model-local-probe-status" class="feedback probe-feedback" role="status"></span>
+                </div>
+              </div>
+            </div>
+            <details id="model-routes-panel" class="routes-panel">
+              <summary>按任务配置路由（会话沉淀 / 每日梦境 / 向量嵌入 / 重排）</summary>
+              <p class="lead">可为单个任务指定独立模型，未设置时会话沉淀与每日梦境沿用上方主模型。</p>
+              <div class="route-list">
+                <div class="route-card" data-route="micro">
+                  <div class="route-head">
+                    <strong>会话沉淀（micro）</strong>
+                    <select id="route-micro-mode" aria-label="会话沉淀路由模式">
+                      <option value="">跟随主模型</option>
+                      <option value="local">独立本机模型</option>
+                      <option value="remote">独立远端模型</option>
+                    </select>
+                  </div>
+                  <div id="route-micro-fields" class="route-fields" hidden>
+                    <div class="model-provider">
+                      <label class="field">协议
+                        <select id="route-micro-protocol">
+                          <option value="openai">OpenAI 兼容</option>
+                          <option value="ollama">Ollama（原生）</option>
+                          <option value="anthropic">Anthropic</option>
+                          <option value="gemini">Google Gemini</option>
+                        </select>
+                      </label>
+                      <label class="field">超时（秒，可选）
+                        <input type="number" id="route-micro-timeout" min="0.25" max="300" step="any" placeholder="默认">
+                      </label>
+                    </div>
+                    <label class="field">服务地址<input type="url" id="route-micro-url" spellcheck="false"></label>
+                    <div class="model-provider">
+                      <label class="field">模型名称<input type="text" id="route-micro-name" spellcheck="false"></label>
+                      <label class="field">密钥环境变量名（可选）<input type="text" id="route-micro-env" maxlength="64" placeholder="仅填变量名" spellcheck="false"></label>
+                    </div>
+                    <div class="probe-bar">
+                      <button type="button" class="secondary" id="route-micro-probe">测试连接</button>
+                      <span id="route-micro-probe-status" class="feedback probe-feedback" role="status"></span>
+                    </div>
+                  </div>
+                </div>
+                <div class="route-card" data-route="dream">
+                  <div class="route-head">
+                    <strong>每日梦境（dream）</strong>
+                    <select id="route-dream-mode" aria-label="每日梦境路由模式">
+                      <option value="">跟随主模型</option>
+                      <option value="local">独立本机模型</option>
+                      <option value="remote">独立远端模型</option>
+                    </select>
+                  </div>
+                  <div id="route-dream-fields" class="route-fields" hidden>
+                    <div class="model-provider">
+                      <label class="field">协议
+                        <select id="route-dream-protocol">
+                          <option value="openai">OpenAI 兼容</option>
+                          <option value="ollama">Ollama（原生）</option>
+                          <option value="anthropic">Anthropic</option>
+                          <option value="gemini">Google Gemini</option>
+                        </select>
+                      </label>
+                      <label class="field">超时（秒，可选）
+                        <input type="number" id="route-dream-timeout" min="0.25" max="300" step="any" placeholder="默认">
+                      </label>
+                    </div>
+                    <label class="field">服务地址<input type="url" id="route-dream-url" spellcheck="false"></label>
+                    <div class="model-provider">
+                      <label class="field">模型名称<input type="text" id="route-dream-name" spellcheck="false"></label>
+                      <label class="field">密钥环境变量名（可选）<input type="text" id="route-dream-env" maxlength="64" placeholder="仅填变量名" spellcheck="false"></label>
+                    </div>
+                    <div class="probe-bar">
+                      <button type="button" class="secondary" id="route-dream-probe">测试连接</button>
+                      <span id="route-dream-probe-status" class="feedback probe-feedback" role="status"></span>
+                    </div>
+                  </div>
+                </div>
+                <div class="route-card" data-route="embedding">
+                  <div class="route-head">
+                    <strong>向量嵌入（embedding）</strong>
+                    <select id="route-embedding-mode" aria-label="向量嵌入路由模式">
+                      <option value="off">未启用</option>
+                      <option value="local">本机模型</option>
+                      <option value="remote">远端模型</option>
+                    </select>
+                  </div>
+                  <div id="route-embedding-fields" class="route-fields" hidden>
+                    <div class="model-provider">
+                      <label class="field">协议
+                        <select id="route-embedding-protocol">
+                          <option value="openai">OpenAI 兼容</option>
+                          <option value="ollama">Ollama（原生）</option>
+                          <option value="gemini">Google Gemini</option>
+                        </select>
+                      </label>
+                      <label class="field">超时（秒，可选）
+                        <input type="number" id="route-embedding-timeout" min="0.25" max="300" step="any" placeholder="默认">
+                      </label>
+                    </div>
+                    <label class="field">服务地址<input type="url" id="route-embedding-url" spellcheck="false"></label>
+                    <div class="model-provider">
+                      <label class="field">模型名称<input type="text" id="route-embedding-name" spellcheck="false"></label>
+                      <label class="field">密钥环境变量名（可选）<input type="text" id="route-embedding-env" maxlength="64" placeholder="仅填变量名" spellcheck="false"></label>
+                    </div>
+                    <div class="probe-bar">
+                      <button type="button" class="secondary" id="route-embedding-probe">测试连接</button>
+                      <span id="route-embedding-probe-status" class="feedback probe-feedback" role="status"></span>
+                    </div>
+                  </div>
+                </div>
+                <div class="route-card" data-route="rerank">
+                  <div class="route-head">
+                    <strong>召回重排（rerank）</strong>
+                    <select id="route-rerank-mode" aria-label="召回重排路由模式">
+                      <option value="off">未启用</option>
+                      <option value="local">本机模型</option>
+                      <option value="remote">远端模型</option>
+                    </select>
+                  </div>
+                  <div id="route-rerank-fields" class="route-fields" hidden>
+                    <div class="model-provider">
+                      <label class="field">协议
+                        <select id="route-rerank-protocol">
+                          <option value="openai">OpenAI 兼容 (/v1/rerank)</option>
+                        </select>
+                      </label>
+                      <label class="field">超时（秒，可选）
+                        <input type="number" id="route-rerank-timeout" min="0.25" max="300" step="any" placeholder="默认">
+                      </label>
+                    </div>
+                    <label class="field">服务地址<input type="url" id="route-rerank-url" spellcheck="false"></label>
+                    <div class="model-provider">
+                      <label class="field">模型名称<input type="text" id="route-rerank-name" spellcheck="false"></label>
+                      <label class="field">密钥环境变量名（可选）<input type="text" id="route-rerank-env" maxlength="64" placeholder="仅填变量名" spellcheck="false"></label>
+                    </div>
+                    <div class="probe-bar">
+                      <button type="button" class="secondary" id="route-rerank-probe">测试连接</button>
+                      <span id="route-rerank-probe-status" class="feedback probe-feedback" role="status"></span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </details>
             <label class="check-line" id="model-authorization" hidden>
               <input type="checkbox" id="model-consent">
               我授权所选任务将普通记忆和原话发送到上述远端服务。服务商可能保留数据并计费。

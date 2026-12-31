@@ -61,13 +61,15 @@ function byline(row) {
 function showView(name) {
   activeView = name;
   if (name === "overview" || name === "graph") lastMainView = name;
+  const entitiesActive = name === "records" && typeof explorer !== "undefined" && explorer.isEntityView();
   lookup("overview").hidden = name !== "overview";
   lookup("graph-view").hidden = name !== "graph";
   lookup("records").hidden = name !== "records";
   lookup("quick-search").hidden = name !== "overview";
   lookup("overview-tab").setAttribute("aria-pressed", String(name === "overview"));
   lookup("graph-tab").setAttribute("aria-pressed", String(name === "graph"));
-  lookup("records-tab").setAttribute("aria-pressed", String(name === "records"));
+  lookup("entities-tab")?.setAttribute("aria-pressed", String(entitiesActive));
+  lookup("records-tab").setAttribute("aria-pressed", String(name === "records" && !entitiesActive));
   if (name === "records") return explorer.refresh();
   explorer.clear();
   if (name === "graph") return memoryGraph.refresh(data?.checkpoint);
@@ -79,8 +81,13 @@ function showRecords(records) {
 
 lookup("overview-tab").addEventListener("click", () => showView("overview"));
 lookup("graph-tab").addEventListener("click", () => showView("graph"));
+lookup("entities-tab")?.addEventListener("click", () => {
+  if (lookup("records").hidden || !explorer.isEntityView()) explorer.open({resource:"entities"});
+});
 lookup("records-tab").addEventListener("click", () => {
-  if (lookup("records").hidden) explorer.open({resource:data?.distribution.total ? "memories" : "evidence"});
+  if (lookup("records").hidden || explorer.isEntityView()) {
+    explorer.open({resource:data?.distribution?.total ? "memories" : "evidence"});
+  }
 });
 lookup("quick-search").addEventListener("submit", event => {
   event.preventDefault();
