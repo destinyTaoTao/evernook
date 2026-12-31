@@ -8,6 +8,239 @@ use evernook_storage::{Ledger, Result, capture_local, id};
 use serde_json::{Value, json};
 use std::time::Instant;
 
+#[test]
+fn historical_edges_obey_the_revision_knowledge_cutoff_before_and_after_rebuild() {
+    for action in ["correct", "change", "retract"] {
+        let f = Fixture::create();
+        let original = f.adopt(
+            "fact",
+            "ticket",
+            "星桥展馆的门票编号是 AB-101。",
+            json!({"valid_at":"2024-01-01T00:00:00Z", "expires_at":"2024-12-01T00:00:00Z"}),
+        );
+        let cutoff = evernook_storage::now();
+        let revision_valid = if action == "correct" {
+            "2024-01-01T00:00:00Z"
+        } else {
+            "2024-03-01T00:00:00Z"
+        };
+        f.adopt(
+            "fact",
+            "ticket",
+            "星桥展馆的门票编号改为 AB-202。",
+            json!({"action":action,"target":original,"valid_at":revision_valid}),
+        );
+        for rebuilt in [false, true] {
+            if rebuilt {
+                rebuild_graph(&f.ledger).unwrap();
+            }
+            let valid = "2024-04-01T00:00:00Z";
+            for historical in [true, false] {
+                let tl = f
+                    .recall(
+                        "entity_timeline",
+                        json!({
+                            "name":"星桥展馆", "valid_at":valid,
+                            "known_at":cutoff, "include_historical":historical
+                        }),
+                    )
+                    .unwrap();
+                assert_eq!(tl["events"].as_array().unwrap().len(), 1);
+                assert_eq!(tl["events"][0]["id"], original);
+                assert_eq!(tl["events"][0]["current"], true);
+                assert_eq!(tl["edges"].as_array().unwrap().len(), 1);
+                assert_eq!(tl["edges"][0]["current"], true, "{action}: {tl}");
+                assert_eq!(
+                    tl["edges"][0]["invalid_at"],
+                    evernook_storage::timestamp("2024-12-01T00:00:00Z").unwrap()
+                );
+            }
+            let tl = f
+                .recall(
+                    "entity_timeline",
+                    json!({"name":"星桥展馆","valid_at":valid,"known_at":evernook_storage::now()}),
+                )
+                .unwrap();
+            let old = tl["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["memory_id"] == original)
+                .unwrap();
+            assert_eq!(old["current"], false);
+            assert_eq!(
+                old["invalid_at"],
+                evernook_storage::timestamp(revision_valid).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn popular_entity_links_match_rebuild_even_when_confirmations_are_out_of_order() {
+    let f = Fixture::create();
+    let mut pending = Vec::new();
+    for i in 0..54 {
+        let key = f
+            .draft(
+                "episode",
+                &format!("shared.{i}"),
+                &format!("《共用手册》第{i}页。"),
+                json!({}),
+            )
+            .unwrap();
+        if [2, 42, 49].contains(&i) {
+            pending.push(key);
+        } else {
+            f.owner("owner_decide", json!({"id":key,"accept":true}))
+                .unwrap();
+        }
+    }
+    for key in pending {
+        f.owner("owner_decide", json!({"id":key,"accept":true}))
+            .unwrap();
+    }
+    let links = || {
+        f.ledger
+            .read(|db| {
+                let mut stmt = db.prepare(
+                    "SELECT src,dst,origin,weight FROM memory_links
+                     WHERE relation='shared_entity' ORDER BY src,dst,origin",
+                )?;
+                Ok(stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, f64>(3)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap()
+    };
+    let incremental = links();
+    rebuild_graph(&f.ledger).unwrap();
+    let rebuilt = links();
+    assert_eq!(rebuilt.len(), (53 + 52 + 51 + 50) * 2);
+    assert!(
+        incremental == rebuilt,
+        "incremental and rebuilt peer sets must agree"
+    );
+}
+
+#[test]
+fn popular_entity_packs_recent_mentions_and_edges_within_default_budget() {
+    let f = Fixture::create();
+    let mut last = Value::Null;
+    for i in 0..54 {
+        last = f
+            .owner(
+                "note",
+                json!({"text":format!("星桥展馆的门票编号是 AB-{i:03}。{}", "记录".repeat(48))}),
+            )
+            .unwrap();
+    }
+    let card = f.recall("entity", json!({"name":"星桥展馆"})).unwrap();
+    assert!(serde_json::to_vec(&card).unwrap().len() <= 8192);
+    assert_eq!(card["truncated"], true);
+    assert_eq!(card["entities"][0]["canonical"], "星桥展馆");
+    assert_eq!(
+        card["entities"][0]["mentions"][0]["memory_id"],
+        last["memory"]
+    );
+    assert_eq!(card["entities"][0]["edges"][0]["memory_id"], last["memory"]);
+    let large = f
+        .recall("entity", json!({"name":"星桥展馆","budget":65536}))
+        .unwrap();
+    assert_eq!(
+        large["truncated"], true,
+        "the 48-result cap must be reported"
+    );
+}
+
+#[test]
+fn extractor_rechecks_visibility_before_each_call_and_again_at_commit() {
+    struct Observing<'a> {
+        ledger: &'a Ledger,
+        now_hidden: String,
+        hidden_next: String,
+        seen: std::cell::RefCell<Vec<String>>,
+    }
+    impl EntityExtractor for Observing<'_> {
+        fn extract(&self, body: &str, kind: &str, slot: &str) -> Result<Extraction> {
+            self.seen.borrow_mut().push(body.to_owned());
+            if body.contains("星海计划") {
+                self.ledger.hide(&self.now_hidden, false)?;
+                self.ledger.hide(&self.hidden_next, false)?;
+            }
+            StaticExtractor.extract(body, kind, slot)
+        }
+    }
+    let f = Fixture::create();
+    let note = |text: &str| {
+        f.owner("note", json!({"text":text})).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let now_hidden = note("星海计划由 @captain 主持。");
+    let hidden_next = note("HiddenDuringCall");
+    f.ledger.hide(&note("AlreadyHidden"), false).unwrap();
+    let basis = f.capture("Additional evidence");
+    f.adopt("episode", "basis", "HiddenBasis", json!({"basis":[basis]}));
+    f.ledger.hide(basis.as_str().unwrap(), false).unwrap();
+    let approved = f.adopt("fact", "approval", "HiddenApproval", json!({}));
+    let receipt: String = f
+        .ledger
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT approval FROM memories WHERE id=?",
+                [approved],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    f.ledger.hide(&receipt, false).unwrap();
+    f.adopt(
+        "fact",
+        "old",
+        "ExpiredEntry",
+        json!({"valid_at":"2023-01-01T00:00:00Z","expires_at":"2024-01-01T00:00:00Z"}),
+    );
+    let previous = f.adopt("fact", "closed", "RetractedEntry", json!({}));
+    f.adopt(
+        "fact",
+        "closed",
+        "已撤回",
+        json!({"action":"retract","target":previous}),
+    );
+    note("VisibleEntry");
+    let ext = Observing {
+        ledger: &f.ledger,
+        now_hidden,
+        hidden_next,
+        seen: Default::default(),
+    };
+    rebuild_graph_with(&f.ledger, &ext).unwrap();
+    assert_eq!(
+        &*ext.seen.borrow(),
+        &["星海计划由 @captain 主持。", "VisibleEntry"]
+    );
+    let leftover: i64 = f
+        .ledger
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM entity_aliases WHERE alias='star-sea'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(leftover, 0);
+}
+
 struct StaticExtractor;
 
 impl EntityExtractor for StaticExtractor {

@@ -6,8 +6,11 @@ pub(crate) mod extractor;
 pub(crate) mod graph_lane;
 pub(crate) mod query;
 
-use crate::record::{Record, by_id};
-use evernook_storage::{Ledger, Result};
+use crate::{
+    record::{Record, by_id, ids},
+    visibility::Scope,
+};
+use evernook_storage::{Ledger, Result, now};
 use rusqlite::{Connection, params, params_from_iter, types::ValueRef};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -171,7 +174,7 @@ fn merge_extractions(mut base: Extraction, extra: Extraction) -> Extraction {
     base
 }
 
-fn index_record(db: &Connection, row: &Record, extractor: &dyn EntityExtractor) -> Result<()> {
+fn index_record(db: &Connection, row: &Record) -> Result<()> {
     // Secret (privacy >= 2) and non-active rows never enter the derived graph.
     if row.state != "active" || !(0..=1).contains(&row.privacy) {
         return Ok(());
@@ -245,9 +248,8 @@ fn index_record(db: &Connection, row: &Record, extractor: &dyn EntityExtractor) 
         return Ok(());
     }
 
-    let det = extractor::extract_deterministic(&row.body);
-    let extra = extractor.extract_with_privacy(&row.body, &row.kind, &row.slot, row.privacy)?;
-    let extraction = merge_extractions(det, extra);
+    // Model callbacks are only run outside write transactions in rebuild_graph_with.
+    let extraction = extractor::extract_deterministic(&row.body);
     if extraction.entities.is_empty() && extraction.edges.is_empty() {
         return Ok(());
     }
@@ -345,13 +347,19 @@ fn index_record(db: &Connection, row: &Record, extractor: &dyn EntityExtractor) 
     }
 
     if !distinct_entities.is_empty() {
-        let mut peer_stmt = db.prepare_cached(
-            "SELECT m.id FROM (
-                SELECT DISTINCT memory FROM entity_mentions
-                WHERE entity=?1 AND memory<>?2 LIMIT 32
-             ) em JOIN memories m ON m.id=em.memory
-             WHERE m.state='active' AND m.privacy=?3
-             ORDER BY m.seq DESC LIMIT ?4",
+        // Match the rebuild ring's sequence order, including late confirmation
+        // of an earlier draft. One memory can mention an entity several times.
+        let mut neighbors = db.prepare_cached(
+            "WITH peers AS (
+                SELECT DISTINCT m.seq,m.id FROM entity_mentions em JOIN memories m ON m.id=em.memory
+                WHERE em.entity=?1 AND m.state='active' AND m.privacy=?2
+             ), earlier AS (SELECT * FROM peers WHERE seq<?3 ORDER BY seq DESC LIMIT ?4),
+                later AS (SELECT * FROM peers WHERE seq>?3 ORDER BY seq ASC LIMIT ?4)
+             SELECT id,seq FROM earlier UNION ALL SELECT id,seq FROM later ORDER BY seq",
+        )?;
+        let mut unlink = db.prepare_cached(
+            "DELETE FROM memory_links WHERE relation='shared_entity' AND origin=?1
+               AND ((src=?2 AND dst=?3) OR (src=?3 AND dst=?2))",
         )?;
         let mut insert_link = db.prepare_cached(
             "INSERT OR IGNORE INTO memory_links(src,dst,relation,weight,origin)
@@ -359,17 +367,19 @@ fn index_record(db: &Connection, row: &Record, extractor: &dyn EntityExtractor) 
         )?;
         for (eid, kind) in distinct_entities {
             let weight = entity_link_weight(&kind);
-            let peers: Vec<String> = peer_stmt
+            let peers = neighbors
                 .query_map(
-                    params![&eid, &row.id, row.privacy, MAX_ENTITY_PEERS as i64],
-                    |r| r.get(0),
+                    params![&eid, row.privacy, row.seq, MAX_ENTITY_PEERS as i64],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            if peers.is_empty() {
-                continue;
-            }
             let origin = format!("entity:{eid}");
-            for peer in peers {
+            // Pairs spanning the insertion at exactly the previous ring width
+            // are now one step too far apart. Preserve other shared origins.
+            for pair in peers.windows(MAX_ENTITY_PEERS + 1) {
+                unlink.execute(params![&origin, pair[0].0, pair[MAX_ENTITY_PEERS].0])?;
+            }
+            for (peer, _) in peers {
                 insert_link.execute(params![&row.id, &peer, "shared_entity", weight, &origin])?;
                 insert_link.execute(params![&peer, &row.id, "shared_entity", weight, &origin])?;
             }
@@ -381,18 +391,10 @@ fn index_record(db: &Connection, row: &Record, extractor: &dyn EntityExtractor) 
 
 /// Populate derived entity & link rows for a newly published/confirmed memory.
 pub(crate) fn index_memory(db: &Connection, memory_id: &str) -> Result<()> {
-    index_memory_with(db, memory_id, &NoopEntityExtractor)
-}
-
-pub(crate) fn index_memory_with(
-    db: &Connection,
-    memory_id: &str,
-    extractor: &dyn EntityExtractor,
-) -> Result<()> {
     let Some(row) = by_id(db, memory_id)? else {
         return Ok(());
     };
-    index_record(db, &row, extractor)
+    index_record(db, &row)
 }
 
 struct RebuildRow {
@@ -535,12 +537,11 @@ fn load_rebuild_rows(db: &Connection) -> Result<Vec<RebuildRow>> {
 /// Deterministically clear and rebuild all entity/association tables from
 /// authoritative `memories` rows (`privacy IN (0, 1)`) in a single write
 /// transaction with batched SQL statements and cached entity IDs.
-/// Precomputed extractions (from running an external `EntityExtractor` outside
-/// the SQLite write lock) are keyed by `(memory_id, body)` so concurrently
-/// purged or edited memories are never resurrected or mismatched.
-pub(crate) fn rebuild_graph_commit(
+/// External results must still describe the same currently visible input. Keep
+/// local deterministic history available for authorized time-travel queries.
+fn rebuild_graph_commit(
     db: &Connection,
-    mut precomputed: HashMap<String, (String, Extraction)>,
+    mut precomputed: HashMap<String, (Record, Extraction)>,
 ) -> Result<Value> {
     db.execute_batch(
         "DELETE FROM memory_links;
@@ -597,6 +598,7 @@ pub(crate) fn rebuild_graph_commit(
     )?;
 
     let records = load_rebuild_rows(db)?;
+    let at = now();
 
     let mention_batch_sql = multi_row_insert_sql(
         "entity_mentions",
@@ -642,10 +644,18 @@ pub(crate) fn rebuild_graph_commit(
             {
                 continue;
             }
-            let extraction = match precomputed.remove(&row.id) {
-                Some((snap_body, ext)) if snap_body == row.body => ext,
-                _ => extractor::extract_deterministic(&row.body),
-            };
+            let mut extraction = extractor::extract_deterministic(&row.body);
+            if let Some((snapshot, extra)) = precomputed.remove(&row.id)
+                && snapshot.body == row.body
+                && snapshot.kind == row.kind
+                && snapshot.slot == row.slot
+                && snapshot.privacy == row.privacy
+                && Scope::new(db, &at, row.privacy, None)
+                    .current(&row.kind, &row.slot)?
+                    .is_some_and(|head| head.id == row.id && head.seq == snapshot.seq)
+            {
+                extraction = merge_extractions(extraction, extra);
+            }
             if extraction.entities.is_empty() && extraction.edges.is_empty() {
                 continue;
             }
@@ -820,21 +830,37 @@ pub fn rebuild_graph(ledger: &Ledger) -> Result<Value> {
 }
 
 /// Rebuild the derived entity & association graph with a custom [`EntityExtractor`] hook.
-/// Runs all [`EntityExtractor::extract_with_privacy`] calls outside the SQLite
-/// write transaction, then re-reads active memories inside one write transaction
-/// so concurrently purged memories are never resurrected.
+/// Recheck the current version, supporting evidence and expiry immediately
+/// before each external call. Never keep a SQLite transaction open across it.
 pub fn rebuild_graph_with(ledger: &Ledger, extractor: &dyn EntityExtractor) -> Result<Value> {
-    let snapshot = ledger.read(load_rebuild_rows)?;
-    let mut precomputed: HashMap<String, (String, Extraction)> =
-        HashMap::with_capacity(snapshot.len());
-    for row in snapshot {
-        if row.body.is_empty() || matches!(row.action.as_str(), "retract" | "dispute" | "close") {
-            continue;
-        }
-        let det = extractor::extract_deterministic(&row.body);
+    let candidates = ledger.read(|db| {
+        ids(
+            db,
+            "SELECT id FROM memories WHERE state='active' AND privacy IN (0,1)
+         AND action NOT IN ('retract','dispute','close') AND body<>'' ORDER BY seq",
+            [],
+        )
+    })?;
+    let mut precomputed = HashMap::new();
+    for key in candidates {
+        let current = ledger.read(|db| {
+            let Some(row) = by_id(db, &key)? else {
+                return Ok(None);
+            };
+            if !(0..=1).contains(&row.privacy) || row.state != "active" {
+                return Ok(None);
+            }
+            let at = now();
+            let scope = Scope::new(db, &at, row.privacy, None);
+            Ok(scope
+                .current(&row.kind, &row.slot)?
+                .filter(|head| head.id == key))
+        })?;
+        let Some(row) = current else { continue };
         let extra = extractor.extract_with_privacy(&row.body, &row.kind, &row.slot, row.privacy)?;
-        let merged = merge_extractions(det, extra);
-        precomputed.insert(row.id, (row.body, merged));
+        if !extra.entities.is_empty() || !extra.edges.is_empty() {
+            precomputed.insert(key, (row, extra));
+        }
     }
     ledger.write(|db| rebuild_graph_commit(db, precomputed))
 }

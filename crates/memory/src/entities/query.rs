@@ -14,6 +14,8 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
+const MAX_CARD_ROWS: usize = 48;
+
 #[derive(Clone, Debug)]
 struct EntityRow {
     id: String,
@@ -208,6 +210,30 @@ struct RawEdgeRow {
     known_at: String,
 }
 
+/// The stored invalid_at is a present-day index hint. A later correction,
+/// change or retraction can backdate it. At a knowledge cutoff only a
+/// readable revision known by then may shorten the original expiry.
+fn visible_end(scope: &Scope<'_>, row: &Record) -> Result<Option<String>> {
+    let mut end = row.expires.clone();
+    if row.kind == "fact" {
+        let mut revisions = scope.db.prepare_cached(
+            "SELECT id FROM memories WHERE target=?1 AND privacy=?2
+               AND kind='fact' AND state='active' AND decided<=?3
+               AND action IN ('change','correct','retract','dispute')",
+        )?;
+        for key in revisions.query_map(params![row.id, row.privacy, scope.at], |r| {
+            r.get::<_, String>(0)
+        })? {
+            if let Some(next) = scope.readable(&key?)?
+                && end.as_ref().is_none_or(|expiry| next.valid < *expiry)
+            {
+                end = Some(next.valid);
+            }
+        }
+    }
+    Ok(end)
+}
+
 fn parse_lookup(data: &Value) -> Result<EntityLookup<'_>> {
     let id = args::optional(data, "id")?;
     let name = args::optional(data, "name")?;
@@ -266,20 +292,22 @@ pub(crate) fn read_entity_in(db: &Connection, token: &str, data: &Value) -> Resu
 
     for ent in matches {
         // 1. Collect currently visible mentions for this entity.
-        let raw_mentions: Vec<(String, i64, i64)> = {
-            let mut stmt = db.prepare_cached(
-                "SELECT em.memory,em.start,em.end FROM entity_mentions em
+        let mut mention_stmt = db.prepare_cached(
+            "SELECT em.memory,em.start,em.end FROM entity_mentions em
                  JOIN memories m ON m.id=em.memory
                  WHERE em.entity=?1 AND m.state='active' AND m.privacy<=?2
-                 ORDER BY m.seq DESC,em.start ASC LIMIT 48",
-            )?;
-            stmt.query_map(params![&ent.id, access.tier], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-        };
+                 ORDER BY m.seq DESC,em.start ASC",
+        )?;
+        let raw_mentions = mention_stmt.query_map(params![&ent.id, access.tier], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
         let mut mentions = Vec::new();
-        for (mem_id, start, end) in raw_mentions {
+        for mention in raw_mentions {
+            let (mem_id, start, end) = mention?;
             let Some(row) = verify_current_record(&scope, &mem_id, &mut cache)? else {
                 continue;
             };
@@ -287,6 +315,10 @@ pub(crate) fn read_entity_in(db: &Connection, token: &str, data: &Value) -> Resu
                 packet.set_truncated(true);
                 continue;
             };
+            if mentions.len() == MAX_CARD_ROWS {
+                packet.set_truncated(true);
+                break;
+            }
             let mut item = json!({
                 "memory_id": row.id,
                 "kind": row.kind,
@@ -304,30 +336,28 @@ pub(crate) fn read_entity_in(db: &Connection, token: &str, data: &Value) -> Resu
         }
 
         // 2. Collect currently visible bi-temporal edges touching this entity.
-        let raw_edges: Vec<RawEdgeRow> = {
-            let mut stmt = db.prepare_cached(
-                "SELECT src,predicate,dst,memory,valid_from,invalid_at,known_at
+        let mut edge_stmt = db.prepare_cached(
+            "SELECT src,predicate,dst,memory,valid_from,invalid_at,known_at
                  FROM entity_edges
                  WHERE privacy<=?1 AND (src=?2 OR dst=?2)
                    AND valid_from<=?3 AND (invalid_at IS NULL OR invalid_at>?3)
-                 ORDER BY valid_from DESC,known_at DESC LIMIT 48",
-            )?;
-            stmt.query_map(params![access.tier, &ent.id, &at], |r| {
-                Ok(RawEdgeRow {
-                    src: r.get(0)?,
-                    predicate: r.get(1)?,
-                    dst: r.get(2)?,
-                    memory: r.get(3)?,
-                    valid_from: r.get(4)?,
-                    invalid_at: r.get(5)?,
-                    known_at: r.get(6)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-        };
+                 ORDER BY valid_from DESC,known_at DESC,memory,src,predicate,dst",
+        )?;
+        let raw_edges = edge_stmt.query_map(params![access.tier, &ent.id, &at], |r| {
+            Ok(RawEdgeRow {
+                src: r.get(0)?,
+                predicate: r.get(1)?,
+                dst: r.get(2)?,
+                memory: r.get(3)?,
+                valid_from: r.get(4)?,
+                invalid_at: r.get(5)?,
+                known_at: r.get(6)?,
+            })
+        })?;
         let mut peer_ids = HashSet::new();
         let mut live_edges = Vec::new();
         for edge in raw_edges {
+            let mut edge = edge?;
             let Some(row) = verify_current_record(&scope, &edge.memory, &mut cache)? else {
                 continue;
             };
@@ -335,6 +365,11 @@ pub(crate) fn read_entity_in(db: &Connection, token: &str, data: &Value) -> Resu
                 packet.set_truncated(true);
                 continue;
             }
+            if live_edges.len() == MAX_CARD_ROWS {
+                packet.set_truncated(true);
+                break;
+            }
+            edge.invalid_at = visible_end(&scope, &row)?;
             peer_ids.insert(edge.src.clone());
             peer_ids.insert(edge.dst.clone());
             live_edges.push(edge);
@@ -401,16 +436,52 @@ pub(crate) fn read_entity_in(db: &Connection, token: &str, data: &Value) -> Resu
             packet.set_truncated(true);
             continue;
         };
-        let card = json!({
-            "id": ent.id,
-            "canonical": canonical,
-            "kind": ent.kind,
-            "privacy": ent.privacy,
-            "aliases": aliases,
-            "mentions": mentions,
-            "edges": edges_json,
-        });
-        packet.add("entities", card, access.budget, access.budget, false, 1);
+        // Pay for the outer separator and reserve byte before filling the
+        // card. Interleave recent mentions and relations so neither can
+        // consume the entire budget of a high-frequency entity.
+        let available = access
+            .budget
+            .saturating_sub(packet.bytes() + usize::from(!packet.layer("entities").is_empty()) + 1);
+        let mut card = Packet::new(
+            json!({
+                "id": ent.id,
+                "canonical": canonical,
+                "kind": ent.kind,
+                "privacy": ent.privacy,
+                "aliases": [],
+                "mentions": [],
+                "edges": [],
+            }),
+            &["aliases", "mentions", "edges"],
+        );
+        let mut mentions = mentions.into_iter();
+        let mut edges = edges_json.into_iter();
+        let mut aliases = aliases.into_iter().map(Value::String);
+        loop {
+            let batch = [
+                ("mentions", mentions.next()),
+                ("edges", edges.next()),
+                ("aliases", aliases.next()),
+            ];
+            if batch.iter().all(|(_, item)| item.is_none()) {
+                break;
+            }
+            for (layer, item) in batch {
+                if let Some(item) = item
+                    && !card.try_push_raw(layer, item, available)
+                {
+                    packet.set_truncated(true);
+                }
+            }
+        }
+        packet.add(
+            "entities",
+            card.into_value(),
+            access.budget,
+            access.budget,
+            false,
+            1,
+        );
     }
 
     Ok(packet.into_value())
@@ -572,7 +643,7 @@ pub(crate) fn entity_timeline_in(db: &Connection, token: &str, data: &Value) -> 
     let refs_map = fetch_refs(db, &keys)?;
 
     let mut surviving_events: Vec<(String, Value)> = Vec::new();
-    let mut egress_ok_ids: HashSet<String> = HashSet::new();
+    let mut visible_ends = HashMap::new();
     let mut current_ids: HashSet<String> = HashSet::new();
     for (row, status) in readable_records {
         let sources = refs_map.get(&row.id).cloned().unwrap_or_default();
@@ -587,16 +658,17 @@ pub(crate) fn entity_timeline_in(db: &Connection, token: &str, data: &Value) -> 
         if status == "current" {
             current_ids.insert(row.id.clone());
         }
-        egress_ok_ids.insert(row.id.clone());
+        visible_ends.insert(row.id.clone(), visible_end(&scope, &row)?);
         surviving_events.push((row.id, item));
     }
 
     let mut peer_ids = HashSet::new();
     let mut filtered_edges = Vec::new();
-    for edge in raw_edges {
-        if !egress_ok_ids.contains(&edge.memory) {
+    for mut edge in raw_edges {
+        let Some(end) = visible_ends.get(&edge.memory) else {
             continue;
-        }
+        };
+        edge.invalid_at = end.clone();
         let active_now = current_ids.contains(&edge.memory)
             && edge.valid_from.as_str() <= valid_at.as_str()
             && edge
@@ -868,7 +940,7 @@ pub(crate) fn catalog_entity_detail(scope: &Scope<'_>, id: &str) -> Result<Value
     };
 
     let mut readable_records: Vec<(Record, String)> = Vec::new();
-    let mut readable_ids: HashSet<String> = HashSet::new();
+    let mut visible_ends = HashMap::new();
     let mut current_ids: HashSet<String> = HashSet::new();
     for mid in mem_ids {
         let Some(row) = scope.readable(&mid)? else {
@@ -878,7 +950,7 @@ pub(crate) fn catalog_entity_detail(scope: &Scope<'_>, id: &str) -> Result<Value
         if status == "current" {
             current_ids.insert(row.id.clone());
         }
-        readable_ids.insert(row.id.clone());
+        visible_ends.insert(row.id.clone(), visible_end(scope, &row)?);
         readable_records.push((row, status));
     }
 
@@ -903,7 +975,7 @@ pub(crate) fn catalog_entity_detail(scope: &Scope<'_>, id: &str) -> Result<Value
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })? {
             let (alias, mem_id) = row?;
-            if readable_ids.contains(&mem_id) && alias_seen.insert(alias.clone()) {
+            if visible_ends.contains_key(&mem_id) && alias_seen.insert(alias.clone()) {
                 aliases.push(alias);
             }
         }
@@ -932,10 +1004,11 @@ pub(crate) fn catalog_entity_detail(scope: &Scope<'_>, id: &str) -> Result<Value
 
     let mut peer_ids = HashSet::new();
     let mut visible_edges = Vec::new();
-    for edge in raw_edges {
-        if !readable_ids.contains(&edge.memory) {
+    for mut edge in raw_edges {
+        let Some(end) = visible_ends.get(&edge.memory) else {
             continue;
-        }
+        };
+        edge.invalid_at = end.clone();
         peer_ids.insert(edge.src.clone());
         peer_ids.insert(edge.dst.clone());
         visible_edges.push(edge);
@@ -1013,7 +1086,7 @@ pub(crate) fn catalog_entity_detail(scope: &Scope<'_>, id: &str) -> Result<Value
             "current": status == "current",
             "text": row.body,
             "valid_from": row.valid,
-            "invalid_at": row.expires,
+            "invalid_at": visible_ends.get(&row.id),
             "known_at": known_at,
         });
         if let Some(first_edge) = edges_by_memory.get(&row.id).and_then(|v| v.first()) {
