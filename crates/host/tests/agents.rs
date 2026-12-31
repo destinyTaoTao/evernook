@@ -236,6 +236,40 @@ fn pre_compact_retries_completed_turns_without_touching_a_staged_prompt() {
     assert_eq!(agent.hook(&event("PreCompact", "3")).unwrap(), json!({}));
     assert_eq!(counts(&agent), (json!(0), json!(0)));
     assert_eq!(agent.flush().unwrap()["delivered"], 0);
+    // Regression (#73): a rejected current-turn reply during PreCompact (e.g.
+    // sensitive_turn or source_conflict) must still flush unrelated ready turns
+    // and must not fail/block compaction.
+    drop(_server);
+    let offline2 = serve(&ledger, port, |_, _, _| Err("service_unavailable".into())).unwrap();
+    agent.hook(&event("UserPromptSubmit", "4")).unwrap();
+    assert_eq!(
+        agent.hook(&event("Stop", "4")).unwrap_err().0,
+        "turn_queued:service_unavailable"
+    );
+    agent.hook(&event("UserPromptSubmit", "5")).unwrap();
+    assert_eq!(counts(&agent), (json!(1), json!(1)));
+    drop(offline2);
+    let _server2 = host(&ledger, port);
+    let mut sensitive_compact = event("PreCompact", "5");
+    sensitive_compact["last_assistant_message"] = json!("密码：合成");
+    assert_eq!(agent.hook(&sensitive_compact).unwrap(), json!({}));
+    assert_eq!(counts(&agent), (json!(0), json!(0)));
+    assert_eq!(agent.flush().unwrap()["delivered"], 0);
+    // Same guarantee when PreCompact collides with an already-queued turn (source_conflict).
+    drop(_server2);
+    let offline3 = serve(&ledger, port, |_, _, _| Err("service_unavailable".into())).unwrap();
+    agent.hook(&event("UserPromptSubmit", "6")).unwrap();
+    assert_eq!(
+        agent.hook(&event("Stop", "6")).unwrap_err().0,
+        "turn_queued:service_unavailable"
+    );
+    drop(offline3);
+    let _server3 = host(&ledger, port);
+    let mut conflict_compact = event("PreCompact", "6");
+    conflict_compact["last_assistant_message"] = json!("不同回答");
+    assert_eq!(agent.hook(&conflict_compact).unwrap(), json!({}));
+    assert_eq!(counts(&agent), (json!(0), json!(0)));
+    assert_eq!(agent.flush().unwrap()["delivered"], 0);
     let mut sub = compact.clone();
     sub["agent_id"] = json!("child");
     assert_eq!(agent.hook(&sub).unwrap(), json!({}));

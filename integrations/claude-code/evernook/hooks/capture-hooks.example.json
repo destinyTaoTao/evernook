@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${EVERNOOK_BIN}\" agent-hook \"${EVERNOOK_CAPTURE_PROFILE}\"",
+            "command": "\"${EVERNOOK_BIN}\" agent-hook -- \"${EVERNOOK_CAPTURE_PROFILE}\"",
             "timeout": 8
           }
         ]
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${EVERNOOK_BIN}\" agent-hook \"${EVERNOOK_CAPTURE_PROFILE}\"",
+            "command": "\"${EVERNOOK_BIN}\" agent-hook -- \"${EVERNOOK_CAPTURE_PROFILE}\"",
             "timeout": 8
           }
         ]
@@ -28,7 +28,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${EVERNOOK_BIN}\" agent-hook \"${EVERNOOK_CAPTURE_PROFILE}\"",
+            "command": "\"${EVERNOOK_BIN}\" agent-hook -- \"${EVERNOOK_CAPTURE_PROFILE}\"",
             "timeout": 3
           }
         ]
@@ -39,7 +39,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${EVERNOOK_BIN}\" agent-hook \"${EVERNOOK_CAPTURE_PROFILE}\"",
+            "command": "\"${EVERNOOK_BIN}\" agent-hook -- \"${EVERNOOK_CAPTURE_PROFILE}\"",
             "timeout": 8
           }
         ]

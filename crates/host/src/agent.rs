@@ -422,9 +422,10 @@ impl Agent {
 
     /// Compaction may drop the turns the host still shows. If the payload also
     /// carries a completed reply for a staged turn, finalize it first; then
-    /// retry any completed turns queued during an outage. A staged prompt
-    /// without a reply stays for the `Stop` that follows, and an unreachable
-    /// service never blocks compaction.
+    /// always retry any completed turns queued during an outage. Non-fatal
+    /// rejections of the current turn (e.g. sensitive text or source conflict)
+    /// are swallowed after flushing so unrelated queued turns are never
+    /// stranded and compaction is never blocked.
     fn before_compaction(&self, data: &Value, field: &str) -> Result<Value> {
         let has_reply = data["session_id"].is_string()
             && data[field].is_string()
@@ -435,23 +436,34 @@ impl Agent {
                 data.get("stop_hook_active"),
                 None | Some(Value::Null | Value::Bool(false))
             );
+        let mut stop_err = None;
         if has_reply {
             let mut stop = data.clone();
             stop["hook_event_name"] = json!("Stop");
             if let Err(e) = self.hook(&stop)
                 && !e.0.starts_with("turn_queued:")
+                && !matches!(
+                    e.0.as_str(),
+                    "sensitive_turn" | "source_conflict" | "invalid_text" | "invalid_identifier"
+                )
             {
-                return Err(e);
+                stop_err = Some(e);
             }
         }
-        if !self.folder.join("outbox.sqlite3").try_exists()? {
+        let flush_res = if !self.folder.join("outbox.sqlite3").try_exists()? {
             Self::checked_outbox(&self.folder, false)?;
-            return Ok(json!({}));
+            Ok(json!({}))
+        } else {
+            match self.flush() {
+                Err(e) if !e.0.starts_with("turn_queued:") => Err(e),
+                _ => Ok(json!({})),
+            }
+        };
+        flush_res?;
+        if let Some(err) = stop_err {
+            return Err(err);
         }
-        match self.flush() {
-            Err(e) if !e.0.starts_with("turn_queued:") => Err(e),
-            _ => Ok(json!({})),
-        }
+        Ok(json!({}))
     }
 
     fn deliver(&self, id: &str, bytes: &[u8]) -> Result<Value> {

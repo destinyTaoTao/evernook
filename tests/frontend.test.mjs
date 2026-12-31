@@ -645,8 +645,9 @@ test("model UI supports protocol picker, timeout, local private fallback, per-ta
   assert.equal(calls.at(-1).routes.dream.protocol, "gemini");
 });
 
-test("model probe tests unsaved routes without consent and surfaces ok, missing model, and error states", async () => {
+test("model probe gates remote routes on consent and surfaces ok, missing model, and error states", async () => {
   const probes = [];
+  let config = {mode:"off", base_url:"", model:"", key_env:"", micro:false, dream:false, at:"21:00"};
   let reply = {ok:true, reachable:true, protocol:"ollama", route:"local", model:"qwen2.5:7b",
     model_available:true, models:["qwen2.5:7b", "bge-m3"], latency_ms:14};
   const {el, run} = await desktop(action => {
@@ -654,8 +655,11 @@ test("model probe tests unsaved routes without consent and surfaces ok, missing 
       probes.push(action);
       return reply;
     }
-    return {config:{mode:"off", base_url:"", model:"", key_env:"", micro:false, dream:false, at:"21:00"},
-      jobs:{}, recent:[], running:false};
+    if (action.op === "configure") {
+      const {op, consent, ...rest} = action;
+      config = rest;
+    }
+    return {config, jobs:{}, recent:[], running:false};
   });
   await run("models.refresh()");
   const form = el("model-form");
@@ -670,6 +674,8 @@ test("model probe tests unsaved routes without consent and surfaces ok, missing 
   edit("model-url", "http://127.0.0.1:11434");
   edit("model-name", "qwen2.5:7b");
   edit("model-timeout", "10");
+  // Local probe works without consent and omits consent field
+  assert.equal(el("model-probe").disabled, false);
   await el("model-probe").onclick();
   assert.deepEqual(probes.at(-1), {
     op:"model_probe", base_url:"http://127.0.0.1:11434", remote:false,
@@ -696,6 +702,68 @@ test("model probe tests unsaved routes without consent and surfaces ok, missing 
   await el("model-probe").onclick();
   assert.equal(probes.length, before);
   assert.match(el("model-probe-status").textContent, /回环/);
+
+  // Remote probe (#72) stays disabled until consent is ticked, then sends consent: true
+  edit("model-mode", "remote");
+  edit("model-protocol", "anthropic");
+  edit("model-url", "https://api.anthropic.com");
+  edit("model-name", "claude-sonnet");
+  edit("model-env", "ANTHROPIC_API_KEY");
+  edit("model-micro", true);
+  assert.equal(el("model-probe").disabled, true);
+  await el("model-probe").onclick();
+  assert.equal(probes.length, before);
+  edit("model-consent", true);
+  assert.equal(el("model-probe").disabled, false);
+  reply = {ok:true, reachable:true, protocol:"anthropic", route:"remote", model:"claude-sonnet",
+    model_available:true, models:["claude-sonnet"], latency_ms:21};
+  await el("model-probe").onclick();
+  assert.deepEqual(probes.at(-1), {
+    op:"model_probe", base_url:"https://api.anthropic.com", remote:true, consent:true,
+    model:"claude-sonnet", key_env:"ANTHROPIC_API_KEY", protocol:"anthropic", timeout:10
+  });
+  // After saving, ticking consent enables remote probe without marking the form dirty
+  await form.onsubmit(submit);
+  assert.equal(run("models.dirty()"), false);
+  assert.equal(el("model-authorization").hidden, false);
+  assert.equal(el("model-probe").disabled, true);
+  edit("model-consent", true);
+  assert.equal(run("models.dirty()"), false);
+  assert.equal(el("model-save").disabled, true);
+  assert.equal(el("model-probe").disabled, false);
+});
+
+test("desktop agents tab supports all 14 adapters, syncs hosts catalog, and gates read-only capture", async () => {
+  const calls = [];
+  const {el, run} = await desktop(action => {
+    calls.push(action);
+    if (action.op === "hosts") {
+      return {hosts:[
+        {id:"codex", name:"Codex", file:"config.toml", capture:["hooks","submit"], hint:"codex hint"},
+        {id:"cursor", name:"Cursor", file:"mcp.json", capture:[], hint:"cursor hint"},
+        {id:"gemini-cli", name:"Gemini CLI", file:"settings.json", capture:[], hint:"gemini hint"}
+      ]};
+    }
+    if (action.op === "profiles") return {profiles:[]};
+    if (action.op === "connect") return {host:action.host, capture:action.capture, files:["mcp.json"]};
+    return {};
+  });
+  // Provide real radio option objects for capture gating check
+  const radios = ["off", "normal", "private"].map(value => ({value, disabled:false}));
+  el("pair").elements.capture = Object.assign(radios, {value:"off"});
+  assert.equal(el("host-list").children.length, 14);
+  run('page("agents")');
+  await settled();
+  assert.ok(calls.some(c => c.op === "hosts"));
+  run('selectHost("cursor")');
+  assert.equal(el("agent-heading").textContent, "Cursor");
+  assert.equal(el("agent-file").textContent, "mcp.json");
+  assert.equal(el("pair").elements.capture.value, "off");
+  assert.equal(radios[0].disabled, false);
+  assert.equal(radios[1].disabled, true);
+  assert.equal(radios[2].disabled, true);
+  await el("pair").onsubmit(submit);
+  assert.deepEqual(calls.find(c => c.op === "connect"), {op:"connect", host:"cursor", capture:"off"});
 });
 
 test("observer web HTML has unique ids and entity view renders list, timeline, edges and handles withdrawal", async () => {
