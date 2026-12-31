@@ -231,6 +231,14 @@ fn desktop_activity_counts_successful_mcp_reads_per_entry_and_ignores_probes() {
         ("recall", json!({"query":"synthetic-query"}), 1, false),
         ("read_topic", json!({"topic":"软件开发"}), 2, false),
         ("read_fact", json!({"slot":"unassigned"}), 3, false),
+        ("read_items", json!({"ids":["missing-id"]}), 4, false),
+        ("entity", json!({"name":"PRJ-402"}), 5, false),
+        (
+            "entity",
+            json!({"name":"PRJ-402","timeline":true}),
+            6,
+            false,
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -243,7 +251,7 @@ fn desktop_activity_counts_successful_mcp_reads_per_entry_and_ignores_probes() {
     }
     mcp.finish();
     check_activity(&activity(&mut app, "flush", "generic"), 0, 0);
-    check_activity(&activity(&mut app, "flush", "codex"), 3, 0);
+    check_activity(&activity(&mut app, "flush", "codex"), 6, 0);
     app.stop();
 }
 

@@ -218,6 +218,7 @@ impl Backend for DirectBackend<'_> {
             suppress(db, evidence_id)?;
             Ok(())
         })?;
+        evernook_memory::invalidate_read_cache(&self.ledger.identity);
         Ok(json!({"id": evidence_id, "suppressed": true}))
     }
 }
@@ -376,7 +377,7 @@ pub(crate) fn handle(
                 token,
                 principal: &principal,
             };
-            let session = Session::new(&backend, true, false);
+            let session = Session::new(&backend, true, true);
             let Some(reply) = session.response(&message) else {
                 let mut resp = HttpResponse::empty("202 Accepted", keep_alive);
                 if let Some(sid) = active_session {

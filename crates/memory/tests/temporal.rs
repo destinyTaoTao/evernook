@@ -558,3 +558,94 @@ fn non_temporal_queries_preserve_exact_order_parity_with_zero_temporal_interfere
     assert_eq!(lex_ids[0], m_roast_exact);
     assert!(lex_ids.contains(&m_roast_partial.as_str()));
 }
+
+#[test]
+fn invalid_date_ranges_fall_back_to_valid_cues_and_since_year_spans_to_present() {
+    let f = Book::create();
+    let (_, m_2024) = publish_at(
+        &f,
+        "episode",
+        "log.2024",
+        "旧版巡检档案归档于二零二四年。",
+        "2024-05-01T10:00:00+08:00",
+        "2024-05-01T10:00:00+08:00",
+        0,
+        json!({}),
+    );
+    let (_, m_2025) = publish_at(
+        &f,
+        "episode",
+        "log.2025",
+        "完成春季版本架构整理与脚本备份。",
+        "2025-07-05T10:00:00+08:00",
+        "2025-07-05T10:00:00+08:00",
+        0,
+        json!({}),
+    );
+    let (_, m_2026_yest) = publish_at(
+        &f,
+        "episode",
+        "log.yest",
+        "核对了西门会场的灯光布置方案。",
+        "2026-04-14T15:00:00+08:00",
+        "2026-04-14T15:00:00+08:00",
+        0,
+        json!({}),
+    );
+    let (_, m_2026_today) = publish_at(
+        &f,
+        "episode",
+        "log.today",
+        "凌晨零点半复核了上线检查清单。",
+        "2026-04-15T00:30:00+08:00",
+        "2026-04-15T00:30:00+08:00",
+        0,
+        json!({}),
+    );
+
+    // Anchor: 2026-04-15T00:30:00+08:00.
+    let anchor = "2026-04-14T16:30:00Z";
+
+    // Invalid ISO range + "昨天" recovers yesterday's memory.
+    let yest_pkt = f
+        .recall(
+            "context",
+            json!({"query": "2026-02-30..2026-03-01 昨天发生了什么", "as_of": anchor, "budget": 8192}),
+        )
+        .unwrap();
+    assert_eq!(memory_ids(&yest_pkt)[0], m_2026_yest, "packet: {yest_pkt}");
+
+    // Invalid Chinese month-day range + "今天" recovers today's memory.
+    let today_pkt = f
+        .recall(
+            "context",
+            json!({"query": "3月32日到15日 今天记录", "as_of": anchor, "budget": 8192}),
+        )
+        .unwrap();
+    assert_eq!(
+        memory_ids(&today_pkt)[0],
+        m_2026_today,
+        "packet: {today_pkt}"
+    );
+
+    // "since 2025" covers both 2025 and 2026 memories up through anchor, excluding 2024.
+    let since_pkt = f
+        .recall(
+            "context",
+            json!({"query": "updates since 2025", "as_of": anchor, "budget": 8192}),
+        )
+        .unwrap();
+    let since_ids = memory_ids(&since_pkt);
+    assert!(
+        since_ids.contains(&m_2025.as_str()),
+        "missing 2025: {since_pkt}"
+    );
+    assert!(
+        since_ids.contains(&m_2026_today.as_str()),
+        "missing 2026 today (since 2025 must not cap at 2026-01-01): {since_pkt}"
+    );
+    assert!(
+        !since_ids.contains(&m_2024.as_str()),
+        "should exclude 2024: {since_pkt}"
+    );
+}

@@ -399,3 +399,77 @@ fn client_rejects_oversized_response_headers_and_ambiguous_framing() {
     }
     server.join().unwrap();
 }
+
+#[test]
+fn recall_as_of_roundtrips_through_embedded_and_rest_clients() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let engine = EmbeddedEngine::create(tmp.path().join("sdk-as-of"))?;
+    let writer = engine.pair("writer", &["capture"])?;
+    let reader_tok = engine.pair("reader", &["recall"])?;
+
+    let old_text = "实验室门禁编号是 LAB-101。";
+    let old_ev = engine.capture_evidence(&writer, &EvidenceRequest::user("s1", "old", old_text))?;
+    let old_id = engine.ledger().write(|db| {
+        propose(
+            db,
+            &json!({
+                "kind": "fact",
+                "slot": "lab_badge",
+                "text": old_text,
+                "valid_at": "2025-01-01T00:00:00Z",
+                "refs": [{"id": old_ev.id, "start": 0, "end": old_text.chars().count(), "quote": old_text}]
+            }),
+        )
+    })?;
+    memory::owner(
+        engine.ledger(),
+        "owner_decide",
+        &json!({"id": old_id, "accept": true}),
+    )?;
+
+    let new_text = "实验室门禁编号改成了 LAB-202。";
+    let new_ev = engine.capture_evidence(&writer, &EvidenceRequest::user("s1", "new", new_text))?;
+    let new_id = engine.ledger().write(|db| {
+        propose(
+            db,
+            &json!({
+                "kind": "fact",
+                "slot": "lab_badge",
+                "action": "change",
+                "target": old_id,
+                "text": new_text,
+                "valid_at": "2025-06-01T00:00:00Z",
+                "refs": [{"id": new_ev.id, "start": 0, "end": new_text.chars().count(), "quote": new_text}]
+            }),
+        )
+    })?;
+    memory::owner(
+        engine.ledger(),
+        "owner_decide",
+        &json!({"id": new_id, "accept": true}),
+    )?;
+
+    let ledger = engine.ledger().clone();
+    let server = serve(engine.ledger(), 0, move |token, op, args| {
+        memory::rpc(&ledger, token, op, args)
+    })?;
+    let client = EverNookClient::new(server.port(), &reader_tok)?;
+
+    let point = "2025-03-01T00:00:00Z";
+    let expected_ts = evernook_storage::timestamp(point)?;
+    let req = RecallRequest::new("门禁编号").as_of(point);
+
+    let embedded_hist = engine.recall(&reader_tok, &req)?;
+    assert_eq!(embedded_hist.as_of.as_deref(), Some(expected_ts.as_str()));
+    assert!(embedded_hist.memories.iter().any(|m| m["id"] == old_id));
+
+    let rest_hist = client.recall(&req)?;
+    assert_eq!(rest_hist.as_of.as_deref(), Some(expected_ts.as_str()));
+    assert!(rest_hist.memories.iter().any(|m| m["id"] == old_id));
+
+    let current = client.recall(&RecallRequest::new("门禁编号"))?;
+    assert_eq!(current.as_of, None);
+    assert!(current.memories.iter().any(|m| m["id"] == new_id));
+
+    Ok(())
+}

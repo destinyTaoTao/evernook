@@ -36,7 +36,8 @@ impl Activity {
     fn record(&self, token: &str, op: &str, reply: &Value) {
         // Pairing probes (memory_map, capture.receipt) and replays stay invisible.
         let read = match op {
-            "context" | "read_topic" | "read_fact" => true,
+            "context" | "read_topic" | "read_fact" | "read_items" | "entity"
+            | "entity_timeline" => true,
             "capture.turn" if reply["created"] == true => false,
             _ => return,
         };

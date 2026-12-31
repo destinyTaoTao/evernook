@@ -380,7 +380,7 @@ pub fn parse_temporal_window(query: &str, anchor: DateTime<FixedOffset>) -> Opti
     let has_digit = trimmed.bytes().any(|b| b.is_ascii_digit());
     let has_ascii_alpha = trimmed.bytes().any(|b| b.is_ascii_alphabetic());
     let has_zh_date = trimmed.contains(['年', '月', '日', '号']);
-    let blocked = ignored_spans(trimmed);
+    let mut blocked = ignored_spans(trimmed);
     let offset = *anchor.offset();
     let today = anchor.date_naive();
 
@@ -391,12 +391,19 @@ pub fn parse_temporal_window(query: &str, anchor: DateTime<FixedOffset>) -> Opti
         )
         .captures_iter(trimmed)
         {
-            let full = cap.get(0)?;
-            if overlaps(&full.range(), &blocked) || !ascii_boundary_ok(trimmed, &full.range()) {
+            let Some(full) = cap.get(0) else {
+                continue;
+            };
+            if !ascii_boundary_ok(trimmed, &full.range()) {
                 continue;
             }
-            let y1: i32 = cap["y1"].parse().ok()?;
-            let m1: u32 = cap["m1"].parse().ok()?;
+            let (Ok(y1), Ok(m1), Ok(m2)) = (
+                cap["y1"].parse::<i32>(),
+                cap["m1"].parse::<u32>(),
+                cap["m2"].parse::<u32>(),
+            ) else {
+                continue;
+            };
             if !valid_year(y1) || !(1..=12).contains(&m1) {
                 continue;
             }
@@ -405,16 +412,28 @@ pub fn parse_temporal_window(query: &str, anchor: DateTime<FixedOffset>) -> Opti
                 .name("y2")
                 .and_then(|m| m.as_str().parse().ok())
                 .unwrap_or(y1);
-            let m2: u32 = cap["m2"].parse().ok()?;
             let d2: Option<u32> = cap.name("d2").and_then(|m| m.as_str().parse().ok());
             if !valid_year(y2) || !(1..=12).contains(&m2) {
                 continue;
             }
-            let start = NaiveDate::from_ymd_opt(y1, m1, d1.unwrap_or(1))?;
-            let end = match d2 {
-                Some(day) => NaiveDate::from_ymd_opt(y2, m2, day)?.succ_opt()?,
-                None => next_month_first(y2, m2)?,
+            // Validate calendar dates before checking `blocked` so an invalid
+            // ISO date (which `masked_spans` may tag as a phone number) still
+            // suppresses the entire malformed range rather than leaking its
+            // second endpoint into Rule 2.
+            let Some(start) = NaiveDate::from_ymd_opt(y1, m1, d1.unwrap_or(1)) else {
+                blocked.push(full.range());
+                continue;
             };
+            let Some(end) = (match d2 {
+                Some(day) => NaiveDate::from_ymd_opt(y2, m2, day).and_then(|d| d.succ_opt()),
+                None => next_month_first(y2, m2),
+            }) else {
+                blocked.push(full.range());
+                continue;
+            };
+            if overlaps(&full.range(), &blocked) {
+                continue;
+            }
             if let Some(w) = day_window(start, end, offset, "explicit_range") {
                 return Some(w);
             }
@@ -428,12 +447,15 @@ pub fn parse_temporal_window(query: &str, anchor: DateTime<FixedOffset>) -> Opti
         )
         .captures_iter(trimmed)
         {
-            let full = cap.get(0)?;
+            let Some(full) = cap.get(0) else {
+                continue;
+            };
             if overlaps(&full.range(), &blocked) {
                 continue;
             }
-            let y1: i32 = cap["y1"].parse().ok()?;
-            let m1: u32 = cap["m1"].parse().ok()?;
+            let (Ok(y1), Ok(m1)) = (cap["y1"].parse::<i32>(), cap["m1"].parse::<u32>()) else {
+                continue;
+            };
             if !valid_year(y1) || !(1..=12).contains(&m1) {
                 continue;
             }
@@ -451,10 +473,16 @@ pub fn parse_temporal_window(query: &str, anchor: DateTime<FixedOffset>) -> Opti
             if !valid_year(y2) || !(1..=12).contains(&end_month) {
                 continue;
             }
-            let start = NaiveDate::from_ymd_opt(y1, m1, d1.unwrap_or(1))?;
-            let end = match d2 {
-                Some(day) => NaiveDate::from_ymd_opt(y2, end_month, day)?.succ_opt()?,
-                None => next_month_first(y2, end_month)?,
+            let Some(start) = NaiveDate::from_ymd_opt(y1, m1, d1.unwrap_or(1)) else {
+                blocked.push(full.range());
+                continue;
+            };
+            let Some(end) = (match d2 {
+                Some(day) => NaiveDate::from_ymd_opt(y2, end_month, day).and_then(|d| d.succ_opt()),
+                None => next_month_first(y2, end_month),
+            }) else {
+                blocked.push(full.range());
+                continue;
             };
             if let Some(w) = day_window(start, end, offset, "explicit_range") {
                 return Some(w);
@@ -469,26 +497,39 @@ pub fn parse_temporal_window(query: &str, anchor: DateTime<FixedOffset>) -> Opti
         )
         .captures_iter(trimmed)
         {
-            let full = cap.get(0)?;
+            let Some(full) = cap.get(0) else {
+                continue;
+            };
             if overlaps(&full.range(), &blocked)
                 || trimmed[..full.start()].ends_with(|c: char| c.is_ascii_digit())
             {
                 continue;
             }
-            let m1: u32 = cap["m1"].parse().ok()?;
-            let d1: u32 = cap["d1"].parse().ok()?;
+            let (Ok(m1), Ok(d1), Ok(d2)) = (
+                cap["m1"].parse::<u32>(),
+                cap["d1"].parse::<u32>(),
+                cap["d2"].parse::<u32>(),
+            ) else {
+                continue;
+            };
             let m2: u32 = cap
                 .name("m2")
                 .and_then(|m| m.as_str().parse().ok())
                 .unwrap_or(m1);
-            let d2: u32 = cap["d2"].parse().ok()?;
-            let start = resolve_month_day_year(today, m1, d1)?;
+            let Some(start) = resolve_month_day_year(today, m1, d1) else {
+                blocked.push(full.range());
+                continue;
+            };
             let end_year = if (m2, d2) < (m1, d1) {
                 start.year() + 1
             } else {
                 start.year()
             };
-            let end = NaiveDate::from_ymd_opt(end_year, m2, d2)?.succ_opt()?;
+            let Some(end) = NaiveDate::from_ymd_opt(end_year, m2, d2).and_then(|d| d.succ_opt())
+            else {
+                blocked.push(full.range());
+                continue;
+            };
             if let Some(w) = day_window(start, end, offset, "explicit_range") {
                 return Some(w);
             }
@@ -639,12 +680,17 @@ pub fn parse_temporal_window(query: &str, anchor: DateTime<FixedOffset>) -> Opti
     }
     if has_digit && trimmed.contains('年') && trimmed.contains('月') {
         for cap in re!(r"(?P<y>\d{4})年(?P<m>\d{1,2})月").captures_iter(trimmed) {
-            let full = cap.get(0)?;
-            if overlaps(&full.range(), &blocked) {
+            let Some(full) = cap.get(0) else {
+                continue;
+            };
+            if overlaps(&full.range(), &blocked)
+                || re!(r"^\d{1,2}[日号]").is_match(&trimmed[full.end()..])
+            {
                 continue;
             }
-            let y: i32 = cap["y"].parse().ok()?;
-            let m: u32 = cap["m"].parse().ok()?;
+            let (Ok(y), Ok(m)) = (cap["y"].parse::<i32>(), cap["m"].parse::<u32>()) else {
+                continue;
+            };
             if valid_year(y)
                 && (1..=12).contains(&m)
                 && let Some(start) = NaiveDate::from_ymd_opt(y, m, 1)
@@ -918,8 +964,12 @@ pub fn parse_temporal_window(query: &str, anchor: DateTime<FixedOffset>) -> Opti
         for cap in re!(r"(?P<m>1[0-2]|[1-9]|十[一二]|[一二三四五六七八九十])月(?:份)?")
             .captures_iter(trimmed)
         {
-            let full = cap.get(0)?;
-            if overlaps(&full.range(), &blocked) {
+            let Some(full) = cap.get(0) else {
+                continue;
+            };
+            if overlaps(&full.range(), &blocked)
+                || re!(r"^\d{1,2}[日号]").is_match(&trimmed[full.end()..])
+            {
                 continue;
             }
             let prefix = &trimmed[..full.start()];
@@ -964,22 +1014,39 @@ pub fn parse_temporal_window(query: &str, anchor: DateTime<FixedOffset>) -> Opti
         }
     }
     if has_ascii_alpha && has_digit {
-        for cap in re!(r"(?i)\b(?:in|during|from|since)\s+(?P<y>(?:19[7-9]\d|20\d\d|2100))\b")
+        for cap in re!(r"(?i)\b(?P<prep>in|during|from|since)\s+(?P<y>(?:19[7-9]\d|20\d\d|2100))\b")
             .captures_iter(trimmed)
         {
-            let full = cap.get(0)?;
+            let Some(full) = cap.get(0) else {
+                continue;
+            };
             if overlaps(&full.range(), &blocked) {
                 continue;
             }
             if trimmed[full.end()..].starts_with(['-', '/', '.']) {
                 continue;
             }
-            let y: i32 = cap["y"].parse().ok()?;
-            if let Some(start) = NaiveDate::from_ymd_opt(y, 1, 1)
-                && let Some(end) = NaiveDate::from_ymd_opt(y + 1, 1, 1)
-                && let Some(w) = day_window(start, end, offset, "explicit_year")
-            {
-                return Some(w);
+            let Ok(y) = cap["y"].parse::<i32>() else {
+                continue;
+            };
+            let is_since = cap["prep"].eq_ignore_ascii_case("since");
+            if let Some(start) = NaiveDate::from_ymd_opt(y, 1, 1) {
+                let (end, kind) = if is_since {
+                    (
+                        today
+                            .succ_opt()
+                            .filter(|d| *d > start)
+                            .or_else(|| NaiveDate::from_ymd_opt(y + 1, 1, 1)),
+                        "explicit_range",
+                    )
+                } else {
+                    (NaiveDate::from_ymd_opt(y + 1, 1, 1), "explicit_year")
+                };
+                if let Some(end) = end
+                    && let Some(w) = day_window(start, end, offset, kind)
+                {
+                    return Some(w);
+                }
             }
         }
     }
@@ -1185,5 +1252,58 @@ mod tests {
         assert!(parse_temporal_window("陶艺教室的预约编号", now_utc).is_none());
         assert!(parse_temporal_window("May I ask about Rust?", now_utc).is_none());
         assert!(parse_temporal_window("连续三个月坚持跑步", now_utc).is_none());
+    }
+
+    #[test]
+    fn skips_invalid_calendar_dates_in_ranges_and_resolves_since_year_open_ended() {
+        let now_cn = anchor("2026-04-15T00:30:00+08:00");
+        let expected_today = parse_temporal_window("今天记录", now_cn).unwrap();
+        let expected_yesterday = parse_temporal_window("昨天发生了什么", now_cn).unwrap();
+
+        // Invalid calendar dates inside range patterns must not abort parsing of valid cues.
+        assert_eq!(
+            parse_temporal_window("2026-02-30..2026-03-01 昨天发生了什么", now_cn).unwrap(),
+            expected_yesterday
+        );
+        assert_eq!(
+            parse_temporal_window("3月32日到15日 今天记录", now_cn).unwrap(),
+            expected_today
+        );
+        assert_eq!(
+            parse_temporal_window("2026年2月30日到3月1日 昨天发生了什么", now_cn).unwrap(),
+            expected_yesterday
+        );
+        assert_eq!(
+            parse_temporal_window("2026年2月30日 昨天发生了什么", now_cn).unwrap(),
+            expected_yesterday
+        );
+
+        // A valid subsequent range in the same query is still resolved.
+        let second_range =
+            parse_temporal_window("2026-02-30..2026-03-01 2026-04-01..2026-04-05 进度", now_cn)
+                .unwrap();
+        assert_eq!(second_range.start, "2026-03-31T16:00:00.000000+00:00");
+        assert_eq!(second_range.end, "2026-04-05T16:00:00.000000+00:00");
+        assert_eq!(second_range.kind, "explicit_range");
+
+        // Standalone invalid dates/ranges without any valid cue return None.
+        assert!(parse_temporal_window("2026-02-30..2026-03-01", now_cn).is_none());
+        assert!(parse_temporal_window("3月32日 发生了什么", now_cn).is_none());
+
+        // "since YYYY" covers YYYY-01-01 through local today (today+1 exclusive), not capped at YYYY+1-01-01.
+        let since_2025 = parse_temporal_window("what changed since 2025?", now_cn).unwrap();
+        assert_eq!(since_2025.start, "2024-12-31T16:00:00.000000+00:00");
+        assert_eq!(since_2025.end, "2026-04-15T16:00:00.000000+00:00");
+        assert_eq!(since_2025.kind, "explicit_range");
+
+        let since_2026 = parse_temporal_window("milestones since 2026", now_cn).unwrap();
+        assert_eq!(since_2026.start, "2025-12-31T16:00:00.000000+00:00");
+        assert_eq!(since_2026.end, "2026-04-15T16:00:00.000000+00:00");
+
+        // "in 2025" remains strictly bounded to calendar year 2025.
+        let in_2025 = parse_temporal_window("notes in 2025", now_cn).unwrap();
+        assert_eq!(in_2025.start, "2024-12-31T16:00:00.000000+00:00");
+        assert_eq!(in_2025.end, "2025-12-31T16:00:00.000000+00:00");
+        assert_eq!(in_2025.kind, "explicit_year");
     }
 }

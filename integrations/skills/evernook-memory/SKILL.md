@@ -6,10 +6,11 @@ description: Use when the user refers to earlier conversations, saved preference
 # EverNook memory
 
 EverNook is a local, owner-controlled memory ledger. The `evernook` MCP server
-exposes four **read-only** tools: `memory_map`, `recall`, `read_topic` and
-`read_fact`. They never write, never raise privacy and only return content the
-pairing may see. Saving a conversation is not your job: it happens only if the
-owner enabled capture for this host outside the conversation.
+exposes six **read-only** tools by default: `memory_map`, `recall`,
+`read_topic`, `read_fact`, `read_items` and `entity`. They never write, never
+raise privacy and only return content the pairing may see. Saving a
+conversation is not your job: it happens only if the owner enabled capture for
+this host outside the conversation.
 
 ## When to call it
 
@@ -27,10 +28,17 @@ Do not call it for general knowledge, or to "check" every turn.
    user named (the object and the attribute, in the user's language). Leave
    `topic` out unless the user restricted it; put item names in `query`, not
    in `topic`. Use `deep=true` only when you need the related original quotes.
-3. **Drill down.** `read_topic` with a topic from the map or a receipt lists
-   current memories; add `memory_id` to get the cited quotes for one entry.
-   `read_fact` reads one fact by the `slot`/fact key a receipt returned in
-   `structuredContent.fact_keys` - never invent or rewrite a key.
+   Use `detail="index"` or `detail="summary"` for compact progressive
+   disclosure, and pass `as_of` (RFC 3339 timestamp) to evaluate facts as of a
+   specific point in time.
+3. **Drill down.** `read_items` batch-fetches full visible memories (and
+   optional quotes) by memory IDs returned from `recall(detail="index"|"summary")`.
+   `read_topic` with a topic from the map or a receipt lists current memories;
+   add `memory_id` to get the cited quotes for one entry. `read_fact` reads one
+   fact by the `slot`/fact key a receipt returned in `structuredContent.fact_keys`
+   - never invent or rewrite a key. `entity` looks up a visible entity by
+   `name` or `id` (`ent:<24 hex>`), returning verified mentions and relations
+   (or a chronological timeline when `timeline=true`).
 4. **History is explicit.** To answer "what was it before the change?", call
    `read_fact` with the returned key and `previous=true`. Add
    `include_quotes=true` only when the user asks for the original wording.

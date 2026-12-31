@@ -11,8 +11,8 @@ use crate::{
     embeddings::BATCH,
     providers::{Provider, Router},
 };
-use evernook_memory::{projection, validate_context};
-use evernook_storage::{Ledger, Result, authorize, credential_signal, now};
+use evernook_memory::{fact_at, projection, validate_context};
+use evernook_storage::{Ledger, Result, authorize, credential_signal, now, timestamp};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -198,14 +198,25 @@ impl Vectors {
         if !ledger.read(index::has_schema)? {
             ledger.write(index::ensure_schema)?;
         }
-        let (epoch, cached, mut missing) = ledger.read(|db| {
+        let cached_entry = self.cache.get(&space.key)?;
+        let (epoch, unchanged_check, mut missing) = ledger.read(|db| {
             let (keys, missing) = space.eligible(db)?;
             let epoch = purge_epoch(db)?;
-            let unchanged =
-                missing.is_empty() && self.cache.unchanged(db, &space, epoch, &keys, quant)?;
-            Ok((epoch, unchanged.then_some(keys.len()), missing))
+            let check = if missing.is_empty() {
+                self.cache.check_unchanged_db(
+                    db,
+                    &space,
+                    epoch,
+                    &keys,
+                    quant,
+                    cached_entry.as_deref(),
+                )?
+            } else {
+                index::UnchangedCheck::changed()
+            };
+            Ok((epoch, check, missing))
         })?;
-        if let Some(count) = cached {
+        if let Some(count) = self.cache.finish_unchanged(&space, unchanged_check) {
             return Ok(count);
         }
         missing.truncate(max_new);
@@ -287,6 +298,9 @@ impl Models {
             return evernook_memory::context_scored(&self.ledger, token, args, &hits);
         }
         let ceiling = validate_context(&self.ledger, token, args)?;
+        if router.selected("rerank", ceiling, !remote).is_none() {
+            return evernook_memory::context_scored(&self.ledger, token, args, &hits);
+        }
         let reranker = crate::rerank_bridge::ModelReranker::new(
             self,
             crate::Caller::token_with_egress(token, remote && ceiling == 0),
@@ -340,6 +354,11 @@ impl Models {
         if query.trim().is_empty() || credential_signal(query) {
             return Ok(vec![]);
         }
+        let as_of = match args.get("as_of") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(timestamp(value.as_str().ok_or("invalid_timestamp")?)?),
+        };
+        let exclude = args["exclude_evidence"].as_str();
         let local_only = ceiling > 0 || args["remote_embedding"] != true;
         let router = self.state()?.router.clone();
         let mut results = vec![];
@@ -373,24 +392,85 @@ impl Models {
                 if keys.is_empty() {
                     return Ok(Vec::new());
                 }
-                let sql = format!(
-                    "{} SELECT v.id,k.key FROM json_each(?4) k JOIN visible v ON v.seq=k.value
-                    WHERE v.privacy=?5 AND v.kind IN {KINDS} ORDER BY k.key",
-                    projection(db)?
-                );
-                db.prepare(&sql)?
-                    .query_map(
-                        params![
-                            ceiling,
-                            now(),
-                            args["exclude_evidence"].as_str(),
-                            json!(keys).to_string(),
-                            privacy
-                        ],
-                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-                    )?
-                    .map(|row| {
-                        let (id, rank) = row?;
+                let at = now();
+                let keys_json = json!(keys).to_string();
+                let mut ranked = if let Some(valid_at) = as_of.as_deref() {
+                    let sql = format!(
+                        "{} SELECT v.id,k.key FROM json_each(?4) k JOIN visible v ON v.seq=k.value
+                        WHERE v.privacy=?5 AND v.kind IN ('episode','experience','insight')
+                        ORDER BY k.key",
+                        projection(db)?
+                    );
+                    let mut out = db
+                        .prepare(&sql)?
+                        .query_map(
+                            params![ceiling, at, exclude, keys_json, privacy],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                        )?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    let mut fact_stmt = db.prepare(
+                        "SELECT m.id,m.slot,k.key FROM json_each(?1) k
+                        JOIN memories m ON m.seq=k.value
+                        WHERE m.privacy=?2 AND m.kind='fact' AND m.state='active'
+                        ORDER BY k.key",
+                    )?;
+                    let fact_rows = fact_stmt
+                        .query_map(params![keys_json, privacy], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, i64>(2)?,
+                            ))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    for (id, slot, rank) in fact_rows {
+                        let Some(effective) = fact_at(db, &slot, valid_at, &at, ceiling)? else {
+                            continue;
+                        };
+                        if effective["id"] != id
+                            || effective["privacy"] != privacy
+                            || effective["body"].as_str().is_none_or(str::is_empty)
+                            || matches!(
+                                effective["action"].as_str(),
+                                Some("close" | "retract" | "dispute")
+                            )
+                        {
+                            continue;
+                        }
+                        if let Some(ex) = exclude {
+                            let excluded = db
+                                .prepare_cached(
+                                    "SELECT 1 FROM memories m WHERE m.id=?1 AND (
+                                        m.approval=?2
+                                        OR EXISTS (SELECT 1 FROM refs WHERE memory=m.id AND evidence=?2)
+                                        OR EXISTS (SELECT 1 FROM memory_basis WHERE memory=m.id AND evidence=?2)
+                                    )",
+                                )?
+                                .exists(params![&id, ex])?;
+                            if excluded {
+                                continue;
+                            }
+                        }
+                        out.push((id, rank));
+                    }
+                    out.sort_by_key(|(_, rank)| *rank);
+                    out
+                } else {
+                    let sql = format!(
+                        "{} SELECT v.id,k.key FROM json_each(?4) k JOIN visible v ON v.seq=k.value
+                        WHERE v.privacy=?5 AND v.kind IN {KINDS} ORDER BY k.key",
+                        projection(db)?
+                    );
+                    db.prepare(&sql)?
+                        .query_map(
+                            params![ceiling, at, exclude, keys_json, privacy],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                        )?
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                ranked
+                    .drain(..)
+                    .map(|(id, rank)| {
                         let rank = usize::try_from(rank).map_err(|_| "ann_unavailable")?;
                         Ok((id, hits.get(rank).ok_or("ann_unavailable")?.1))
                     })

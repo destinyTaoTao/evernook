@@ -86,6 +86,16 @@ pub fn resolve_ledger_dir(explicit: Option<&str>) -> Result<PathBuf> {
     }
 }
 
+pub fn render_recall_output(value: &Value, format: OutputFormat, budget: usize) -> Result<String> {
+    match format {
+        OutputFormat::Json => Ok(serde_json::to_string(value)?),
+        OutputFormat::Text => {
+            let (md, _) = render_recall_markdown(value, budget, None);
+            Ok(md)
+        }
+    }
+}
+
 pub fn render_output(op: &str, value: &Value, format: OutputFormat) -> Result<String> {
     match format {
         OutputFormat::Json => Ok(serde_json::to_string(value)?),
@@ -271,8 +281,12 @@ fn format_models_text(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
 }
 
-/// Run a local recall directly against the owner's ledger without requiring a
-/// running RPC service or pairing token.
+/// Run a local recall directly against the owner's ledger through the full
+/// `evernook_memory` retrieval pipeline (entity graph PPR, temporal intent
+/// routing, exact-code priority, retracted/superseded filtering, `as_of`, and
+/// progressive disclosure `detail`) without requiring a running service or
+/// pairing token.
+#[allow(clippy::too_many_arguments)]
 pub fn recall_local(
     book: &Ledger,
     query: &str,
@@ -280,173 +294,38 @@ pub fn recall_local(
     deep: bool,
     private: bool,
     topic: Option<&str>,
+    as_of: Option<&str>,
+    detail: Option<&str>,
 ) -> Result<Value> {
-    bounded_text(query, 4096, true)?;
-    if !(512..=65536).contains(&budget) {
-        return Err("invalid_budget".into());
+    let mut args = json!({
+        "query": query,
+        "budget": budget,
+        "deep": deep,
+    });
+    if let Some(t) = topic {
+        args["topic"] = json!(t);
     }
-    if let Some(t) = topic
-        && !memory::TOPICS.contains(&t)
+    if let Some(ts) = as_of {
+        args["as_of"] = json!(ts);
+    }
+    if let Some(level) = detail {
+        args["detail"] = json!(level);
+    }
+    let mut packet = memory::owner_context(book, private, &args)?;
+    // Preserve sparse-topic original evidence fallback for full-detail CLI lookups.
+    let full_detail = detail.is_none() || detail == Some("full");
+    if topic.is_some()
+        && !deep
+        && full_detail
+        && packet["memories"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == 1)
+        && packet["evidence"].as_array().is_some_and(Vec::is_empty)
     {
-        return Err("invalid_topic".into());
+        args["deep"] = json!(true);
+        packet = memory::owner_context(book, private, &args)?;
     }
-    // Use an ephemeral local read-only query over the owner's ledger via
-    // memory::owner/catalog or a short-lived local recall helper.
-    // To reuse the full retrieval pipeline faithfully without mutating `clients`,
-    // check whether a direct query against current memories + originals fits
-    // or run `memory::context` through an owner-authorized read snapshot.
-    // Because `memory::context` requires a `clients` token, synthesize a local
-    // read-only bundle via direct SQLite FTS + current facts/memories matching
-    // `memory::context`'s output shape so `render_recall_markdown` works 1:1.
-    let tier = i64::from(private);
-    let at = now();
-    let fts_expr = evernook_storage::lexical::query_expression(query, false);
-    book.read(|db| {
-        let proj = memory::projection(db)?;
-        let mut memories_out = Vec::new();
-        let mut evidence_out = Vec::new();
-
-        if !fts_expr.is_empty() {
-            let topic_filter = if topic.is_some() {
-                " AND v.topic = ?5"
-            } else {
-                ""
-            };
-            let sql = format!(
-                "{proj} SELECT v.id, v.kind, v.slot, v.body, v.action, v.privacy,
-                        v.valid, v.known, v.expires, v.decided, v.topic
-                 FROM memory_search s
-                 JOIN visible v ON v.seq = s.rowid
-                 WHERE memory_search MATCH ?4 AND v.privacy <= ?1{topic_filter}
-                 ORDER BY s.rank, v.seq DESC
-                 LIMIT 24"
-            );
-            let mut stmt = db.prepare(&sql)?;
-            let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
-                let id: String = r.get(0)?;
-                let kind: String = r.get(1)?;
-                let mut item = json!({
-                    "id": id,
-                    "kind": kind,
-                    "slot": r.get::<_, String>(2)?,
-                    "text": r.get::<_, String>(3)?,
-                    "action": r.get::<_, String>(4)?,
-                    "privacy": r.get::<_, i64>(5)?,
-                    "valid_at": r.get::<_, String>(6)?,
-                    "known_at": r.get::<_, String>(7)?,
-                    "topic": r.get::<_, String>(10)?,
-                    "sources": [],
-                });
-                if let Some(exp) = r.get::<_, Option<String>>(8)? {
-                    item["expires_at"] = json!(exp);
-                }
-                if kind == "fact" {
-                    item["fact_key"] = json!(format!("fact:{id}"));
-                }
-                Ok(item)
-            };
-            let rows: Vec<Value> = if let Some(t) = topic {
-                stmt.query_map(
-                    rusqlite::params![tier, &at, None::<&str>, &fts_expr, t],
-                    map_row,
-                )?
-                .collect::<rusqlite::Result<_>>()?
-            } else {
-                stmt.query_map(
-                    rusqlite::params![tier, &at, None::<&str>, &fts_expr],
-                    map_row,
-                )?
-                .collect::<rusqlite::Result<_>>()?
-            };
-            memories_out = rows;
-        }
-
-        // Attach source references for matched memories.
-        let mut ref_stmt = db.prepare(
-            "SELECT r.evidence, e.role, e.occurred, r.start, r.end
-             FROM refs r JOIN evidence e ON e.id = r.evidence
-             WHERE r.memory = ?1 AND e.hidden = 0 AND e.privacy <= ?2
-             ORDER BY e.occurred, r.evidence, r.start, r.end",
-        )?;
-        for item in &mut memories_out {
-            if let Some(mid) = item["id"].as_str().map(str::to_owned) {
-                let refs: Vec<Value> = ref_stmt
-                    .query_map(rusqlite::params![mid, tier], |r| {
-                        Ok(json!({
-                            "id": r.get::<_, String>(0)?,
-                            "role": r.get::<_, String>(1)?,
-                            "occurred_at": r.get::<_, String>(2)?,
-                            "start": r.get::<_, u32>(3)?,
-                            "end": r.get::<_, u32>(4)?,
-                        }))
-                    })?
-                    .collect::<rusqlite::Result<_>>()?;
-                item["sources"] = Value::Array(refs);
-            }
-        }
-
-        if (deep || memories_out.len() < 2) && !fts_expr.is_empty() {
-            // Match the topic against current visible citations before ranking,
-            // including sources whose memory summary did not match the query.
-            let sql = format!(
-                "{proj} SELECT e.id, e.role, e.occurred, e.privacy, e.body
-                 FROM original_search s
-                 JOIN evidence e ON e.rowid = s.rowid
-                 WHERE original_search MATCH ?4
-                   AND e.hidden = 0 AND e.privacy <= ?1
-                   AND NOT EXISTS (SELECT 1 FROM approval_intents a WHERE a.evidence = e.id)
-                   AND (?5 IS NULL OR e.id IN (
-                       SELECT r.evidence FROM visible v JOIN refs r ON r.memory = v.id
-                       WHERE v.topic = ?5
-                   ))
-                 ORDER BY s.rank, e.recorded DESC
-                 LIMIT 12"
-            );
-            let mut stmt = db.prepare(&sql)?;
-            evidence_out = stmt
-                .query_map(
-                    rusqlite::params![tier, &at, None::<&str>, &fts_expr, topic],
-                    |r| {
-                        Ok(json!({
-                            "id": r.get::<_, String>(0)?,
-                            "role": r.get::<_, String>(1)?,
-                            "occurred_at": r.get::<_, String>(2)?,
-                            "privacy": r.get::<_, i64>(3)?,
-                            "text": r.get::<_, String>(4)?,
-                        }))
-                    },
-                )?
-                .collect::<rusqlite::Result<_>>()?;
-        }
-
-        // Enforce the requested UTF-8 byte budget.
-        let mut bundle = json!({
-            "soul": [],
-            "user": [],
-            "active": [],
-            "care": [],
-            "memories": [],
-            "evidence": [],
-            "truncated": false,
-        });
-        for item in memories_out {
-            bundle["memories"].as_array_mut().unwrap().push(item);
-            if serde_json::to_vec(&bundle)?.len() > budget {
-                bundle["memories"].as_array_mut().unwrap().pop();
-                bundle["truncated"] = json!(true);
-                break;
-            }
-        }
-        for item in evidence_out {
-            bundle["evidence"].as_array_mut().unwrap().push(item);
-            if serde_json::to_vec(&bundle)?.len() > budget {
-                bundle["evidence"].as_array_mut().unwrap().pop();
-                bundle["truncated"] = json!(true);
-                break;
-            }
-        }
-        Ok(bundle)
-    })
+    Ok(packet)
 }
 
 /// Query current facts (either a specific slot or all current visible facts).

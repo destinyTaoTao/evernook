@@ -144,33 +144,50 @@ fn fetch_entity_edges(
     scope: &Scope<'_>,
     entities: &[String],
     limit: usize,
+    checked: &mut HashMap<String, Option<Record>>,
 ) -> Result<Vec<(String, String, String)>> {
     if entities.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
     let encoded = serde_json::to_string(entities)?;
-    // Only traverse bi-temporally valid edges within the reader's privacy ceiling.
+    // Do not drop edges via stored `e.invalid_at > ?3` in SQL: under clock
+    // rollback a future-decided revision may have stamped `invalid_at` while
+    // `scope.current` still selects this memory. Use `invalid_at` only as a
+    // sort hint and verify every candidate through `verify_current` before
+    // counting it against `limit`.
     let mut stmt = scope.db.prepare_cached(
         "WITH seeds AS (SELECT value FROM json_each(?1))
          SELECT e.src, e.dst, e.memory FROM entity_edges e
+         JOIN memories m ON m.id = e.memory
          WHERE e.privacy <= ?2
-           AND e.valid_from <= ?3
-           AND (e.invalid_at IS NULL OR e.invalid_at > ?3)
+           AND e.valid_from <= CASE WHEN m.kind = 'fact' THEN ?3 ELSE ?4 END
            AND e.known_at <= ?4
+           AND m.state = 'active'
+           AND m.kind IN ('episode','fact','experience','insight')
            AND (e.src IN seeds OR e.dst IN seeds)
-         LIMIT ?5",
+         ORDER BY CASE WHEN e.invalid_at IS NULL OR e.invalid_at > ?3 THEN 0 ELSE 1 END,
+                  e.valid_from DESC, e.known_at DESC",
     )?;
-    let rows = stmt.query_map(
-        params![
-            encoded,
-            scope.ceiling,
-            scope.fact_valid_at,
-            scope.at,
-            limit as i64
-        ],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    let mut rows = stmt.query(params![
+        encoded,
+        scope.ceiling,
+        scope.fact_valid_at,
+        scope.at
+    ])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let src: String = row.get(0)?;
+        let dst: String = row.get(1)?;
+        let mem_id: String = row.get(2)?;
+        if verify_current(scope, &mem_id, checked)?.is_none() {
+            continue;
+        }
+        out.push((src, dst, mem_id));
+        if out.len() >= limit {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 fn run_ppr(
@@ -254,34 +271,38 @@ impl Retriever for GraphRetriever {
         let mut verified_records: HashMap<String, Record> = HashMap::new();
         let mut seed_weights: HashMap<String, f64> = HashMap::new();
 
-        let mut admit =
-            |id: &str, weight: f64, verified: &mut HashMap<String, Record>| -> Result<bool> {
-                if verified.len() >= MAX_PPR_NODES && !verified.contains_key(id) {
-                    return Ok(false);
+        let mut admit = |id: &str,
+                         weight: f64,
+                         verified: &mut HashMap<String, Record>,
+                         checked: &mut HashMap<String, Option<Record>>|
+         -> Result<bool> {
+            if verified.len() >= MAX_PPR_NODES && !verified.contains_key(id) {
+                return Ok(false);
+            }
+            if let Some(row) = verify_current(ctx.scope, id, checked)? {
+                verified.entry(row.id.clone()).or_insert(row);
+                let entry = seed_weights.entry(id.to_owned()).or_insert(0.0);
+                if weight > *entry {
+                    *entry = weight;
                 }
-                if let Some(row) = verify_current(ctx.scope, id, &mut checked)? {
-                    verified.entry(row.id.clone()).or_insert(row);
-                    let entry = seed_weights.entry(id.to_owned()).or_insert(0.0);
-                    if weight > *entry {
-                        *entry = weight;
-                    }
-                    return Ok(true);
-                }
-                Ok(false)
-            };
+                return Ok(true);
+            }
+            Ok(false)
+        };
 
         // Hop 0: direct mentions of matched seed entities.
         for mem_id in fetch_entity_mentions(ctx.scope, &seed_entities, MAX_DIRECT_MEMORIES)? {
-            admit(&mem_id, 1.0, &mut verified_records)?;
+            admit(&mem_id, 1.0, &mut verified_records, &mut checked)?;
         }
 
         // Hop 1: traverse entity_edges whose backing memory is currently visible.
         let seed_set: HashSet<&str> = seed_entities.iter().map(String::as_str).collect();
         let mut hop1_entities: Vec<String> = Vec::new();
         let mut hop1_seen: HashSet<String> = seed_entities.iter().cloned().collect();
-        for (src, dst, mem_id) in fetch_entity_edges(ctx.scope, &seed_entities, 128)? {
+        let hop1_edges = fetch_entity_edges(ctx.scope, &seed_entities, 128, &mut checked)?;
+        for (src, dst, mem_id) in hop1_edges {
             // Never traverse across a retracted, hidden, expired, or unauthorized edge!
-            if !admit(&mem_id, 0.75, &mut verified_records)? {
+            if !admit(&mem_id, 0.75, &mut verified_records, &mut checked)? {
                 continue;
             }
             for neighbor in [src, dst] {
@@ -296,15 +317,16 @@ impl Retriever for GraphRetriever {
         if !hop1_entities.is_empty() && verified_records.len() < MAX_PPR_NODES {
             let rem = MAX_PPR_NODES.saturating_sub(verified_records.len()).min(64);
             for mem_id in fetch_entity_mentions(ctx.scope, &hop1_entities, rem)? {
-                admit(&mem_id, 0.55, &mut verified_records)?;
+                admit(&mem_id, 0.55, &mut verified_records, &mut checked)?;
             }
         }
 
         // Hop 2: expand one more hop along currently visible entity_edges.
         if !hop1_entities.is_empty() && verified_records.len() < MAX_PPR_NODES {
             let mut hop2_entities: Vec<String> = Vec::new();
-            for (src, dst, mem_id) in fetch_entity_edges(ctx.scope, &hop1_entities, 128)? {
-                if !admit(&mem_id, 0.35, &mut verified_records)? {
+            let hop2_edges = fetch_entity_edges(ctx.scope, &hop1_entities, 128, &mut checked)?;
+            for (src, dst, mem_id) in hop2_edges {
+                if !admit(&mem_id, 0.35, &mut verified_records, &mut checked)? {
                     continue;
                 }
                 for neighbor in [src, dst] {
@@ -317,7 +339,7 @@ impl Retriever for GraphRetriever {
             if !hop2_entities.is_empty() && verified_records.len() < MAX_PPR_NODES {
                 let rem = MAX_PPR_NODES.saturating_sub(verified_records.len()).min(48);
                 for mem_id in fetch_entity_mentions(ctx.scope, &hop2_entities, rem)? {
-                    admit(&mem_id, 0.25, &mut verified_records)?;
+                    admit(&mem_id, 0.25, &mut verified_records, &mut checked)?;
                 }
             }
         }

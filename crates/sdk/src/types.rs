@@ -106,6 +106,8 @@ pub struct RecallResponse {
     pub retrieval: String,
     #[serde(default)]
     pub detail: Option<String>,
+    #[serde(default)]
+    pub as_of: Option<String>,
 }
 
 /// Summary entry in `GET /v1/map` and `RecallResponse::topic_index`.

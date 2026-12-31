@@ -4,7 +4,7 @@ export const name = "evernook-read-only";
 export const inject = ["tools"];
 
 export function apply(ctx) {
-  const permitted = new Set(["recall", "read_topic", "read_fact", "memory_map"]
+  const permitted = new Set(["recall", "memory_map", "read_topic", "read_fact", "read_items", "entity"]
     .map(tool => "mcp__evernook__" + tool));
   ctx.on("agent/created", ({agent}) => {
     agent.ctx.tools.restrict({allow:[...permitted]});

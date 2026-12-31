@@ -511,24 +511,57 @@ fn deterministic_dedup_drops_normalized_and_high_cosine_duplicates_while_protect
     )?;
 
     // Part A: normalized-text dedup with NO embedding provider.
+    // Capture a fresh source for editor_same in session "s" so micro sees
+    // the exact citation span of the active fact alongside a distinct new source.
+    let same_span_text = "我平时用 Helix。";
+    let same_span_ev = book.capture("same_span", same_span_text, 0)?;
+    let same_span_id = book.ledger.write(|db| {
+        propose(
+            db,
+            &json!({
+                "kind": "fact",
+                "slot": "editor_same",
+                "text": same_span_text,
+                "action": "assert",
+                "privacy": 0,
+                "refs": [{"id": same_span_ev, "start": 0, "end": same_span_text.chars().count(), "quote": same_span_text}]
+            }),
+        )
+    })?;
+    owner(
+        &book.ledger,
+        "owner_decide",
+        &json!({"id": same_span_id, "accept": true}),
+    )?;
+
     let e_id = editor_id.clone();
+    let s_id = same_span_id.clone();
+    let s_ev = same_span_ev.clone();
     let norm_chat = MockServer::spawn(move |_, req| {
         let input = user_input(req);
-        let src = &input["sources"][0];
+        let sources = input["sources"].as_array().unwrap();
+        let new_src = sources
+            .iter()
+            .find(|s| s["text"].as_str().unwrap().contains("Neovim"))
+            .unwrap();
         chat_ok(json!({
             "drafts": [
                 // 1. New assert duplicating active fact modulo punctuation/case -> duplicate_fact.
                 {"kind": "fact", "slot": "editor_copy", "text": "我平时用neovim",
-                 "sources": [{"id": src["id"], "quote": "我平时用 Neovim"}]},
-                // 2. Revision duplicating target modulo trailing period -> duplicate_fact_revision.
+                 "sources": [{"id": new_src["id"], "quote": "我平时用 Neovim"}]},
+                // 2. Revision restating existing fact from a DIFFERENT evidence source -> ALLOWED!
                 {"kind": "fact", "slot": "editor", "action": "change", "target": e_id,
                  "text": "我平时用 Neovim",
-                 "sources": [{"id": src["id"], "quote": "我平时用 Neovim"}]},
-                // 3. Intra-batch duplicate asserts -> first kept, second dropped as duplicate_fact.
+                 "sources": [{"id": new_src["id"], "quote": "我平时用 Neovim"}]},
+                // 3. Revision restating target modulo trailing period from the SAME citation span -> duplicate_fact_revision.
+                {"kind": "fact", "slot": "editor_same", "action": "correct", "target": s_id,
+                 "text": "我平时用 Helix",
+                 "sources": [{"id": s_ev, "quote": "我平时用 Helix。"}]},
+                // 4. Intra-batch duplicate asserts -> first kept, second dropped as duplicate_fact.
                 {"kind": "fact", "slot": "hobby_a", "text": "周末喜欢骑行。",
-                 "sources": [{"id": src["id"], "quote": "周末喜欢骑行"}]},
+                 "sources": [{"id": new_src["id"], "quote": "周末喜欢骑行"}]},
                 {"kind": "fact", "slot": "hobby_b", "text": "周末喜欢骑行",
-                 "sources": [{"id": src["id"], "quote": "周末喜欢骑行"}]}
+                 "sources": [{"id": new_src["id"], "quote": "周末喜欢骑行"}]}
             ]
         }))
     });
@@ -543,8 +576,17 @@ fn deterministic_dedup_drops_normalized_and_high_cosine_duplicates_while_protect
     assert_eq!(reasons["duplicate_fact"], 2);
     assert_eq!(reasons["duplicate_fact_revision"], 1);
     assert_eq!(
+        book.count("SELECT count(*) FROM memories WHERE state='pending' AND kind='fact' AND slot='editor' AND action='change'")?,
+        1,
+        "re-affirming a fact from a different evidence source must not be rejected as duplicate_fact_revision"
+    );
+    assert_eq!(
+        book.count("SELECT count(*) FROM memories WHERE state='pending' AND kind='fact' AND slot='editor_same'")?,
+        0
+    );
+    assert_eq!(
         book.count("SELECT count(*) FROM memories WHERE state='pending' AND kind='fact'")?,
-        1
+        2
     );
 
     // Part B: high-cosine (>= 0.95) semantic dedup + exact alphanumeric code guard.

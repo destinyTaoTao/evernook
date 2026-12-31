@@ -381,12 +381,18 @@ impl<'a> Session<'a> {
             let timeline = args["timeline"] == true;
             let map = payload.as_object_mut().unwrap();
             map.remove("timeline");
-            if !timeline
-                && (map.contains_key("valid_at")
-                    || map.contains_key("known_at")
-                    || map.contains_key("include_historical"))
-            {
-                return Err("invalid_arguments".into());
+            if !timeline {
+                if map.get("valid_at").is_some_and(|v| !v.is_null())
+                    || map.get("known_at").is_some_and(|v| !v.is_null())
+                    || map
+                        .get("include_historical")
+                        .is_some_and(|v| v != &Value::Bool(true))
+                {
+                    return Err("invalid_arguments".into());
+                }
+                map.remove("valid_at");
+                map.remove("known_at");
+                map.remove("include_historical");
             }
             let op = if timeline {
                 "entity_timeline"

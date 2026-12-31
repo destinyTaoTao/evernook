@@ -424,3 +424,132 @@ fn only_untruncated_previous_facts_with_one_to_one_visible_quotes_issue_history(
         assert!(item["result"].get("structuredContent").is_none());
     }
 }
+
+#[test]
+fn entity_accepts_advertised_schema_defaults_and_rejects_non_default_timeline_args() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ledger = evernook_storage::Ledger::create(tmp.path().join("entity-defaults")).unwrap();
+    let writer = ledger.pair("writer", &["capture"]).unwrap();
+    let token = ledger.pair("reader", &["recall"]).unwrap();
+    let text = "项目编号 PRJ-402 位于松风楼。";
+    let ev = ledger
+        .capture(
+            &writer,
+            &json!({"session":"s","source":"e1","role":"user","text":text}),
+        )
+        .unwrap();
+    let mid = ledger
+        .write(|db| {
+            evernook_memory::propose(
+                db,
+                &json!({
+                    "kind":"fact",
+                    "slot":"project_code",
+                    "text":text,
+                    "valid_at":"2025-01-01T00:00:00Z",
+                    "refs":[{"id":ev["id"],"start":0,"end":text.chars().count(),"quote":text}]
+                }),
+            )
+        })
+        .unwrap();
+    evernook_memory::owner(&ledger, "owner_decide", &json!({"id":mid,"accept":true})).unwrap();
+
+    // Route straight into real `evernook_memory::rpc` so strict field validation in
+    // `read_entity_in` and `entity_timeline_in` is exercised end to end.
+    let book = ledger.clone();
+    let server = crate::serve(&ledger, 0, move |tok, op, args| {
+        if op == "entity" {
+            assert!(args.get("timeline").is_none());
+            assert!(args.get("valid_at").is_none());
+            assert!(args.get("known_at").is_none());
+            assert!(args.get("include_historical").is_none());
+        }
+        evernook_memory::rpc(&book, tok, op, args)
+    })
+    .unwrap();
+    let client = Client::new(server.port(), &token).unwrap();
+    let replies = exchange(
+        &client,
+        vec![
+            // Exact materialized schema defaults from `tools/list`.
+            call(
+                "entity",
+                json!({
+                    "name": "PRJ-402",
+                    "timeline": false,
+                    "valid_at": null,
+                    "known_at": null,
+                    "include_historical": true
+                }),
+            ),
+            // All nullable/default properties materialized.
+            call(
+                "entity",
+                json!({
+                    "name": "PRJ-402",
+                    "id": null,
+                    "kind": null,
+                    "timeline": false,
+                    "valid_at": null,
+                    "known_at": null,
+                    "include_historical": true,
+                    "budget": 8192
+                }),
+            ),
+            // Timeline mode accepts explicit non-default timeline arguments.
+            call(
+                "entity",
+                json!({
+                    "name": "PRJ-402",
+                    "timeline": true,
+                    "valid_at": "2026-01-01T00:00:00Z",
+                    "known_at": evernook_storage::now(),
+                    "include_historical": false
+                }),
+            ),
+            // Non-null `valid_at` with `timeline: false` must still be rejected.
+            call(
+                "entity",
+                json!({
+                    "name": "PRJ-402",
+                    "timeline": false,
+                    "valid_at": "2026-01-01T00:00:00Z"
+                }),
+            ),
+            // Non-null `known_at` with `timeline: false` must still be rejected.
+            call(
+                "entity",
+                json!({
+                    "name": "PRJ-402",
+                    "timeline": false,
+                    "known_at": "2026-01-01T00:00:00Z"
+                }),
+            ),
+            // `include_historical: false` without `timeline: true` must still be rejected.
+            call(
+                "entity",
+                json!({
+                    "name": "PRJ-402",
+                    "timeline": false,
+                    "include_historical": false
+                }),
+            ),
+        ],
+    );
+    for (idx, ok) in replies[..2].iter().enumerate() {
+        assert_eq!(ok["result"]["isError"], false, "default call #{idx}: {ok}");
+        assert_eq!(
+            ok["result"]["structuredContent"]["entities"][0]["canonical"],
+            "prj-402"
+        );
+    }
+    assert_eq!(replies[2]["result"]["isError"], false);
+    assert_eq!(
+        replies[2]["result"]["structuredContent"]["entities"][0]["canonical"],
+        "prj-402"
+    );
+    for (idx, err) in replies[3..].iter().enumerate() {
+        assert_eq!(err["result"]["isError"], true, "invalid call #{idx}: {err}");
+        assert_eq!(err["result"]["content"][0]["text"], "invalid_arguments");
+    }
+}

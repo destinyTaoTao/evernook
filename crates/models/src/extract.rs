@@ -145,6 +145,17 @@ impl evernook_memory::EntityExtractor for ModelEntityExtractor {
         }
         match self.checked(privacy, body, kind, slot, Some(verify)) {
             Err(_) if !verify() => Ok(Extraction::default()),
+            Err(err)
+                if matches!(
+                    err.0.as_str(),
+                    "invalid_model_response"
+                        | "model_output_truncated"
+                        | "model_output_too_large"
+                        | "model_response_too_large"
+                ) =>
+            {
+                Ok(Extraction::default())
+            }
             result => result,
         }
     }
@@ -350,8 +361,9 @@ fn decode_reply(provider: &Provider, response: &Value) -> Result<Value> {
         .content
         .filter(|s| s.chars().count() <= 65536)
         .ok_or(INVALID)?;
-    let cleaned = THINK.replace(&content, "");
-    let cleaned = cleaned.trim().trim_start_matches('\u{feff}');
+    let content = content.trim_start().trim_start_matches('\u{feff}');
+    let cleaned = THINK.replace(content, "");
+    let cleaned = cleaned.trim().trim_start_matches('\u{feff}').trim();
     let data = FENCE
         .captures(cleaned)
         .and_then(|c| c.get(1))
@@ -687,5 +699,23 @@ mod tests {
         assert!(validate_extraction("hello", &json!([])).is_err());
         assert!(validate_extraction("hello", &json!({"entities": []})).is_err());
         assert!(validate_extraction("hello", &json!({"edges": []})).is_err());
+    }
+
+    #[test]
+    fn decode_reply_strips_leading_bom_before_think_block() {
+        let provider: Provider = serde_json::from_value(json!({
+            "base_url": "http://127.0.0.1:1/v1",
+            "model": "fixture"
+        }))
+        .unwrap();
+        let response = json!({
+            "choices": [{
+                "message": {
+                    "content": "\u{feff}<think>internal</think>\n```json\n{\"entities\":[],\"edges\":[]}\n```"
+                }
+            }]
+        });
+        let parsed = decode_reply(&provider, &response).unwrap();
+        assert_eq!(parsed, json!({"entities": [], "edges": []}));
     }
 }

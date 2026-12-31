@@ -23,6 +23,7 @@ use ureq::{
 pub const SUMMARY_BYTES: usize = 65_536;
 pub(crate) const CHAT_OUTPUT: usize = 262_144;
 pub(crate) const EMBED_INPUT: usize = 131_072;
+pub(crate) const RERANK_INPUT: usize = 512 * 1024;
 pub(crate) const EMBED_OUTPUT: usize = 4 * 1024 * 1024;
 pub(crate) const PROBE_OUTPUT: usize = 1024 * 1024;
 /// Longest server-requested `Retry-After` honored inside one attempt.

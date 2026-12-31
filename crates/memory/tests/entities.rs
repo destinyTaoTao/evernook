@@ -1466,3 +1466,535 @@ fn rebuild_graph_with_fails_closed_for_private_rows_and_runs_extractor_outside_w
         .unwrap();
     assert_eq!(leftover, 0);
 }
+
+#[test]
+fn catalog_entity_detail_keeps_current_edges_after_more_than_130_hidden_or_historical_edges() {
+    // Part A: >130 hidden/withdrawn edges + 2 current edges must both appear (not truncated).
+    {
+        let f = Fixture::create();
+        let mut hidden_evs = Vec::new();
+        for i in 0..132 {
+            let text = format!("星桥展馆的旧票编号是 HD-{i:03}。");
+            let ev = f.capture(&text);
+            let draft = json!({
+                "kind": "fact",
+                "slot": format!("hidden.{i}"),
+                "text": text,
+                "valid_at": format!("2024-01-01T{:02}:{:02}:00Z", i / 60, i % 60),
+                "refs": [{"id": ev, "start": 0, "end": text.chars().count(), "quote": text}],
+            });
+            let mem = f.ledger.write(|db| propose(db, &draft)).unwrap();
+            f.owner("owner_decide", json!({"id": mem, "accept": true}))
+                .unwrap();
+            hidden_evs.push(ev.as_str().unwrap().to_owned());
+        }
+        let cur_a = f.adopt(
+            "fact",
+            "cur.a",
+            "星桥展馆的门票编号是 CUR-101。",
+            json!({"valid_at": "2026-01-01T00:00:00Z"}),
+        );
+        let cur_b = f.adopt(
+            "fact",
+            "cur.b",
+            "星桥展馆的展位编号是 CUR-202。",
+            json!({"valid_at": "2026-01-02T00:00:00Z"}),
+        );
+        for ev in &hidden_evs {
+            f.ledger.hide(ev, false).unwrap();
+        }
+
+        let listed = evernook_memory::dashboard(
+            &f.ledger,
+            "query",
+            &json!({"resource": "entities", "search": "星桥展馆", "kind": "subject"}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(listed["total"], 1);
+        let eid = listed["items"][0]["id"].as_str().unwrap();
+
+        let detail = evernook_memory::dashboard(
+            &f.ledger,
+            "query",
+            &json!({"resource": "entity_detail", "id": eid}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(detail["truncated"], false);
+        let edges = detail["edges"].as_array().unwrap();
+        assert_eq!(edges.len(), 2, "expected both current edges: {detail}");
+        assert!(edges.iter().any(|e| {
+            e["memory_id"] == cur_a && e["dst_name"] == "cur-101" && e["current"] == true
+        }));
+        assert!(edges.iter().any(|e| {
+            e["memory_id"] == cur_b && e["dst_name"] == "cur-202" && e["current"] == true
+        }));
+        let timeline = detail["timeline"].as_array().unwrap();
+        assert_eq!(timeline.len(), 2);
+        assert!(
+            timeline
+                .iter()
+                .any(|t| t["memory_id"] == cur_a && t["other_name"] == "cur-101")
+        );
+        assert!(
+            timeline
+                .iter()
+                .any(|t| t["memory_id"] == cur_b && t["other_name"] == "cur-202")
+        );
+    }
+
+    // Part B: >130 readable historical edges + 2 current edges must keep both current edges
+    // and report `truncated: true`.
+    {
+        let f = Fixture::create();
+        let mut last = String::new();
+        for i in 0..132 {
+            let mut extra = json!({
+                "valid_at": format!("2024-01-01T{:02}:{:02}:00Z", i / 60, i % 60),
+            });
+            if i > 0 {
+                extra["action"] = json!("change");
+                extra["target"] = json!(last);
+            }
+            last = f.adopt(
+                "fact",
+                "ticket",
+                &format!("星桥展馆的门票编号是 HIS-{i:03}。"),
+                extra,
+            );
+        }
+        let cur_other = f.adopt(
+            "fact",
+            "booth",
+            "星桥展馆的展位编号是 CUR-999。",
+            json!({"valid_at": "2026-02-01T00:00:00Z"}),
+        );
+
+        let listed = evernook_memory::dashboard(
+            &f.ledger,
+            "query",
+            &json!({"resource": "entities", "search": "星桥展馆", "kind": "subject"}),
+            false,
+        )
+        .unwrap();
+        let eid = listed["items"][0]["id"].as_str().unwrap();
+
+        let detail = evernook_memory::dashboard(
+            &f.ledger,
+            "query",
+            &json!({"resource": "entity_detail", "id": eid}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(detail["truncated"], true);
+        let edges = detail["edges"].as_array().unwrap();
+        assert_eq!(edges.len(), 128);
+        assert!(
+            edges.iter().any(|e| {
+                e["memory_id"] == last && e["dst_name"] == "his-131" && e["current"] == true
+            }),
+            "missing current ticket edge in {edges:?}"
+        );
+        assert!(
+            edges.iter().any(|e| {
+                e["memory_id"] == cur_other && e["dst_name"] == "cur-999" && e["current"] == true
+            }),
+            "missing current booth edge in {edges:?}"
+        );
+        // Chronological order preserved even after truncation.
+        let valid_froms: Vec<&str> = edges
+            .iter()
+            .map(|e| e["valid_from"].as_str().unwrap())
+            .collect();
+        assert!(valid_froms.windows(2).all(|w| w[0] <= w[1]));
+        // Timeline annotations stay populated for current entries.
+        let timeline = detail["timeline"].as_array().unwrap();
+        assert!(
+            timeline
+                .iter()
+                .any(|t| t["memory_id"] == last && t["other_name"] == "his-131")
+        );
+        assert!(
+            timeline
+                .iter()
+                .any(|t| t["memory_id"] == cur_other && t["other_name"] == "cur-999")
+        );
+    }
+}
+
+#[test]
+fn visible_end_exposes_private_revision_timestamp_to_private_readers_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Ledger::create(dir.path().join("book")).unwrap();
+    let normal_reader = ledger.pair("normal-reader", &["recall"]).unwrap();
+    let private_reader = ledger.pair("priv-reader", &["recall", "private"]).unwrap();
+    let private_browser = ledger.pair("priv-browser", &["browse", "private"]).unwrap();
+
+    let add = |privacy: i64, text: &str, extra: Value| -> (String, String) {
+        let (ev, mem) = ledger
+            .write(|db| {
+                let (ev, _) = capture_local(
+                    db,
+                    "@notes",
+                    &json!({"session": "priv-vis-end", "source": id(), "role": "user", "text": text, "privacy": privacy}),
+                )?;
+                let mut draft = json!({
+                    "kind": "fact",
+                    "slot": "museum.ticket",
+                    "text": text,
+                    "privacy": privacy,
+                    "refs": [{"id": ev, "start": 0, "end": text.chars().count(), "quote": text}],
+                });
+                draft
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                let mem = propose(db, &draft)?;
+                Ok((ev, mem))
+            })
+            .unwrap();
+        owner(&ledger, "owner_decide", &json!({"id": mem, "accept": true})).unwrap();
+        (ev, mem)
+    };
+
+    let (_ev_norm, m_normal) = add(
+        0,
+        "星桥展馆的门票编号是 AB-101。",
+        json!({"valid_at": "2026-01-01T00:00:00Z"}),
+    );
+    let priv_ts = "2026-04-07T13:24:56Z";
+    let expected_inv = evernook_storage::timestamp(priv_ts).unwrap();
+    let (ev_priv, m_private) = add(
+        1,
+        "星桥展馆的门票编号改为 PRIV-999。",
+        json!({"action": "change", "target": m_normal, "valid_at": priv_ts}),
+    );
+
+    let check = || {
+        // 1. Normal reader (`ceiling=0`) still receives `invalid_at: null` (zero cross-tier leak).
+        let norm_tl =
+            entity_timeline(&ledger, &normal_reader, &json!({"name": "星桥展馆"})).unwrap();
+        let norm_edge = norm_tl["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["memory_id"] == m_normal)
+            .unwrap();
+        assert_eq!(norm_edge["current"], false);
+        assert!(norm_edge["invalid_at"].is_null());
+        assert!(!norm_tl.to_string().contains("2026-04-07"));
+
+        // 2. Private token with `egress: true` stays capped at `ceiling=0` -> `invalid_at: null`.
+        let priv_egress_tl = entity_timeline(
+            &ledger,
+            &private_reader,
+            &json!({"name": "星桥展馆", "egress": true}),
+        )
+        .unwrap();
+        let priv_egress_edge = priv_egress_tl["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["memory_id"] == m_normal)
+            .unwrap();
+        assert!(priv_egress_edge["invalid_at"].is_null());
+
+        // 3. Private-authorized local reader (`ceiling=1`, `egress: false`) gets `invalid_at: M2.valid`.
+        let priv_tl = entity_timeline(
+            &ledger,
+            &private_reader,
+            &json!({"name": "星桥展馆", "egress": false}),
+        )
+        .unwrap();
+        let priv_edges = priv_tl["edges"].as_array().unwrap();
+        let m1_edge = priv_edges
+            .iter()
+            .find(|e| e["memory_id"] == m_normal)
+            .unwrap();
+        assert_eq!(m1_edge["current"], false);
+        assert_eq!(m1_edge["invalid_at"], expected_inv);
+        let m2_edge = priv_edges
+            .iter()
+            .find(|e| e["memory_id"] == m_private)
+            .unwrap();
+        assert_eq!(m2_edge["current"], true);
+        assert!(m2_edge["invalid_at"].is_null());
+
+        // 4. Private-authorized `browse(resource="entity_detail")` on the Normal entity ID
+        // also sees `invalid_at: M2.valid` on `M1`'s edge & timeline row.
+        let normal_eid = norm_tl["entities"][0]["id"].as_str().unwrap();
+        let priv_detail = rpc(
+            &ledger,
+            &private_browser,
+            "browse",
+            &json!({"resource": "entity_detail", "id": normal_eid}),
+        )
+        .unwrap();
+        assert_eq!(priv_detail["edges"][0]["memory_id"], m_normal);
+        assert_eq!(priv_detail["edges"][0]["current"], false);
+        assert_eq!(priv_detail["edges"][0]["invalid_at"], expected_inv);
+        assert_eq!(priv_detail["timeline"][0]["invalid_at"], expected_inv);
+    };
+
+    check();
+    rebuild_graph(&ledger).unwrap();
+    check();
+
+    // Hiding the Private revision's evidence immediately withdraws its `invalid_at` even for Private readers.
+    ledger.hide(&ev_priv, false).unwrap();
+    let after_hide = entity_timeline(
+        &ledger,
+        &private_reader,
+        &json!({"name": "星桥展馆", "egress": false}),
+    )
+    .unwrap();
+    let m1_edge = after_hide["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["memory_id"] == m_normal)
+        .unwrap();
+    assert!(m1_edge["invalid_at"].is_null());
+}
+
+#[test]
+fn clock_rollback_preserves_active_edges_across_entity_catalog_and_graph_lane() {
+    struct RollbackExtractor;
+    impl EntityExtractor for RollbackExtractor {
+        fn extract(&self, body: &str, _kind: &str, _slot: &str) -> Result<Extraction> {
+            if body.contains("AlphaNode connects upstream") {
+                let start = body.find("AlphaNode").unwrap();
+                return Ok(Extraction {
+                    entities: vec![ExtractedEntity {
+                        canonical: "alphanode".to_owned(),
+                        surface: "AlphaNode".to_owned(),
+                        kind: "service".to_owned(),
+                        start,
+                        end: start + 9,
+                        aliases: Vec::new(),
+                    }],
+                    edges: vec![ExtractedEdge {
+                        src_canonical: "alphanode".to_owned(),
+                        src_kind: "service".to_owned(),
+                        predicate: "routes_to".to_owned(),
+                        dst_canonical: "betanode".to_owned(),
+                        dst_kind: "service".to_owned(),
+                    }],
+                });
+            }
+            if body.contains("BetaNode stores PayloadTarget") {
+                let start = body.find("BetaNode").unwrap();
+                return Ok(Extraction {
+                    entities: vec![ExtractedEntity {
+                        canonical: "betanode".to_owned(),
+                        surface: "BetaNode".to_owned(),
+                        kind: "service".to_owned(),
+                        start,
+                        end: start + 8,
+                        aliases: Vec::new(),
+                    }],
+                    edges: Vec::new(),
+                });
+            }
+            Ok(Extraction::default())
+        }
+    }
+
+    let f = Fixture::create();
+    let m1 = f.adopt(
+        "fact",
+        "alpha.route",
+        "AlphaNode connects upstream.",
+        json!({"valid_at": "2024-01-01T00:00:00Z"}),
+    );
+    let m_target = f.adopt(
+        "episode",
+        "beta.payload",
+        "BetaNode stores PayloadTarget.",
+        json!({}),
+    );
+    // Extract custom edge (alphanode -> betanode) while `m1` is current, then
+    // adopt revision `m2` which stamps `m1`'s stored `entity_edges.invalid_at = 2024-06-01`.
+    rebuild_graph_with(&f.ledger, &RollbackExtractor).unwrap();
+    let m2 = f.adopt(
+        "fact",
+        "alpha.route",
+        "AlphaNode disconnects.",
+        json!({"action": "change", "target": m1, "valid_at": "2024-06-01T00:00:00Z"}),
+    );
+
+    // Simulate clock rollback: `m2.decided` lies in the future relative to `now()`,
+    // while `m1`'s stored `entity_edges.invalid_at` remains `2024-06-01` (<= `now()`).
+    let future = "2099-01-01T00:00:00.000000+00:00";
+    f.ledger
+        .write(|db| {
+            db.execute(
+                "UPDATE memories SET decided=?1, known=?1 WHERE id=?2",
+                (future, &m2),
+            )?;
+            db.execute(
+                "UPDATE entity_edges SET known_at=?1 WHERE memory=?2",
+                (future, &m2),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let verify_rollback = || {
+        // Sanity check: stored `entity_edges.invalid_at` on `m1` is indeed in the past.
+        let stored_inv: Option<String> = f
+            .ledger
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT invalid_at FROM entity_edges WHERE memory=?1 LIMIT 1",
+                    [&m1],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(
+            stored_inv.as_deref(),
+            Some("2024-06-01T00:00:00.000000+00:00")
+        );
+
+        // 1. `entity` keeps `m1`'s active edge alongside its mention, with `invalid_at: null`.
+        let ent = entity(
+            &f.ledger,
+            &f.reader,
+            &json!({"name": "alphanode", "kind": "service"}),
+        )
+        .unwrap();
+        let card = &ent["entities"][0];
+        assert_eq!(card["mentions"][0]["memory_id"], m1);
+        let edges = card["edges"].as_array().unwrap();
+        assert_eq!(edges.len(), 1, "clock rollback hid active edge: {ent}");
+        assert_eq!(edges[0]["memory_id"], m1);
+        assert_eq!(edges[0]["dst_name"], "betanode");
+        assert!(edges[0]["invalid_at"].is_null());
+
+        // 2. `catalog_entities` counts `m1`'s active edge.
+        let cat = evernook_memory::dashboard(
+            &f.ledger,
+            "query",
+            &json!({"resource": "entities", "search": "alphanode", "kind": "service"}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(cat["total"], 1);
+        assert_eq!(cat["items"][0]["mentions"], 1);
+        assert_eq!(cat["items"][0]["edges"], 1);
+
+        // 3. `GraphRetriever` (`graph_lane.rs`) traverses `m1`'s edge to reach `m_target`.
+        let ctx = f
+            .recall("context", json!({"query": "AlphaNode", "budget": 8192}))
+            .unwrap();
+        let mem_ids: Vec<&str> = ctx["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert!(mem_ids.contains(&m1.as_str()), "missing m1 in {mem_ids:?}");
+        assert!(
+            mem_ids.contains(&m_target.as_str()),
+            "graph lane dropped clock-rolled-back edge to m_target: {mem_ids:?}"
+        );
+    };
+
+    verify_rollback();
+    rebuild_graph_with(&f.ledger, &RollbackExtractor).unwrap();
+    verify_rollback();
+}
+
+#[test]
+fn catalog_entities_paginates_exact_total_and_handles_filters_and_empty_cursor() {
+    let f = Fixture::create();
+    // Create 60 distinct entities (one mentioned 3 times with 3 edges for highest weight) plus 5 hidden.
+    for i in 0..3 {
+        f.adopt(
+            "episode",
+            &format!("hot.{i}"),
+            &format!("热点展馆的门票编号是 HOT-{i:03}。"),
+            json!({}),
+        );
+    }
+    for i in 0..59 {
+        f.adopt(
+            "episode",
+            &format!("item.{i}"),
+            &format!("《手册{i:03}》记录说明。"),
+            json!({}),
+        );
+    }
+    for i in 0..5 {
+        let text = format!("《隐藏手册{i:03}》即将撤回。");
+        let ev = f.capture(&text);
+        let draft = json!({
+            "kind": "episode",
+            "slot": format!("hid.{i}"),
+            "text": text,
+            "materialize": true,
+            "refs": [{"id": ev, "start": 0, "end": text.chars().count(), "quote": text}],
+        });
+        f.ledger.write(|db| propose(db, &draft)).unwrap();
+        f.ledger.hide(ev.as_str().unwrap(), false).unwrap();
+    }
+
+    // Paginate all entities in batches of 20 and check exact total + monotonic ordering.
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut prev_key: Option<(i64, String)> = None;
+    let mut cursor: Value = Value::Null;
+    let mut expected_total: Option<i64> = None;
+    let mut pages = 0usize;
+    loop {
+        let mut req = json!({"resource": "entities", "limit": 20});
+        if !cursor.is_null() {
+            req["cursor"] = cursor.clone();
+        }
+        let page = evernook_memory::dashboard(&f.ledger, "query", &req, false).unwrap();
+        pages += 1;
+        let total = page["total"].as_i64().unwrap();
+        assert_eq!(*expected_total.get_or_insert(total), total);
+        assert!(!page.to_string().contains("隐藏手册"));
+        for item in page["items"].as_array().unwrap() {
+            let id = item["id"].as_str().unwrap().to_owned();
+            let weight = item["mentions"].as_i64().unwrap() + item["edges"].as_i64().unwrap();
+            assert!(seen_ids.insert(id.clone()), "duplicate entity {id}");
+            if let Some((pw, pid)) = &prev_key {
+                assert!(
+                    weight < *pw || (weight == *pw && id > *pid),
+                    "non-monotonic cursor order: prev=({pw},{pid}) cur=({weight},{id})"
+                );
+            }
+            prev_key = Some((weight, id));
+        }
+        cursor = page["next_cursor"].clone();
+        if cursor.is_null() {
+            break;
+        }
+    }
+    assert!(pages >= 3);
+    assert_eq!(seen_ids.len() as i64, expected_total.unwrap());
+
+    // First entity must be the highest-activity one (`热点展馆`).
+    let first = evernook_memory::dashboard(
+        &f.ledger,
+        "query",
+        &json!({"resource": "entities", "limit": 1}),
+        false,
+    )
+    .unwrap();
+    assert_eq!(first["items"][0]["canonical"], "热点展馆");
+    assert_eq!(first["items"][0]["mentions"], 3);
+
+    // Search + kind filter return exact subset total.
+    let quoted_only = evernook_memory::dashboard(
+        &f.ledger,
+        "query",
+        &json!({"resource": "entities", "kind": "quoted", "search": "手册01"}),
+        false,
+    )
+    .unwrap();
+    assert_eq!(quoted_only["total"], 10); // 手册010..手册019
+}

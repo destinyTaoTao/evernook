@@ -97,7 +97,14 @@ fn run(args: &[String]) -> Result<Option<(String, OutputFormat)>> {
             let options = Options::parse(
                 words,
                 1,
-                &["--data-dir", "--budget", "--topic", "--format"],
+                &[
+                    "--data-dir",
+                    "--budget",
+                    "--topic",
+                    "--format",
+                    "--as-of",
+                    "--detail",
+                ],
                 &["--deep", "--private"],
             )?;
             let root = ergonomic::resolve_ledger_dir(options.get("--data-dir"))?;
@@ -118,9 +125,11 @@ fn run(args: &[String]) -> Result<Option<(String, OutputFormat)>> {
                 options.get("--deep").is_some(),
                 options.get("--private").is_some(),
                 options.get("--topic"),
+                options.get("--as-of"),
+                options.get("--detail"),
             )?;
             return Ok(Some((
-                ergonomic::render_output("recall", &value, format)?,
+                ergonomic::render_recall_output(&value, format, budget)?,
                 format,
             )));
         }

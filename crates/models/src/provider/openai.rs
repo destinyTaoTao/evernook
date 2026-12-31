@@ -40,9 +40,24 @@ impl ChatProvider for OpenAi {
     }
     fn chat_reply(&self, response: &Value) -> Reply {
         let choice = &response["choices"][0];
+        let raw = &choice["message"]["content"];
+        let content = raw.as_str().map(str::to_owned).or_else(|| {
+            let parts = raw.as_array()?;
+            let mut out = String::new();
+            let mut any = false;
+            for part in parts {
+                if part["type"] == "text"
+                    && let Some(text) = part["text"].as_str()
+                {
+                    out.push_str(text);
+                    any = true;
+                }
+            }
+            any.then_some(out)
+        });
         Reply {
             truncated: choice["finish_reason"] == "length",
-            content: choice["message"]["content"].as_str().map(str::to_owned),
+            content,
         }
     }
 }
@@ -92,5 +107,45 @@ impl RerankProvider for OpenAi {
             }
         }
         Ok(scores.into_iter().map(|s| s.unwrap_or_default()).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_reply_supports_string_and_content_part_arrays() {
+        let plain = OpenAi.chat_reply(&json!({
+            "choices": [{"finish_reason": "stop", "message": {"content": "{\"drafts\":[]}"}}]
+        }));
+        assert!(!plain.truncated);
+        assert_eq!(plain.content.as_deref(), Some("{\"drafts\":[]}"));
+
+        let parts = OpenAi.chat_reply(&json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "content": [
+                        {"type": "reasoning", "text": "ignored"},
+                        {"type": "text", "text": "{\"drafts\":"},
+                        {"type": "text", "text": "[]}"}
+                    ]
+                }
+            }]
+        }));
+        assert!(!parts.truncated);
+        assert_eq!(parts.content.as_deref(), Some("{\"drafts\":[]}"));
+
+        let empty = OpenAi.chat_reply(&json!({
+            "choices": [{"finish_reason": "length", "message": {"content": []}}]
+        }));
+        assert!(empty.truncated);
+        assert_eq!(empty.content, None);
+
+        let no_text = OpenAi.chat_reply(&json!({
+            "choices": [{"finish_reason": "stop", "message": {"content": [{"type": "refusal", "refusal": "no"}]}}]
+        }));
+        assert_eq!(no_text.content, None);
     }
 }

@@ -78,7 +78,7 @@ pub(super) static WINDSURF: JsonHost = JsonHost {
     file: "mcp_config.json",
     target: "~/.codeium/windsurf/mcp_config.json",
     shape: Shape::McpServers,
-    hint: "在 Cascade 的 MCP 面板点刷新，确认 evernook 的四个只读工具可用。",
+    hint: "在 Cascade 的 MCP 面板点刷新，确认 evernook 的六个只读工具可用。",
     docs: &["https://docs.windsurf.com/windsurf/cascade/mcp"],
 };
 

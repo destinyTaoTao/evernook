@@ -323,21 +323,20 @@ fn read_verified(path: &Path, stamp: &Stamp) -> Result<Box<[u8]>> {
 
 /// A native HNSW index: owned when restored directly from a verified file or
 /// built in memory; viewing a verified heap buffer on non-ASCII Windows paths.
+/// Once wrapped inside a `Snapshot`, a `Native` is never mutated in place.
 enum Native {
     Owned(Index),
     Viewed {
         // Declared first so it drops before the backing buffer it borrows.
         index: Index,
-        backing: Box<[u8]>,
+        _backing: Box<[u8]>,
     },
-    Empty,
 }
 
 impl Native {
-    fn index(&self) -> Result<&Index> {
+    fn index(&self) -> &Index {
         match self {
-            Self::Owned(index) | Self::Viewed { index, .. } => Ok(index),
-            Self::Empty => Err(FAILED.into()),
+            Self::Owned(index) | Self::Viewed { index, .. } => index,
         }
     }
 
@@ -349,46 +348,67 @@ impl Native {
             .map_err(|_| FAILED)?;
         // SAFETY: `bytes` is moved into `Self::Viewed` beside `index`, is
         // never mutated, and its boxed heap allocation does not move. Rust
-        // drops struct fields in declaration order (`index` before `backing`),
-        // and `make_owned` drops `index` before releasing `backing`.
+        // drops struct fields in declaration order (`index` before `_backing`).
         unsafe { index.view_from_buffer(&bytes) }.map_err(|_| FAILED)?;
         simd::attach_cosine_metric(&mut index);
         Ok(Self::Viewed {
             index,
-            backing: bytes,
+            _backing: bytes,
         })
-    }
-
-    fn make_owned(&mut self) -> Result<&Index> {
-        if matches!(self, Self::Viewed { .. }) {
-            let Self::Viewed { index, backing } = std::mem::replace(self, Self::Empty) else {
-                unreachable!()
-            };
-            drop(index);
-            let meta = Index::metadata_from_buffer(&backing).map_err(|_| FAILED)?;
-            let mut owned = Index::new(&meta.into()).map_err(|_| FAILED)?;
-            owned
-                .reserve_capacity_and_threads(1, 1)
-                .map_err(|_| FAILED)?;
-            owned.load_from_buffer(&backing).map_err(|_| FAILED)?;
-            simd::attach_cosine_metric(&mut owned);
-            drop(backing);
-            *self = Self::Owned(owned);
-        }
-        self.index()
     }
 }
 
-struct Meta {
-    stamp: Stamp,
-    // Sorted ascending; `None` when a legacy snapshot did not record them.
-    keys: Option<Vec<i64>>,
+fn load_owned_from_buffer(bytes: &[u8]) -> Result<Index> {
+    let meta = Index::metadata_from_buffer(bytes).map_err(|_| FAILED)?;
+    let mut index = Index::new(&meta.into()).map_err(|_| FAILED)?;
+    index
+        .reserve_capacity_and_threads(1, 1)
+        .map_err(|_| FAILED)?;
+    index.load_from_buffer(bytes).map_err(|_| FAILED)?;
+    simd::attach_cosine_metric(&mut index);
+    Ok(index)
+}
+
+fn validate_restored_index(index: &Index, stamp: &Stamp) -> Result<()> {
+    let quant = Quantization::from_scalar(index.scalar_kind()).ok_or(FAILED)?;
+    let size = index.size();
+    if index.metric_kind() != MetricKind::Cos
+        || index.multi()
+        || !(1..=MAX_DIMS).contains(&index.dimensions())
+        || !(1..=LIMIT).contains(&size)
+        || stamp.quant.is_some_and(|q| q != quant)
+        || stamp.dims.is_some_and(|d| d != index.dimensions())
+    {
+        return Err(FAILED.into());
+    }
+    Ok(())
+}
+
+/// Restore an independent owned `Index` off-cache for incremental patching so
+/// no live cached `Snapshot` is ever mutated in place.
+fn open_owned(space: &Space, stamp: &Stamp, expected_keys: &[i64]) -> Result<Index> {
+    let index = if let Some(path) = native_path(&space.path) {
+        restore_verified_file(&space.path, path, stamp)?
+    } else {
+        let bytes = read_verified(&space.path, stamp)?;
+        load_owned_from_buffer(&bytes)?
+    };
+    validate_restored_index(&index, stamp)?;
+    if index.size() != expected_keys.len()
+        || !expected_keys.iter().all(|&k| index.contains(k as u64))
+    {
+        return Err(FAILED.into());
+    }
+    Ok(index)
 }
 
 pub(super) struct Snapshot {
-    // One native search context per partition. No provider I/O under this lock.
+    // One native search context per partition. Immutable after publication;
+    // never performs DB or provider I/O under this lock.
     native: Mutex<Native>,
-    meta: Mutex<Meta>,
+    stamp: Stamp,
+    // Sorted ascending; `None` when a legacy snapshot did not record them.
+    keys: Option<Vec<i64>>,
 }
 
 impl Snapshot {
@@ -397,7 +417,7 @@ impl Snapshot {
         let mut query = vector.to_vec();
         normalize_in_place(&mut query)?;
         let native = self.native.lock().map_err(|_| FAILED)?;
-        let index = native.index()?;
+        let index = native.index();
         if query.len() != index.dimensions() {
             return Err(SPACE_CHANGED.into());
         }
@@ -410,10 +430,6 @@ impl Snapshot {
             .collect())
     }
 
-    fn stamp(&self) -> Result<Stamp> {
-        Ok(self.meta.lock().map_err(|_| FAILED)?.stamp.clone())
-    }
-
     /// Restore a published file whose bytes match the recorded digest.
     fn open(space: &Space, stamp: Stamp, keys: Option<Vec<i64>>) -> Result<Self> {
         let native = if let Some(path) = native_path(&space.path) {
@@ -421,18 +437,9 @@ impl Snapshot {
         } else {
             Native::view(read_verified(&space.path, &stamp)?)?
         };
-        let index = native.index()?;
-        let quant = Quantization::from_scalar(index.scalar_kind()).ok_or(FAILED)?;
+        let index = native.index();
+        validate_restored_index(index, &stamp)?;
         let size = index.size();
-        if index.metric_kind() != MetricKind::Cos
-            || index.multi()
-            || !(1..=MAX_DIMS).contains(&index.dimensions())
-            || !(1..=LIMIT).contains(&size)
-            || stamp.quant.is_some_and(|q| q != quant)
-            || stamp.dims.is_some_and(|d| d != index.dimensions())
-        {
-            return Err(FAILED.into());
-        }
         // Keys that disagree with the graph only disable incremental reuse.
         let keys = keys.filter(|keys| {
             stamp.quant.is_some()
@@ -441,7 +448,8 @@ impl Snapshot {
         });
         Ok(Self {
             native: Mutex::new(native),
-            meta: Mutex::new(Meta { stamp, keys }),
+            stamp,
+            keys,
         })
     }
 }
@@ -461,79 +469,95 @@ fn create(dimensions: usize, quant: Quantization, capacity: usize) -> Result<Ind
     Ok(index)
 }
 
-/// Build a fresh graph for `target` (sorted) with a single batched scan of
-/// the partition's cached embeddings. Rows outside `target` are skipped.
-fn build(db: &Connection, space: &str, target: &[i64], quant: Quantization) -> Result<Index> {
+/// Read `(seq, vector_blob)` rows for `target` (sorted) inside a short SQLite
+/// read transaction so C++ USearch HNSW construction never pins a WAL snapshot.
+fn fetch_target_rows(db: &Connection, space: &str, target: &[i64]) -> Result<Vec<(i64, Vec<u8>)>> {
     let mut query = db.prepare("SELECT seq,vector FROM ann_embeddings WHERE space=?")?;
     let mut rows = query.query([space])?;
-    let mut index: Option<Index> = None;
-    let mut buf = Vec::new();
-    let mut added = 0;
+    let mut out = Vec::with_capacity(target.len());
     while let Some(row) = rows.next()? {
         let seq: i64 = row.get(0)?;
         if target.binary_search(&seq).is_err() {
             continue;
         }
-        let blob = row.get_ref(1)?.as_blob().map_err(|_| FAILED)?;
+        out.push((seq, row.get::<_, Vec<u8>>(1)?));
+    }
+    if out.len() != target.len() {
+        return Err(FAILED.into());
+    }
+    Ok(out)
+}
+
+/// Build a fresh HNSW graph in memory from already-fetched `(seq, blob)` rows
+/// completely outside any SQLite transaction.
+fn build_from_rows(
+    rows: &[(i64, Vec<u8>)],
+    target_len: usize,
+    quant: Quantization,
+) -> Result<Index> {
+    if rows.len() != target_len || rows.is_empty() {
+        return Err(FAILED.into());
+    }
+    let mut index: Option<Index> = None;
+    let mut buf = Vec::new();
+    for (seq, blob) in rows {
         decode_normalized_into(blob, &mut buf)?;
         if index.is_none() {
-            index = Some(create(buf.len(), quant, target.len())?);
+            index = Some(create(buf.len(), quant, target_len)?);
         }
         let native = index.as_ref().ok_or(FAILED)?;
         if buf.len() != native.dimensions() {
             return Err(SPACE_CHANGED.into());
         }
-        native.add(seq as u64, &buf).map_err(|_| FAILED)?;
-        added += 1;
-    }
-    if added != target.len() {
-        return Err(FAILED.into());
+        native.add(*seq as u64, &buf).map_err(|_| FAILED)?;
     }
     index.ok_or_else(|| FAILED.into())
 }
 
-/// Patch a live graph in place: drop `remove`, then add `add` (sorted) from
-/// one batched query.
-fn patch(
-    native: &mut Native,
-    db: &Connection,
-    space: &str,
-    add: &[i64],
-    remove: &[i64],
-) -> Result<()> {
-    let index = native.make_owned()?;
-    for &key in remove {
-        index.remove(key as u64).map_err(|_| FAILED)?;
-    }
+/// Read `(seq, vector_blob)` rows for incremental additions inside a short
+/// SQLite read transaction.
+fn fetch_add_rows(db: &Connection, space: &str, add: &[i64]) -> Result<Vec<(i64, Vec<u8>)>> {
     if add.is_empty() {
-        return Ok(());
-    }
-    let needed = index.size() + add.len();
-    if needed > index.capacity() {
-        let next = needed.max(index.capacity() * 5 / 4).min(LIMIT);
-        index
-            .reserve_capacity_and_threads(next.max(needed), 1)
-            .map_err(|_| FAILED)?;
+        return Ok(Vec::new());
     }
     let mut query = db.prepare(
         "SELECT seq,vector FROM ann_embeddings
         WHERE space=?1 AND seq IN (SELECT value FROM json_each(?2))",
     )?;
     let mut rows = query.query(params![space, serde_json::to_string(add)?])?;
-    let mut buf = Vec::new();
-    let mut added = 0;
+    let mut out = Vec::with_capacity(add.len());
     while let Some(row) = rows.next()? {
-        let seq: i64 = row.get(0)?;
-        let blob = row.get_ref(1)?.as_blob().map_err(|_| FAILED)?;
+        out.push((row.get(0)?, row.get(1)?));
+    }
+    if out.len() != add.len() {
+        return Err(FAILED.into());
+    }
+    Ok(out)
+}
+
+/// Patch an owned off-cache graph completely outside any SQLite transaction
+/// and without mutating any live cached `Snapshot`.
+fn patch_owned(index: &Index, add_rows: &[(i64, Vec<u8>)], remove: &[i64]) -> Result<()> {
+    for &key in remove {
+        index.remove(key as u64).map_err(|_| FAILED)?;
+    }
+    if add_rows.is_empty() {
+        return Ok(());
+    }
+    let needed = index.size() + add_rows.len();
+    if needed > index.capacity() {
+        let next = needed.max(index.capacity() * 5 / 4).min(LIMIT);
+        index
+            .reserve_capacity_and_threads(next.max(needed), 1)
+            .map_err(|_| FAILED)?;
+    }
+    let mut buf = Vec::new();
+    for (seq, blob) in add_rows {
         decode_normalized_into(blob, &mut buf)?;
         if buf.len() != index.dimensions() {
             return Err(SPACE_CHANGED.into());
         }
-        index.add(seq as u64, &buf).map_err(|_| FAILED)?;
-        added += 1;
-    }
-    if added != add.len() {
-        return Err(FAILED.into());
+        index.add(*seq as u64, &buf).map_err(|_| FAILED)?;
     }
     Ok(())
 }
@@ -582,35 +606,76 @@ fn write_temp(index: &Index, root: &Path) -> Result<(PathBuf, Vec<u8>)> {
 /// while we hold the write lock belong to an interrupted writer.
 fn sweep_temporaries(root: &Path) -> Result<()> {
     for entry in fs::read_dir(root)? {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(e) => e,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
         let name = entry.file_name();
-        if name
+        let is_tmp = name
             .to_str()
-            .is_some_and(|n| n.starts_with(TEMP_PREFIX) && n.ends_with(TEMP_SUFFIX))
-            && entry.file_type()?.is_file()
-        {
-            fs::remove_file(entry.path())?;
+            .is_some_and(|n| n.starts_with(TEMP_PREFIX) && n.ends_with(TEMP_SUFFIX));
+        if !is_tmp {
+            continue;
+        }
+        let is_file = match entry.file_type() {
+            Ok(ft) => ft.is_file(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err.into()),
+        };
+        if is_file {
+            match fs::remove_file(entry.path()) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
         }
     }
     Ok(())
 }
 
-enum Graph {
-    Fresh(Native),
-    Live(Arc<Snapshot>),
+pub(super) struct UnchangedCheck(UnchangedKind);
+
+impl UnchangedCheck {
+    pub(super) fn changed() -> Self {
+        Self(UnchangedKind::Changed)
+    }
 }
 
-enum Plan {
+enum UnchangedKind {
+    Changed,
+    WarmMatch(usize),
+    VerifyCold { stamp: Stamp, count: usize },
+}
+
+enum SyncPlan {
+    Unchanged {
+        stamp: Stamp,
+    },
+    Empty,
+    Patch {
+        stamp: Stamp,
+        prev_keys: Vec<i64>,
+        add_rows: Vec<(i64, Vec<u8>)>,
+        remove: Vec<i64>,
+        churn: usize,
+    },
+    Rebuild {
+        rows: Vec<(i64, Vec<u8>)>,
+    },
+}
+
+enum Prepared {
     Unchanged,
     Empty,
-    Publish { graph: Graph, churn: usize },
+    Publish { index: Index, churn: usize },
 }
 
 #[derive(Default)]
 pub(super) struct Cache(Mutex<HashMap<String, Arc<Snapshot>>>);
 
 impl Cache {
-    fn get(&self, key: &str) -> Result<Option<Arc<Snapshot>>> {
+    pub fn get(&self, key: &str) -> Result<Option<Arc<Snapshot>>> {
         Ok(self.0.lock().map_err(|_| FAILED)?.get(key).cloned())
     }
 
@@ -626,39 +691,43 @@ impl Cache {
         }
     }
 
-    /// True when the published snapshot already covers `keys` with the
-    /// requested quantization and dimensions and has no obsolete cached rows.
-    /// Works on both warm caches and freshly restarted processes (verifying
-    /// the on-disk file via streaming SHA-256 without loading the HNSW graph).
-    pub fn unchanged(
+    /// Check DB-side unchanged conditions using a `cached` snapshot fetched
+    /// BEFORE entering `ledger.read` so `Cache.0` is never acquired under a
+    /// SQLite reader slot and streaming SHA-256 disk I/O runs after the txn.
+    pub fn check_unchanged_db(
         &self,
         db: &Connection,
         space: &Space,
         epoch: i64,
         keys: &[i64],
         quant: Quantization,
-    ) -> Result<bool> {
+        cached: Option<&Snapshot>,
+    ) -> Result<UnchangedCheck> {
         let mut sorted = keys.to_vec();
         sorted.sort_unstable();
-        if let Some(entry) = self.get(&space.key)? {
-            let meta = entry.meta.lock().map_err(|_| FAILED)?;
-            let dims_ok = cached_dims(db, &space.key)? == meta.stamp.dims;
-            return Ok(dims_ok
-                && meta.stamp.quant == Some(quant)
-                && meta.keys.as_deref() == Some(&sorted)
-                && Stamp::read(db, space, epoch).is_ok_and(|s| s == meta.stamp));
+        if let Some(entry) = cached {
+            let dims_ok = cached_dims(db, &space.key)? == entry.stamp.dims;
+            let matches = dims_ok
+                && entry.stamp.quant == Some(quant)
+                && entry.keys.as_deref() == Some(&sorted)
+                && Stamp::read(db, space, epoch).is_ok_and(|s| s == entry.stamp);
+            return Ok(Self::unchanged_result(if matches {
+                UnchangedKind::WarmMatch(sorted.len())
+            } else {
+                UnchangedKind::Changed
+            }));
         }
         if sorted.is_empty() {
-            return Ok(false);
+            return Ok(UnchangedCheck::changed());
         }
         let Ok(stamp) = Stamp::read(db, space, epoch) else {
-            return Ok(false);
+            return Ok(UnchangedCheck::changed());
         };
         if stamp.quant != Some(quant) || stamp.dims.is_none() {
-            return Ok(false);
+            return Ok(UnchangedCheck::changed());
         }
         if cached_dims(db, &space.key)? != stamp.dims {
-            return Ok(false);
+            return Ok(UnchangedCheck::changed());
         }
         let cached_count: i64 = db.query_row(
             "SELECT count(*) FROM ann_embeddings WHERE space=?",
@@ -666,44 +735,90 @@ impl Cache {
             |r| r.get(0),
         )?;
         if cached_count as usize != sorted.len() {
-            return Ok(false);
+            return Ok(UnchangedCheck::changed());
         }
         let Ok(Some(published)) = published_keys(db, space) else {
-            return Ok(false);
+            return Ok(UnchangedCheck::changed());
         };
         if published != sorted {
-            return Ok(false);
+            return Ok(UnchangedCheck::changed());
         }
-        Ok(verify_file_digest(&space.path, &stamp).is_ok())
+        Ok(Self::unchanged_result(UnchangedKind::VerifyCold {
+            stamp,
+            count: sorted.len(),
+        }))
+    }
+
+    fn unchanged_result(kind: UnchangedKind) -> UnchangedCheck {
+        UnchangedCheck(kind)
+    }
+
+    /// Complete an unchanged check outside any SQLite transaction.
+    pub fn finish_unchanged(&self, space: &Space, check: UnchangedCheck) -> Option<usize> {
+        match check.0 {
+            UnchangedKind::Changed => None,
+            UnchangedKind::WarmMatch(count) => Some(count),
+            UnchangedKind::VerifyCold { stamp, count } => verify_file_digest(&space.path, &stamp)
+                .is_ok()
+                .then_some(count),
+        }
     }
 
     pub fn load(&self, ledger: &Ledger, space: &Space) -> Result<Arc<Snapshot>> {
-        let stamp = ledger.read(|db| Stamp::read(db, space, purge_epoch(db)?));
-        let mut cache = self.0.lock().map_err(|_| FAILED)?;
-        let stamp = stamp.inspect_err(|_| {
-            cache.remove(&space.key);
-        })?;
-        if let Some(entry) = cache.get(&space.key)
-            && entry.stamp()? == stamp
-        {
-            return Ok(entry.clone());
+        // Retry briefly across the narrow window where a concurrent `sync`
+        // replaces `space.path` on disk just before its SQLite WAL transaction
+        // commits the matching `ann_snapshots` row.
+        for attempt in 0..5 {
+            // Metadata and keys come from one short snapshot; `Cache.0` is never
+            // held across SQLite reads or disk I/O.
+            let current = ledger.read(|db| {
+                Ok((
+                    Stamp::read(db, space, purge_epoch(db)?)?,
+                    published_keys(db, space).unwrap_or(None),
+                ))
+            });
+            let (stamp, keys) = match current {
+                Ok(v) => v,
+                Err(err) => {
+                    self.evict(&space.key);
+                    return Err(err);
+                }
+            };
+            {
+                let cache = self.0.lock().map_err(|_| FAILED)?;
+                if let Some(entry) = cache.get(&space.key)
+                    && entry.stamp == stamp
+                {
+                    return Ok(entry.clone());
+                }
+            }
+            match Snapshot::open(space, stamp.clone(), keys) {
+                Ok(opened) => {
+                    let snapshot = Arc::new(opened);
+                    let mut cache = self.0.lock().map_err(|_| FAILED)?;
+                    cache.insert(space.key.clone(), snapshot.clone());
+                    return Ok(snapshot);
+                }
+                Err(err) => {
+                    if attempt + 1 >= 5 {
+                        return Err(err);
+                    }
+                    let moved = ledger
+                        .read(|db| Stamp::read(db, space, purge_epoch(db)?))
+                        .is_ok_and(|latest| latest != stamp);
+                    if !moved {
+                        std::thread::sleep(std::time::Duration::from_millis(5 * (attempt + 1)));
+                    }
+                }
+            }
         }
-        cache.remove(&space.key);
-        // Metadata and keys come from one snapshot; the digest pins the file.
-        let (stamp, keys) = ledger.read(|db| {
-            Ok((
-                Stamp::read(db, space, purge_epoch(db)?)?,
-                published_keys(db, space).unwrap_or(None),
-            ))
-        })?;
-        let snapshot = Arc::new(Snapshot::open(space, stamp, keys)?);
-        cache.insert(space.key.clone(), snapshot.clone());
-        Ok(snapshot)
+        Err(FAILED.into())
     }
 
     /// Bring the published index in line with the partition's cached
-    /// embeddings. Small changes patch the live graph; a missing, legacy or
-    /// mismatched snapshot, or heavy churn, triggers a full rebuild.
+    /// embeddings. All HNSW graph builds and incremental patches execute
+    /// completely outside SQLite transactions and off-cache; the live cached
+    /// `Arc<Snapshot>` is only replaced atomically after `ledger.write` commits.
     pub fn sync(
         &self,
         ledger: &Ledger,
@@ -711,30 +826,7 @@ impl Cache {
         epoch: i64,
         quant: Quantization,
     ) -> Result<usize> {
-        let live = self.load(ledger, space).ok().filter(|snapshot| {
-            snapshot
-                .meta
-                .lock()
-                .is_ok_and(|m| m.stamp.quant == Some(quant) && m.keys.is_some())
-        });
-        let mut patched = false;
-        let result = self.sync_with(ledger, space, epoch, quant, live, &mut patched);
-        if result.is_err() && patched {
-            // The live graph no longer matches its published file.
-            self.evict(&space.key);
-        }
-        result
-    }
-
-    fn sync_with(
-        &self,
-        ledger: &Ledger,
-        space: &Space,
-        epoch: i64,
-        quant: Quantization,
-        live: Option<Arc<Snapshot>>,
-        patched: &mut bool,
-    ) -> Result<usize> {
+        let cached_stamp = self.get(&space.key)?.map(|s| s.stamp.clone());
         let (target, obsolete, plan) = ledger.read(|db| {
             check_epoch(db, epoch)?;
             let (mut target, mut missing) = space.eligible(db)?;
@@ -749,46 +841,97 @@ impl Cache {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             obsolete.retain(|seq| target.binary_search(seq).is_err());
             if target.is_empty() {
-                return Ok((target, obsolete, Plan::Empty));
+                return Ok((target, obsolete, SyncPlan::Empty));
             }
             let db_dims = cached_dims(db, &space.key)?;
-            if let Some(snapshot) = live {
-                let meta = snapshot.meta.lock().map_err(|_| FAILED)?;
-                let dims_match = meta.stamp.dims.is_some() && meta.stamp.dims == db_dims;
-                let keys = meta.keys.as_deref().filter(|_| dims_match);
-                if let Some(keys) = keys {
-                    let add = sorted_difference(&target, keys);
-                    let remove = sorted_difference(keys, &target);
-                    let churn = meta.stamp.churn + remove.len();
-                    drop(meta);
-                    if add.is_empty() && remove.is_empty() {
-                        return Ok((target, obsolete, Plan::Unchanged));
+            if let Ok(stamp) = Stamp::read(db, space, epoch)
+                && stamp.quant == Some(quant)
+                && stamp.dims.is_some()
+                && stamp.dims == db_dims
+                && let Ok(Some(prev_keys)) = published_keys(db, space)
+            {
+                let add = sorted_difference(&target, &prev_keys);
+                let remove = sorted_difference(&prev_keys, &target);
+                let churn = stamp.churn + remove.len();
+                if add.is_empty() && remove.is_empty() {
+                    return Ok((target, obsolete, SyncPlan::Unchanged { stamp }));
+                }
+                // Removed slots are recycled by later adds, but the graph
+                // degrades with heavy turnover; rebuild after enough churn.
+                if churn * 4 <= target.len() && add.len() <= target.len() / 2 + 64 {
+                    let add_rows = fetch_add_rows(db, &space.key, &add)?;
+                    return Ok((
+                        target,
+                        obsolete,
+                        SyncPlan::Patch {
+                            stamp,
+                            prev_keys,
+                            add_rows,
+                            remove,
+                            churn,
+                        },
+                    ));
+                }
+            }
+            let rows = fetch_target_rows(db, &space.key, &target)?;
+            Ok((target, obsolete, SyncPlan::Rebuild { rows }))
+        })?;
+
+        let prepared = match plan {
+            SyncPlan::Unchanged { stamp } => {
+                let verified = cached_stamp.as_ref() == Some(&stamp)
+                    || verify_file_digest(&space.path, &stamp).is_ok();
+                if verified {
+                    if obsolete.is_empty() {
+                        return Ok(target.len());
                     }
-                    // Removed slots are recycled by later adds, but the graph
-                    // degrades with heavy turnover; rebuild after enough churn.
-                    if churn * 4 <= target.len() && add.len() <= target.len() / 2 + 64 {
-                        let mut native = snapshot.native.lock().map_err(|_| FAILED)?;
-                        *patched = true;
-                        match patch(&mut native, db, &space.key, &add, &remove) {
-                            Ok(()) if native.index().is_ok_and(|i| i.size() == target.len()) => {
-                                drop(native);
-                                let graph = Graph::Live(snapshot);
-                                return Ok((target, obsolete, Plan::Publish { graph, churn }));
-                            }
-                            Err(err) if err.0 == SPACE_CHANGED => return Err(err),
-                            // Self-heal any unexpected live graph error with a clean rebuild.
-                            Ok(()) | Err(_) => {}
-                        }
+                    Prepared::Unchanged
+                } else {
+                    let rows = ledger.read(|db| {
+                        check_epoch(db, epoch)?;
+                        fetch_target_rows(db, &space.key, &target)
+                    })?;
+                    let index = build_from_rows(&rows, target.len(), quant)?;
+                    Prepared::Publish { index, churn: 0 }
+                }
+            }
+            SyncPlan::Empty => Prepared::Empty,
+            SyncPlan::Patch {
+                stamp,
+                prev_keys,
+                add_rows,
+                remove,
+                churn,
+            } => {
+                let patched = open_owned(space, &stamp, &prev_keys).and_then(|index| {
+                    patch_owned(&index, &add_rows, &remove)?;
+                    if index.size() == target.len() {
+                        Ok(index)
+                    } else {
+                        Err(FAILED.into())
+                    }
+                });
+                match patched {
+                    Ok(index) => Prepared::Publish { index, churn },
+                    Err(err) if err.0 == SPACE_CHANGED => return Err(err),
+                    // Self-heal any unexpected on-disk/patch error with a clean off-txn rebuild.
+                    Err(_) => {
+                        let rows = ledger.read(|db| {
+                            check_epoch(db, epoch)?;
+                            fetch_target_rows(db, &space.key, &target)
+                        })?;
+                        let index = build_from_rows(&rows, target.len(), quant)?;
+                        Prepared::Publish { index, churn: 0 }
                     }
                 }
             }
-            let graph = Graph::Fresh(Native::Owned(build(db, &space.key, &target, quant)?));
-            Ok((target, obsolete, Plan::Publish { graph, churn: 0 }))
-        })?;
-        if matches!(plan, Plan::Unchanged) && obsolete.is_empty() {
-            return Ok(target.len());
-        }
-        let empty = matches!(plan, Plan::Empty);
+            SyncPlan::Rebuild { rows } => {
+                let index = build_from_rows(&rows, target.len(), quant)?;
+                Prepared::Publish { index, churn: 0 }
+            }
+        };
+
+        let empty = matches!(prepared, Prepared::Empty);
         let published = ledger.write(|db| {
             check_epoch(db, epoch)?;
             ensure_schema(db)?;
@@ -798,27 +941,23 @@ impl Cache {
                     params![space.key, serde_json::to_string(&obsolete)?],
                 )?;
             }
-            match plan {
-                Plan::Unchanged => Ok(None),
-                Plan::Empty => {
+            match prepared {
+                Prepared::Unchanged => Ok(None),
+                Prepared::Empty => {
                     db.execute("DELETE FROM ann_snapshots WHERE space=?", [&space.key])?;
                     if space.path.try_exists()? {
                         verify_private_file(&space.path)?;
-                        fs::remove_file(&space.path)?;
+                        match fs::remove_file(&space.path) {
+                            Ok(()) => {}
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(err) => return Err(err.into()),
+                        }
                     }
                     Ok(None)
                 }
-                Plan::Publish { graph, churn } => {
-                    let stamp = match &graph {
-                        Graph::Fresh(native) => {
-                            publish_file(db, space, epoch, native.index()?, &target, churn)?
-                        }
-                        Graph::Live(snapshot) => {
-                            let native = snapshot.native.lock().map_err(|_| FAILED)?;
-                            publish_file(db, space, epoch, native.index()?, &target, churn)?
-                        }
-                    };
-                    Ok(Some((graph, stamp)))
+                Prepared::Publish { index, churn } => {
+                    let stamp = publish_file(db, space, epoch, &index, &target, churn)?;
+                    Ok(Some((index, stamp)))
                 }
             }
         })?;
@@ -826,21 +965,12 @@ impl Cache {
         if empty {
             self.evict(&space.key);
         }
-        if let Some((graph, stamp)) = published {
-            let meta = Meta {
+        if let Some((index, stamp)) = published {
+            let snapshot = Arc::new(Snapshot {
+                native: Mutex::new(Native::Owned(index)),
                 stamp,
                 keys: Some(target),
-            };
-            let snapshot = match graph {
-                Graph::Fresh(native) => Arc::new(Snapshot {
-                    native: Mutex::new(native),
-                    meta: Mutex::new(meta),
-                }),
-                Graph::Live(snapshot) => {
-                    *snapshot.meta.lock().map_err(|_| FAILED)? = meta;
-                    snapshot
-                }
-            };
+            });
             self.0
                 .lock()
                 .map_err(|_| FAILED)?
@@ -848,6 +978,23 @@ impl Cache {
         }
         Ok(count)
     }
+}
+
+fn replace_file(tmp: &Path, dest: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        for attempt in 0..8 {
+            match fs::rename(tmp, dest) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 7 => {
+                    std::thread::sleep(std::time::Duration::from_millis(5 * (attempt + 1)));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+    fs::rename(tmp, dest)?;
+    Ok(())
 }
 
 /// Atomically replace the published file and its metadata row. Runs inside
@@ -868,7 +1015,7 @@ fn publish_file(
         if space.path.try_exists()? {
             verify_private_file(&space.path)?;
         }
-        fs::rename(&tmp, &space.path)?;
+        replace_file(&tmp, &space.path)?;
         #[cfg(unix)]
         File::open(root)?.sync_all()?;
         Ok(())
@@ -1099,55 +1246,60 @@ mod tests {
             "unexpected plan: {plan}"
         );
         let target = (1..=100).filter(|s| s % 3 != 0).collect::<Vec<i64>>();
-        let index = build(&db, "s", &target, Quantization::F16).unwrap();
+        let fetched = fetch_target_rows(&db, "s", &target).unwrap();
+        let index = build_from_rows(&fetched, target.len(), Quantization::F16).unwrap();
         assert_eq!(index.size(), target.len());
         assert_eq!(index.scalar_kind(), ScalarKind::F16);
         assert!(target.iter().all(|&k| index.contains(k as u64)));
         assert!(!index.contains(3));
         // A target key without a cached row means the snapshot moved.
-        assert!(build(&db, "s", &[1, 2, 199], Quantization::F16).is_err());
+        assert!(fetch_target_rows(&db, "s", &[1, 2, 199]).is_err());
         db.execute(
             "UPDATE ann_embeddings SET vector=X'0000803F0000803F' WHERE seq=2 AND space='s'",
             [],
         )
         .unwrap();
+        let mixed = fetch_target_rows(&db, "s", &[1, 2]).unwrap();
         assert_eq!(
-            build(&db, "s", &[1, 2], Quantization::F32).err().unwrap().0,
+            build_from_rows(&mixed, 2, Quantization::F32)
+                .err()
+                .unwrap()
+                .0,
             SPACE_CHANGED
         );
     }
 
     #[test]
-    fn patch_adds_and_removes_on_viewed_and_owned_graphs() {
+    fn patch_adds_and_removes_on_owned_copy_leaving_original_view_untouched() {
         let rows = (1..=40)
             .map(|seq| (seq, synthetic(1, 8, seq as u64 + 1000)[0].clone()))
             .collect::<Vec<_>>();
         let db = table(&rows);
         let first = (1..=30).collect::<Vec<i64>>();
-        let index = build(&db, "s", &first, Quantization::F16).unwrap();
+        let fetched = fetch_target_rows(&db, "s", &first).unwrap();
+        let index = build_from_rows(&fetched, first.len(), Quantization::F16).unwrap();
         let mut bytes = vec![0; index.serialized_length()];
         index.save_to_buffer(&mut bytes).unwrap();
         drop(index);
-        let mut native = Native::view(bytes.into_boxed_slice()).unwrap();
-        assert!(matches!(native, Native::Viewed { .. }));
+        let viewed = Native::view(bytes.clone().into_boxed_slice()).unwrap();
+        let owned = load_owned_from_buffer(&bytes).unwrap();
         let probe = normalized(&rows[34].1).unwrap();
-        assert_ne!(
-            native.index().unwrap().search(&probe, 1).unwrap().keys,
-            vec![35]
-        );
-        patch(&mut native, &db, "s", &[35, 36], &[1, 2, 3]).unwrap();
-        assert!(matches!(native, Native::Owned(_)));
-        let idx = native.index().unwrap();
-        assert_eq!(idx.size(), 29);
-        assert!(!idx.contains(1));
-        let found = idx.search(&probe, 1).unwrap();
+        assert_ne!(viewed.index().search(&probe, 1).unwrap().keys, vec![35]);
+        let add_rows = fetch_add_rows(&db, "s", &[35, 36]).unwrap();
+        patch_owned(&owned, &add_rows, &[1, 2, 3]).unwrap();
+        // Original viewed snapshot stays completely untouched while the owned copy is patched.
+        assert_eq!(viewed.index().size(), 30);
+        assert!(viewed.index().contains(1));
+        assert_eq!(owned.size(), 29);
+        assert!(!owned.contains(1));
+        let found = owned.search(&probe, 1).unwrap();
         assert_eq!(found.keys, vec![35]);
         assert!(similarity(found.distances[0]) > 0.99);
         // Remove-only patch skips SQLite add query cleanly.
-        patch(&mut native, &db, "s", &[], &[4, 5]).unwrap();
-        assert_eq!(native.index().unwrap().size(), 27);
-        assert!(!native.index().unwrap().contains(4));
-        assert!(patch(&mut native, &db, "s", &[99], &[]).is_err());
+        patch_owned(&owned, &[], &[4, 5]).unwrap();
+        assert_eq!(owned.size(), 27);
+        assert!(!owned.contains(4));
+        assert!(fetch_add_rows(&db, "s", &[99]).is_err());
     }
 
     #[test]

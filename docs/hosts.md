@@ -69,7 +69,7 @@ $port = 18764
 
 在桌面“接入助手”中选中一个入口。“配对可用”说明本机凭据能通过检查。要核对宿主有没有实际调用，请在宿主发起一次召回，再点“刷新调用记录”。这一步不会补投队列。“检查与补投”会另行尝试发送积压问答。
 
-调用记录只统计本次桌面服务启动后当前配对的成功查询和首次写入的完整问答，显示累计次数和最近一次的本地时间。查询包括召回、读主题和读事实，查空也计数，不能据此判断模型是否采用记忆。配对自查、失败、重复投递及 dsh 逐条日志采集均不计，日志进度另见采集区。计数只在内存里保留最近使用的 512 枚凭据，不记录查询内容。重启服务后清零，轮换凭据后对应通道重新计数。
+调用记录只统计本次桌面服务启动后当前配对的成功查询和首次写入的完整问答，显示累计次数和最近一次的本地时间。查询包括召回、批量回读、实体查询、读主题和读事实，查空也计数，不能据此判断模型是否采用记忆。配对自查、失败、重复投递及 dsh 逐条日志采集均不计，日志进度另见采集区。计数只在内存里保留最近使用的 512 枚凭据，不记录查询内容。重启服务后清零，轮换凭据后对应通道重新计数。
 
 桌面版打开“接入助手”，选择宿主和采集范围，点击“生成配置”，再点“打开配置目录”。“配对可用”只表示本机授权探测成功。还应当在宿主核对实际加载的 MCP、钩子与工作区。桌面端显示本机配置和补投状态，不读取或修改宿主的设置文件。
 
@@ -102,7 +102,7 @@ $read.files
 同一本机回环监听端口（`127.0.0.1`）在保留既有加密 `POST /rpc` 的同时，提供标准化 HTTP 接口。全部路由共享同一套 `clients` 凭据作用域，并严格校对精确 `Host` 与拒绝浏览器 `Origin` 请求：
 
 - **REST v1**（`Authorization: Bearer <token>`）：`GET /v1/health`、`GET /v1/openapi.json`（对应仓库中的 [openapi.yaml](openapi.yaml)）、`POST /v1/recall`（默认 `egress=true`，支持 `detail=index|summary|full` 与 `as_of` 时点视图）、`POST /v1/items`（按 ID 批量回读完整记忆与可选引文）、`GET /v1/entities/{entity}`、`GET /v1/entities/{entity}/timeline`、`GET /v1/map`、`GET /v1/topics/{topic}`、`GET /v1/facts/{slot}`、`POST /v1/turns`、`POST /v1/evidence`、`GET /v1/evidence/{id}`、`GET /v1/proposals`、`POST /v1/proposals/{id}/decision`（仅 `confirm` 权限）、`POST /v1/catalog`、`GET /v1/changes`。统一返回 `{error:{code,message}}` 错误信封。
-- **MCP Streamable HTTP**（`POST/GET/DELETE /mcp`，`Authorization: Bearer <token>` + `Mcp-Session-Id`）：与 stdio MCP 共用工具与呈现层，新增只读 MCP Resources（`evernook://views/{soul,user,active,memory}` 与 `evernook://topics/{topic}`）和中英双语工具说明。默认仅暴露 6 个只读工具（`recall`、`read_items`、`entity`、`memory_map`、`read_topic`、`read_fact`）；仅当令牌具备 `capture` 权限时，才开放作用域受限的 `remember`、`propose_fact`（仅创建待审提案，永不自动采纳）与 `forget`（仅逻辑隐藏调用者本人非 Secret 原话）。
+- **MCP Streamable HTTP**（`POST/GET/DELETE /mcp`，`Authorization: Bearer <token>` + `Mcp-Session-Id`）：与 stdio MCP 共用工具与呈现层，新增只读 MCP Resources（`evernook://views/{soul,user,active,memory}` 与 `evernook://topics/{topic}`）和中英双语工具说明。默认仅暴露 6 个只读工具（`recall`、`read_items`、`entity`、`memory_map`、`read_topic`、`read_fact`）；仅当令牌具备 `capture` 权限时，才开放作用域受限的 `remember`、`propose_fact`（仅创建待审提案，永不自动采纳）与 `forget`（仅逻辑隐藏调用者本人普通 `privacy=0` 原话）。
 - **SDK 与客户端示例**：Rust 宿主可直接使用工作区内的 [evernook-sdk](../crates/sdk/src/lib.rs)（支持远程回环 `EverNookClient` 与内嵌本地账本 `EmbeddedEngine`）；`curl`、TypeScript 与 Python 调用示例见 [integrations/sdk/README.md](../integrations/sdk/README.md)。
 
 ### 自选采集范围
@@ -207,7 +207,7 @@ MCP 在所有可见层都为空时给出 `exhausted=true` 和 `empty_reason=no_v
 
 ### 一次性只读问答
 
-集成方如需在独立的 dsh headless 进程中提供一次问答，可以使用[单轮只读示例](../examples/dsh_read_only.mjs)。它在每个 agent 创建时限制工具声明，执行时再核对完整名称，仅允许忆栖的四个只读工具。模型仍能读到本轮提供的问题和召回内容。需要按次保存时，宿主在收到完整答复并核对用户选择后单独提交。
+集成方如需在独立的 dsh headless 进程中提供一次问答，可以使用[单轮只读示例](../examples/dsh_read_only.mjs)。它在每个 agent 创建时限制工具声明，执行时再核对完整名称，仅允许忆栖的六个只读工具（`recall`、`memory_map`、`read_topic`、`read_fact`、`read_items`、`entity`）。模型仍能读到本轮提供的问题和召回内容。需要按次保存时，宿主在收到完整答复并核对用户选择后单独提交。
 
 使用空的专用 `DSH_HOME`，按 `dsh.json` 的结构生成一次性补丁。在补丁数组开头加入 `{"id":"session-title-llm","disabled":true}`，避免单轮问答在后台多发送一次生成标题的请求。在同一补丁的 `insert` 中，将 `{"id":"evernook-reads-only","name":"<单轮只读示例的绝对路径>"}` 放在原 MCP 条目前面。使用 `--profile headless --patch <补丁> --permission-mode read-only --approval-policy never`。此示例在 dsh 0.2.2-rc.5 上验证。不要装入日常通用配置或与下面的逐轮守卫叠加。
 

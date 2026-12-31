@@ -177,7 +177,13 @@ function restatesIdentifier(text, [subject, field], value) {
 }
 
 function queryId(args) {
-  return JSON.stringify([args.topic ?? null, args.deep === true, args.query.normalize("NFKC").trim().replace(/\s+/gu, " ")]);
+  return JSON.stringify([
+    args.topic ?? null,
+    args.deep === true,
+    args.as_of ?? null,
+    args.detail ?? "full",
+    args.query.normalize("NFKC").trim().replace(/\s+/gu, " "),
+  ]);
 }
 
 function recallArguments(call) {
@@ -894,7 +900,12 @@ export function apply(ctx) {
     if (name === recall && empty) {
       state.empty.add(queryId(args));
       // Scoped shallow search can still be deepened. Browsing can move to another topic.
-      if (!state.browsing && !state.multiple && args.topic == null) state.stopped = true;
+      // Historical (`as_of`) or slim (`detail` != "full") empty recalls never stop current full lookups.
+      if (!state.browsing && !state.multiple && args.topic == null
+        && args.as_of == null && receipt.as_of == null
+        && (args.detail ?? "full") === "full" && (receipt.detail ?? "full") === "full") {
+        state.stopped = true;
+      }
       const formats = state.current?.formatting;
       if (state.stopped && !state.batch && !state.pending.size && formats?.length === 1
         && unconfirmedFormat.test(formats[0]) && typeof callId === "string" && callId.trim()) {

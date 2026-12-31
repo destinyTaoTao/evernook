@@ -42,6 +42,71 @@ struct Request<'a> {
 }
 
 impl<'a> Request<'a> {
+    fn parse_owner(private: bool, data: &'a Value) -> Result<Self> {
+        args::fields(
+            data,
+            &["query"],
+            &[
+                "budget",
+                "deep",
+                "exclude_evidence",
+                "topic",
+                "detail",
+                "similarity_floor",
+                "as_of",
+            ],
+        )?;
+        let query = args::string(data, "query")?;
+        bounded_text(query, 4096, true)?;
+        let exclude = args::optional(data, "exclude_evidence")?;
+        if let Some(id) = exclude {
+            identifier(id)?;
+        }
+        let deep = args::boolean(data, "deep", false).map_err(|_| Error::from("invalid_budget"))?;
+        let detail = DetailLevel::parse(data)?;
+        let similarity_floor = match data.get("similarity_floor") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let floor = value
+                    .as_f64()
+                    .filter(|v| v.is_finite() && (-1.0..=1.0).contains(v))
+                    .ok_or("invalid_similarity_floor")?;
+                Some(floor as f32)
+            }
+        };
+        let as_of = match data.get("as_of") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let raw = value.as_str().ok_or("invalid_timestamp")?;
+                Some(timestamp(raw)?)
+            }
+        };
+        let budget = data
+            .get("budget")
+            .map_or(Some(16384u64), Value::as_u64)
+            .filter(|n| (512..=65536).contains(n))
+            .ok_or("invalid_budget")? as usize;
+        let topic = args::optional(data, "topic").map_err(|_| Error::from("invalid_topic"))?;
+        if let Some(value) = topic {
+            args::topic(value)?;
+        }
+        Ok(Self {
+            query,
+            access: Access {
+                tier: i64::from(private),
+                budget,
+                egress: false,
+            },
+            exclude,
+            topic,
+            deep,
+            matched: false,
+            detail,
+            similarity_floor,
+            as_of,
+        })
+    }
+
     fn parse(db: &Connection, token: &str, data: &'a Value) -> Result<Self> {
         args::fields(
             data,
@@ -482,6 +547,25 @@ pub fn context_scored(
     hits: &[VectorHit],
 ) -> Result<Value> {
     retrieve(ledger, token, args, hits, None)
+}
+
+/// Read-only local recall for the trusted owner CLI without requiring a paired
+/// `clients` token. Runs the full retrieval pipeline (lexical, exact codes,
+/// 2-hop entity graph PPR, temporal intent routing, `as_of`, and `detail`).
+pub fn owner_context(ledger: &Ledger, private: bool, args: &Value) -> Result<Value> {
+    let request = Request::parse_owner(private, args)?;
+    let heat_store = heat::default_store();
+    let stage = RerankStage::default();
+    let snapshot = ledger.read(|db| {
+        let at = now();
+        let fact_valid_at = request.as_of.as_deref().unwrap_or(&at);
+        let scope = Scope::new_as_of(db, &at, fact_valid_at, request.access.tier, request.exclude);
+        request.run(ledger, &scope, &[], Some(&stage), heat_store)
+    })?;
+    match snapshot {
+        Snapshot::Packet(packet) => Ok(packet),
+        Snapshot::Candidates(_) => Err("invalid_response".into()),
+    }
 }
 
 /// Backward-compatible rank-only wrapper around [`context_scored`].

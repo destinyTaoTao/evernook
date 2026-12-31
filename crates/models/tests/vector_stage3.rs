@@ -743,3 +743,142 @@ fn model_entity_extractor_enforces_privacy_secret_revocation_and_error_fallback(
     );
     Ok(())
 }
+
+#[test]
+fn model_reranker_handles_20_by_7kib_docs_and_64_large_docs_within_budget() -> Result<()> {
+    let book = Book::new()?;
+    let seen_lens = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let lens_ref = seen_lens.clone();
+    let server = Server::spawn(move |_, line, req| {
+        assert!(line.starts_with("POST /v1/rerank "));
+        let docs = req["documents"].as_array().unwrap();
+        lens_ref.lock().unwrap().push(docs.len());
+        let results: Vec<Value> = docs
+            .iter()
+            .enumerate()
+            .map(|(i, _)| json!({"index": i, "relevance_score": (docs.len() - i) as f64 * 0.01}))
+            .collect();
+        json!({"results": results})
+    });
+    let models = book.models(json!({
+        "providers": {
+            "rerank": {
+                "local": {
+                    "base_url": server.url(),
+                    "model": "fixture-rerank",
+                    "query_timeout": 2.0
+                }
+            }
+        }
+    }))?;
+
+    // 1. 20 × 7 KiB docs (~140 KiB total > old 128 KiB EMBED_INPUT) must succeed without dropping rerank.
+    let owned_20: Vec<(String, String)> = (0..20)
+        .map(|i| {
+            (
+                format!("id-{i}"),
+                format!("doc-{i}: {}", "x".repeat(7 * 1024)),
+            )
+        })
+        .collect();
+    let docs_20: Vec<RerankDoc<'_>> = owned_20
+        .iter()
+        .map(|(id, text)| RerankDoc {
+            id,
+            kind: "episode",
+            text,
+            score: 1.0,
+        })
+        .collect();
+    let reranker = ModelReranker::new(&models, Caller::trusted(false), 0);
+    let scores_20 = reranker
+        .rerank("large batch query", &docs_20)?
+        .expect("20x7KiB rerank must not hit model_input_too_large");
+    assert_eq!(scores_20.len(), 20);
+    assert!(scores_20[0] > scores_20[19]);
+
+    // 2. 64 × 8 KiB docs with `with_top_k(64)` also fits strictly under RERANK_INPUT via adaptive truncation.
+    let owned_64: Vec<(String, String)> = (0..64)
+        .map(|i| (format!("big-{i}"), format!("b-{i}: {}", "y".repeat(8192))))
+        .collect();
+    let docs_64: Vec<RerankDoc<'_>> = owned_64
+        .iter()
+        .map(|(id, text)| RerankDoc {
+            id,
+            kind: "episode",
+            text,
+            score: 1.0,
+        })
+        .collect();
+    let reranker_64 = ModelReranker::new(&models, Caller::trusted(false), 0).with_top_k(64);
+    let scores_64 = reranker_64
+        .rerank("max top_k query", &docs_64)?
+        .expect("64x8KiB rerank must adaptively stay under RERANK_INPUT");
+    assert_eq!(scores_64.len(), 64);
+    assert_eq!(*seen_lens.lock().unwrap(), vec![20, 64]);
+    assert_eq!(server.calls(), 2);
+    Ok(())
+}
+
+#[test]
+fn rebuild_graph_local_degrades_malformed_and_truncated_replies_without_aborting_batch()
+-> Result<()> {
+    let book = Book::new()?;
+    let row1 = book.record("r1", "林岚加入了星舟团队。", 0)?;
+    let _row2 = book.record("r2", "第二条触发畸形回复的记录。", 0)?;
+    let _row3_trunc = book.record("r3", "第三条触发截断回复的记录。", 0)?;
+    let row4 = book.record("r4", "青禾负责灯塔计划。", 0)?;
+
+    let server = Server::spawn(|_, _, req| {
+        let input = req["messages"][1]["content"].as_str().unwrap();
+        if input.contains("林岚") {
+            let reply = json!({
+                "entities": [{"surface": "林岚", "canonical": "林岚", "kind": "person"}],
+                "edges": []
+            });
+            json!({"choices": [{"message": {"content": reply.to_string()}}]})
+        } else if input.contains("畸形回复") {
+            json!({"choices": [{"message": {"content": "not valid json {{{"}}]})
+        } else if input.contains("截断回复") {
+            json!({"choices": [{"finish_reason": "length", "message": {"content": "{\"entities\":["}}]})
+        } else {
+            assert!(input.contains("青禾"));
+            let reply = json!({
+                "entities": [{"surface": "青禾", "canonical": "青禾", "kind": "person"}],
+                "edges": []
+            });
+            json!({"choices": [{"message": {"content": reply.to_string()}}]})
+        }
+    });
+
+    let models = book.models(json!({
+        "providers": {
+            "dream": {
+                "local": {
+                    "base_url": server.url(),
+                    "model": "fixture",
+                    "retries": 0
+                }
+            }
+        }
+    }))?;
+
+    models.rebuild_graph_local()?;
+    assert_eq!(server.calls(), 4);
+    let committed: Vec<(String, String)> = book.ledger.read(|db| {
+        let mut stmt = db.prepare(
+            "SELECT e.canonical, em.memory FROM entity_mentions em
+             JOIN entities e ON e.id = em.entity
+             WHERE e.kind = 'person' AND e.canonical IN ('林岚', '青禾')
+             ORDER BY e.canonical",
+        )?;
+        Ok(stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    assert_eq!(
+        committed,
+        vec![("林岚".into(), row1), ("青禾".into(), row4)]
+    );
+    Ok(())
+}

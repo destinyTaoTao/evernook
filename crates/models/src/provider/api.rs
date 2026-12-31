@@ -5,7 +5,7 @@ use super::Protocol;
 use crate::{
     Models,
     providers::{Provider, Router},
-    transport::{Call, EMBED_INPUT, PROBE_OUTPUT},
+    transport::{Call, PROBE_OUTPUT, RERANK_INPUT},
 };
 use evernook_memory::redact_for_egress;
 use evernook_storage::{Result, authorize, bounded_text, credential_signal};
@@ -126,7 +126,7 @@ impl Models {
         let call = Call {
             path: wire.rerank_path(provider),
             body: Some(&body),
-            input_limit: EMBED_INPUT,
+            input_limit: RERANK_INPUT,
             output_limit: PROBE_OUTPUT,
             timeout: provider.query_timeout(),
             retries: 0,

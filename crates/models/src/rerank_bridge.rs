@@ -8,7 +8,9 @@
 //! credentials straddling or following byte 8192 can never bypass redaction.
 //! Any provider, timeout, schema, or egress failure falls back cleanly to
 //! `Ok(None)` so retrieval keeps the RRF ranking.
-use crate::{Caller, Models};
+use crate::{
+    Caller, Models, provider::RerankProvider, providers::Provider, transport::RERANK_INPUT,
+};
 use evernook_memory::{RerankDoc, Reranker, redact_for_egress};
 use evernook_storage::{Result, authorize, credential_signal};
 
@@ -119,6 +121,52 @@ fn prepare_doc(text: &str, remote: bool) -> Result<String> {
     }
 }
 
+/// Keep the serialized rerank payload strictly within `RERANK_INPUT` even for
+/// `with_top_k(64)` × `8 KiB` docs or heavy JSON escaping, preserving UTF-8
+/// and `[redacted]` marker boundaries.
+fn fit_rerank_budget(
+    provider: &Provider,
+    wire: &dyn RerankProvider,
+    query: &str,
+    docs: &mut [String],
+    remote: bool,
+) {
+    if docs.is_empty() {
+        return;
+    }
+    let target = RERANK_INPUT.saturating_sub(if remote { 4096 } else { 0 });
+    let measure = |items: &[String]| -> usize {
+        let body = wire.rerank_body(provider, query, items);
+        serde_json::to_vec(&body).map_or(usize::MAX, |b| b.len())
+    };
+    let mut size = measure(docs);
+    if size <= target {
+        return;
+    }
+    let empty_docs = vec![String::new(); docs.len()];
+    let overhead = measure(&empty_docs);
+    let available = target.saturating_sub(overhead);
+    let mut cap = (available / docs.len()).min(MAX_DOC_BYTES);
+    for _ in 0..8 {
+        for doc in docs.iter_mut() {
+            if doc.len() > cap {
+                *doc = if remote {
+                    truncate_preserving_redaction(doc, cap)
+                } else {
+                    truncate_utf8(doc, cap)
+                };
+            }
+        }
+        size = measure(docs);
+        if size <= target || cap == 0 {
+            break;
+        }
+        let content_bytes = size.saturating_sub(overhead).max(1);
+        let scaled = ((cap as u128 * available as u128) / content_bytes as u128) as usize;
+        cap = scaled.min(cap.saturating_sub(1));
+    }
+}
+
 /// Append strictly decreasing finite tail scores below `min_top` so items past
 /// `top_k` stay strictly behind the reranked prefix in their original RRF order.
 fn append_tail_scores(mut top_scores: Vec<f32>, total: usize) -> Option<Vec<f32>> {
@@ -174,17 +222,15 @@ impl Reranker for ModelReranker<'_> {
         // A settings change during redaction must revoke this snapshot, never
         // send local-only (already truncated) inputs to a replacement route.
         let router = self.models.state()?.router.clone();
-        let is_remote = {
-            let Some(provider) = router.selected("rerank", self.privacy, local_only) else {
-                return Ok(None);
-            };
-            if provider.protocol().rerank().is_none() {
-                return Ok(None);
-            }
-            provider.remote
+        let Some(provider) = router.selected("rerank", self.privacy, local_only) else {
+            return Ok(None);
         };
+        let Some(wire) = provider.protocol().rerank() else {
+            return Ok(None);
+        };
+        let is_remote = provider.remote;
         let head = docs.len().min(self.top_k);
-        let Ok(texts) = docs[..head]
+        let Ok(mut texts) = docs[..head]
             .iter()
             .map(|d| prepare_doc(d.text, is_remote))
             .collect::<Result<Vec<_>>>()
@@ -192,6 +238,7 @@ impl Reranker for ModelReranker<'_> {
             // Whole-document credential detection or egress refusal falls back cleanly to RRF.
             return Ok(None);
         };
+        fit_rerank_budget(provider, wire, query, &mut texts, is_remote);
         let top_scores = match self.models.rerank_with_router(
             &router,
             Caller::trusted(egress),

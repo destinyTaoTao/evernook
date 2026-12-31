@@ -40,9 +40,6 @@ fn duplicate(db: &Connection, target: &Value, draft: &Value) -> Result<bool> {
     {
         return Ok(false);
     }
-    if norm_same {
-        return Ok(true);
-    }
     let mut stmt = db.prepare_cached("SELECT evidence,start,end FROM refs WHERE memory=?1")?;
     let original = stmt
         .query_map([key], |r| {

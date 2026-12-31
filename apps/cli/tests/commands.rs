@@ -721,3 +721,204 @@ fn modernized_cli_supports_env_data_dir_inline_args_recall_facts_doctor_and_mode
         "doctor must remain read-only and never auto-migrate v1 -> v4"
     );
 }
+
+#[test]
+fn local_recall_supports_as_of_detail_temporal_intent_and_entity_graph() {
+    use chrono::{Duration, SecondsFormat, Utc};
+
+    let d = TempDir::new().unwrap();
+    let path = d.path().join("cli-pipeline");
+    let root = path.to_str().unwrap();
+    let book = evernook_storage::Ledger::create(&path).unwrap();
+
+    // 1. Seed a bi-temporal fact changed in June 2025 (for --as-of & --detail index).
+    let old_text = "云岚机房主开关代号是 SW-101。";
+    let new_text = "云岚机房主开关代号改成了 SW-202。";
+    let old_id = book
+        .write(|db| {
+            let (e1, _) = evernook_storage::capture_local(
+                db,
+                "@notes",
+                &json!({"session":"cli","source":"s1","role":"user","text":old_text}),
+            )?;
+            evernook_memory::propose(
+                db,
+                &json!({
+                    "kind":"fact","slot":"switch_code","text":old_text,
+                    "valid_at":"2025-01-01T00:00:00Z",
+                    "refs":[{"id":e1,"start":0,"end":old_text.chars().count(),"quote":old_text}]
+                }),
+            )
+        })
+        .unwrap();
+    evernook_memory::owner(&book, "owner_decide", &json!({"id":old_id,"accept":true})).unwrap();
+    let new_id = book
+        .write(|db| {
+            let (e2, _) = evernook_storage::capture_local(
+                db,
+                "@notes",
+                &json!({"session":"cli","source":"s2","role":"user","text":new_text}),
+            )?;
+            evernook_memory::propose(
+                db,
+                &json!({
+                    "kind":"fact","slot":"switch_code","action":"change","target":old_id,"text":new_text,
+                    "valid_at":"2025-06-01T00:00:00Z",
+                    "refs":[{"id":e2,"start":0,"end":new_text.chars().count(),"quote":new_text}]
+                }),
+            )
+        })
+        .unwrap();
+    evernook_memory::owner(&book, "owner_decide", &json!({"id":new_id,"accept":true})).unwrap();
+
+    // 2. Seed an episode from yesterday WITHOUT the word "昨天" in its body (temporal intent).
+    let yesterday = (Utc::now() - Duration::days(1)).to_rfc3339_opts(SecondsFormat::Secs, true);
+    let yest_text = "校准了恒温箱传感器，读数稳定在二十二度。";
+    let yest_id = book
+        .write(|db| {
+            let (ev, _) = evernook_storage::capture_local(
+                db,
+                "@notes",
+                &json!({"session":"cli","source":"y1","role":"user","text":yest_text,"occurred_at":yesterday}),
+            )?;
+            evernook_memory::propose(
+                db,
+                &json!({
+                    "kind":"episode","slot":"sensor_cal","text":yest_text,"materialize":true,
+                    "valid_at":yesterday,
+                    "refs":[{"id":ev,"start":0,"end":yest_text.chars().count(),"quote":yest_text}]
+                }),
+            )
+        })
+        .unwrap();
+
+    // 3. Seed two facts linked via a shared entity (for 2-hop entity graph PPR recall).
+    let g1_text = "Project Aurora depends on RiverDB.";
+    let g2_text = "RiverDB binds to PortConfig JM-808.";
+    let (g1_id, g2_id) = book
+        .write(|db| {
+            let (e1, _) = evernook_storage::capture_local(
+                db,
+                "@notes",
+                &json!({"session":"cli","source":"g1","role":"user","text":g1_text}),
+            )?;
+            let m1 = evernook_memory::propose(
+                db,
+                &json!({
+                    "kind":"fact","slot":"aurora_db","text":g1_text,
+                    "refs":[{"id":e1,"start":0,"end":g1_text.chars().count(),"quote":g1_text}]
+                }),
+            )?;
+            let (e2, _) = evernook_storage::capture_local(
+                db,
+                "@notes",
+                &json!({"session":"cli","source":"g2","role":"user","text":g2_text}),
+            )?;
+            let m2 = evernook_memory::propose(
+                db,
+                &json!({
+                    "kind":"fact","slot":"river_port","text":g2_text,
+                    "refs":[{"id":e2,"start":0,"end":g2_text.chars().count(),"quote":g2_text}]
+                }),
+            )?;
+            Ok((m1, m2))
+        })
+        .unwrap();
+    for id in [&g1_id, &g2_id] {
+        evernook_memory::owner(&book, "owner_decide", &json!({"id":id,"accept":true})).unwrap();
+    }
+    evernook_memory::owner(&book, "rebuild_graph", &json!({})).unwrap();
+
+    // `--as-of` evaluates fact validity at 2025-03-01 (returns SW-101, not SW-202).
+    let hist = run(
+        &[
+            "recall",
+            "主开关代号",
+            "--as-of",
+            "2025-03-01T00:00:00Z",
+            "--data-dir",
+            root,
+        ],
+        "",
+    );
+    assert_eq!(
+        hist["as_of"],
+        evernook_storage::timestamp("2025-03-01T00:00:00Z").unwrap()
+    );
+    assert!(
+        hist["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == old_id)
+    );
+    assert!(
+        !hist["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == new_id)
+    );
+
+    // `--detail index` returns L0 abstract cards without full `text`.
+    let idx = run(
+        &["recall", "SW-202", "--detail", "index", "--data-dir", root],
+        "",
+    );
+    assert_eq!(idx["detail"], "index");
+    let card = idx["memories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == new_id)
+        .expect("SW-202 index card");
+    assert!(card["abstract"].is_string());
+    assert!(card.get("text").is_none());
+
+    // Temporal intent routing: `evernook recall "昨天"` retrieves yesterday's episode.
+    let temporal = run(&["recall", "昨天", "--data-dir", root], "");
+    assert!(
+        temporal["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == yest_id),
+        "expected yesterday's episode in temporal recall: {temporal}"
+    );
+
+    // 2-hop entity graph PPR: querying "Project Aurora" surfaces "RiverDB binds to PortConfig JM-808."
+    let graph = run(&["recall", "Project Aurora", "--data-dir", root], "");
+    assert!(
+        graph["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == g1_id),
+        "expected direct match: {graph}"
+    );
+    assert!(
+        graph["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == g2_id),
+        "expected 2-hop entity neighbor via PPR: {graph}"
+    );
+
+    // Invalid `--detail` or `--as-of` fails cleanly with non-zero exit code.
+    rejected(
+        &["recall", "SW-202", "--detail", "bogus", "--data-dir", root],
+        "invalid_detail",
+    );
+    rejected(
+        &[
+            "recall",
+            "SW-202",
+            "--as-of",
+            "not-a-date",
+            "--data-dir",
+            root,
+        ],
+        "invalid_timestamp",
+    );
+}

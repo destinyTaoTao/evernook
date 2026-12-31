@@ -140,16 +140,28 @@ impl Ledger {
                 DROP TABLE IF EXISTS temp.affected;")?;
             db.execute("DELETE FROM evidence WHERE id=?",[key])?;
             for dirent in fs::read_dir(&self.root)?{
-                let dirent=dirent?;
+                let dirent = match dirent {
+                    Ok(entry) => entry,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => return Err(err.into()),
+                };
                 let filename=dirent.file_name();
                 let Some(name)=filename.to_str() else { continue; };
                 let is_ann_index = name.strip_prefix("ann-")
                     .and_then(|s| s.strip_suffix(".usearch"))
                     .is_some_and(|hash| hash.len()==64 && hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
                 let is_ann_temp = name.starts_with(".ann-") && name.ends_with(".tmp")
-                    && dirent.file_type()?.is_file();
+                    && match dirent.file_type() {
+                        Ok(ft) => ft.is_file(),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                        Err(err) => return Err(err.into()),
+                    };
                 if is_ann_index || is_ann_temp {
-                    fs::remove_file(dirent.path())?;
+                    match fs::remove_file(dirent.path()) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(err.into()),
+                    }
                 }
             }
             Ok(())

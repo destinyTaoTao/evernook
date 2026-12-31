@@ -106,8 +106,9 @@ pub(crate) fn decode_json_object(protocol: Protocol, response: Value) -> Result<
         .content
         .filter(|s| s.chars().count() <= 65536)
         .ok_or(INVALID)?;
-    let cleaned = THINK.replace(&content, "");
-    let cleaned = cleaned.trim().trim_start_matches('\u{feff}');
+    let content = content.trim_start().trim_start_matches('\u{feff}');
+    let cleaned = THINK.replace(content, "");
+    let cleaned = cleaned.trim().trim_start_matches('\u{feff}').trim();
     let data = FENCE
         .captures(cleaned)
         .and_then(|c| c.get(1))
@@ -385,6 +386,10 @@ mod tests {
             let rows = req.decode(response(content))?;
             assert_eq!(rows[0]["slot"], "sensitive-id");
             assert_eq!(rows[1]["slot"], "sensitive-action");
+            let bom_before_think = "\u{feff}<think>reasoning</think>\n{\"drafts\":[{\"kind\":\"fact\",\"slot\":\"existing_0\"}]}";
+            let bom_rows = req.decode(response(bom_before_think))?;
+            assert_eq!(bom_rows.len(), 1);
+            assert_eq!(bom_rows[0]["slot"], "sensitive-id");
         }
         page.sources[0].privacy = 1;
         assert!(page.build("dream", 0, &remote(), &page.facts).is_err());

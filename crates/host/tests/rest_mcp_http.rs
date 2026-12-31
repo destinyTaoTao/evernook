@@ -1016,6 +1016,209 @@ fn mcp_streamable_http_supports_sessions_resources_and_strict_write_gating() -> 
         Ok(())
     })?;
 
+    // Immediate recall after `forget` must not return the suppressed evidence.
+    let recall_after_forget = json_req(
+        port,
+        "POST",
+        "/mcp",
+        Some(&writer_tok),
+        &[("Mcp-Session-Id", &w_sid)],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 17,
+            "method": "tools/call",
+            "params": {"name": "recall", "arguments": {"query": "DEV-808", "deep": true}}
+        })),
+    );
+    assert_eq!(recall_after_forget.status, 200);
+    assert!(!recall_after_forget.json().to_string().contains("DEV-808"));
+
+    Ok(())
+}
+
+#[test]
+fn mcp_http_matches_stdio_matched_profiles_and_entity_schema_defaults() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let ledger = Ledger::create(tmp.path().join("mcp-http-matched"))?;
+    let writer_tok = ledger.pair("writer", &["capture"])?;
+    let reader_tok = ledger.pair("reader", &["recall"])?;
+
+    let old_text = "展厅集合点在北门 GT-101。";
+    let old_ev = ledger.capture(
+        &writer_tok,
+        &json!({"session":"s1","source":"old","role":"user","text":old_text}),
+    )?;
+    let old_fact = ledger.write(|db| {
+        propose(
+            db,
+            &json!({
+                "kind": "fact",
+                "slot": "hall_gate",
+                "text": old_text,
+                "valid_at": "2025-01-01T00:00:00Z",
+                "refs": [{"id": old_ev["id"], "start": 0, "end": old_text.chars().count(), "quote": old_text}]
+            }),
+        )
+    })?;
+    memory::owner(
+        &ledger,
+        "owner_decide",
+        &json!({"id": old_fact, "accept": true}),
+    )?;
+
+    let new_text = "展厅集合点改到南门 GT-202。";
+    let new_ev = ledger.capture(
+        &writer_tok,
+        &json!({"session":"s1","source":"new","role":"user","text":new_text}),
+    )?;
+    let new_fact = ledger.write(|db| {
+        propose(
+            db,
+            &json!({
+                "kind": "fact",
+                "slot": "hall_gate",
+                "action": "change",
+                "target": old_fact,
+                "text": new_text,
+                "valid_at": "2025-06-01T00:00:00Z",
+                "refs": [{"id": new_ev["id"], "start": 0, "end": new_text.chars().count(), "quote": new_text}]
+            }),
+        )
+    })?;
+    memory::owner(
+        &ledger,
+        "owner_decide",
+        &json!({"id": new_fact, "accept": true}),
+    )?;
+
+    // Wire real `memory::rpc` for all read ops including `entity` and `entity_timeline`.
+    let book = ledger.clone();
+    let server = serve(&ledger, 0, move |token, op, args| {
+        if op == "context" {
+            assert_eq!(
+                args["matched_profiles"], true,
+                "HTTP /mcp must pass matched_profiles=true like stdio"
+            );
+        }
+        memory::rpc(&book, token, op, args)
+    })?;
+    let port = server.port();
+
+    let init = json_req(
+        port,
+        "POST",
+        "/mcp",
+        Some(&reader_tok),
+        &[],
+        Some(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"})),
+    );
+    assert_eq!(init.status, 200);
+    let sid = init.headers["mcp-session-id"].clone();
+
+    let expected_key = format!("fact:{new_fact}");
+    let expected_old_key = format!("fact:{old_fact}");
+
+    // 1. `recall` returns `structuredContent.fact_keys` matching stdio `--matched-profiles`.
+    let recall = json_req(
+        port,
+        "POST",
+        "/mcp",
+        Some(&reader_tok),
+        &[("Mcp-Session-Id", &sid)],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "recall", "arguments": {"query": "GT-202"}}
+        })),
+    );
+    assert_eq!(recall.status, 200);
+    assert_eq!(recall.json()["result"]["isError"], false);
+    assert_eq!(
+        recall.json()["result"]["structuredContent"]["fact_keys"],
+        json!([expected_key])
+    );
+
+    // 2. `read_topic` returns `structuredContent.fact_keys`.
+    let topic = json_req(
+        port,
+        "POST",
+        "/mcp",
+        Some(&reader_tok),
+        &[("Mcp-Session-Id", &sid)],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "read_topic", "arguments": {"topic": "事实资料"}}
+        })),
+    );
+    assert_eq!(topic.status, 200);
+    assert_eq!(topic.json()["result"]["isError"], false);
+    assert_eq!(
+        topic.json()["result"]["structuredContent"]["fact_keys"],
+        json!([expected_key])
+    );
+
+    // 3. `read_fact(previous=true, include_quotes=true)` returns `structuredContent.history`.
+    let history = json_req(
+        port,
+        "POST",
+        "/mcp",
+        Some(&reader_tok),
+        &[("Mcp-Session-Id", &sid)],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "read_fact",
+                "arguments": {
+                    "slot": expected_key,
+                    "previous": true,
+                    "include_quotes": true
+                }
+            }
+        })),
+    );
+    assert_eq!(history.status, 200);
+    assert_eq!(history.json()["result"]["isError"], false);
+    let hist = &history.json()["result"]["structuredContent"]["history"];
+    assert_eq!(hist["slot"], expected_key);
+    assert_eq!(hist["fact_key"], expected_old_key);
+    assert_eq!(hist["text"], old_text);
+    assert_eq!(hist["quotes"][0]["text"], old_text);
+
+    // 4. `entity` with exact materialized schema defaults succeeds over HTTP `/mcp`.
+    let entity = json_req(
+        port,
+        "POST",
+        "/mcp",
+        Some(&reader_tok),
+        &[("Mcp-Session-Id", &sid)],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "entity",
+                "arguments": {
+                    "name": "GT-202",
+                    "timeline": false,
+                    "valid_at": null,
+                    "known_at": null,
+                    "include_historical": true
+                }
+            }
+        })),
+    );
+    assert_eq!(entity.status, 200);
+    assert_eq!(entity.json()["result"]["isError"], false);
+    assert_eq!(
+        entity.json()["result"]["structuredContent"]["entities"][0]["canonical"],
+        "gt-202"
+    );
+
     Ok(())
 }
 

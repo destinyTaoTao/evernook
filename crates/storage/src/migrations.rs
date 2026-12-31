@@ -1,6 +1,7 @@
 //! Versioned SQLite schema migrations and derived-object maintenance.
 use crate::{Result, lexical};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::sync::LazyLock;
 
 pub const APPLICATION_ID: i64 = 0x45564e4b;
 pub const MIN_SCHEMA_VERSION: i64 = 1;
@@ -26,9 +27,10 @@ const MIGRATIONS: &[Migration] = &[
     },
 ];
 
-const DERIVED_OBJECTS: [&str; 32] = [
+const DERIVED_OBJECTS: [&str; 33] = [
     "catalog_generation",
     "catalog_memory_order",
+    "catalog_prune_floor",
     "memory_topics",
     "evidence_clock",
     "run_attempts_job",
@@ -223,19 +225,15 @@ fn contentless_fts_present(db: &Connection) -> Result<bool> {
 }
 
 fn all_derived_objects_present(db: &Connection) -> Result<bool> {
-    let installed: i64 = db.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE name IN
-        ('catalog_generation','catalog_memory_order','memory_topics','evidence_clock',
-         'run_attempts_job','dream_schedule','job_outcomes','dream_merges','micro_processed',
-         'micro_progress','dream_partitions','run_memory_exposure','action_facts',
-         'recall_heat','view_exports','evidence_user_occurred',
-         'memories_target','memories_base','memories_active_normal','evidence_recorded_id',
-         'entities','entity_aliases','entity_mentions','entity_edges','memory_links',
-         'entities_canonical','entity_aliases_alias','entity_mentions_memory',
-         'entity_edges_src','entity_edges_dst','entity_edges_memory','memory_links_dst')",
-        [],
-        |r| r.get(0),
-    )?;
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        let names = DERIVED_OBJECTS
+            .iter()
+            .map(|name| format!("'{name}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("SELECT count(*) FROM sqlite_master WHERE name IN ({names})")
+    });
+    let installed: i64 = db.query_row(&SQL, [], |r| r.get(0))?;
     Ok(installed == DERIVED_OBJECTS.len() as i64 && contentless_fts_present(db)?)
 }
 
@@ -351,4 +349,23 @@ pub fn prune_catalog_changes(conn: &Connection, keep_last: i64) -> Result<usize>
         }
     }
     Ok(deleted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Ledger;
+    use tempfile::TempDir;
+
+    #[test]
+    fn dropping_catalog_prune_floor_is_detected_and_restored_on_reopen() -> Result<()> {
+        let temp = TempDir::new()?;
+        let root = temp.path().join("book");
+        let ledger = Ledger::create(&root)?;
+        ledger.write(|db| Ok(db.execute_batch("DROP TABLE catalog_prune_floor")?))?;
+        assert!(!ledger.read(all_derived_objects_present)?);
+        let reopened = Ledger::open(&root)?;
+        assert!(reopened.read(all_derived_objects_present)?);
+        Ok(())
+    }
 }

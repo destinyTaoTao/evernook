@@ -594,3 +594,253 @@ fn legacy_v062_f32_snapshot_is_searchable_then_rebuilds_to_f16_without_model_cal
     assert_eq!(dims, 3);
     Ok(())
 }
+
+#[test]
+fn pooled_single_reader_concurrent_tick_vectors_and_vector_hits_never_deadlocks_and_preserves_cache()
+-> Result<()> {
+    let book = Book::new()?;
+    let dims = 16;
+    for i in 0..12 {
+        book.record(&format!("seed{i}"), &format!("synthetic topic {i}"), 0)?;
+    }
+    let fail_dims = Arc::new(AtomicBool::new(false));
+    let fail_ref = fail_dims.clone();
+    let server = Server::spawn(move |_, line, request| {
+        assert!(line.starts_with("POST /v1/embeddings "));
+        let inputs = request["input"].as_array().unwrap();
+        let bad = fail_ref.load(Ordering::SeqCst);
+        json!({"data": inputs.iter().enumerate().map(|(i, item)| {
+            let text = item.as_str().unwrap();
+            let v = if bad && text.contains("bad-dims") {
+                vec![1.0_f32, 0.0]
+            } else {
+                let idx = text
+                    .split_whitespace()
+                    .last()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let mut vec = vec![0.05_f32; dims];
+                vec[idx % dims] = 1.0;
+                vec
+            };
+            json!({"index": i, "embedding": v})
+        }).collect::<Vec<_>>()})
+    });
+    let cfg_path = book.temp.path().join("pooled-models.json");
+    fs::write(&cfg_path, json!({"providers": server.local()}).to_string())?;
+    let pooled = Ledger::open_pooled(&book.ledger.root, 1)?;
+    let models = Arc::new(Models::new(&pooled, Some(&cfg_path))?);
+    assert_eq!(
+        models.command("ann-rebuild", &json!({}))?,
+        json!({"indexed": 12})
+    );
+
+    // Concurrent `ann-rebuild` / `tick` + `vector_hits` + `release_vector_files`
+    // on a single-reader pool (`open_pooled(root, 1)`) must complete cleanly
+    // without AB-BA deadlock.
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let models_bg = models.clone();
+    let models_q = models.clone();
+    let token_q = book.token.clone();
+    let ledger_w = pooled.clone();
+    let token_w = book.token.clone();
+
+    let driver = thread::spawn(move || -> Result<()> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_q = stop.clone();
+        let reader = thread::spawn(move || -> Result<()> {
+            for round in 0..40 {
+                if round % 5 == 0 {
+                    models_q.release_vector_files();
+                }
+                let hits =
+                    models_q.vector_hits(&token_q, &json!({"query": "synthetic topic 3"}))?;
+                // Cache must never serve corrupted/empty results while valid index exists.
+                assert!(!hits.is_empty(), "round {round} returned empty hits");
+            }
+            stop_q.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        let mut added = 0usize;
+        while !stop.load(Ordering::SeqCst) && added < 6 {
+            let slot = format!("inc{added}");
+            let text = format!("synthetic topic {}", 20 + added);
+            let ev = ledger_w.capture(
+                &token_w,
+                &json!({"session":"s","source":slot,"role":"user","text":text,"privacy":0}),
+            )?["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            ledger_w.write(|db| {
+                propose(
+                    db,
+                    &json!({
+                        "kind":"episode","slot":slot,"text":text,"materialize":true,
+                        "refs":[{"id":ev,"start":0,"end":text.chars().count(),"quote":text}]
+                    }),
+                )
+            })?;
+            let _ = models_bg.tick();
+            let _ = models_bg.command("ann-rebuild", &json!({}));
+            added += 1;
+        }
+        reader.join().unwrap()?;
+        Ok(())
+    });
+    let waiter = thread::spawn(move || {
+        let _ = done_tx.send(driver.join().unwrap());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("concurrent tick_vectors + vector_hits deadlocked on 1-reader pool")?;
+    waiter.join().unwrap();
+
+    // If a subsequent incremental rebuild fails (e.g. dimension mismatch), the
+    // existing cached snapshot remains valid and serves hits without corruption.
+    fail_dims.store(true, Ordering::SeqCst);
+    book.record("bad", "bad-dims synthetic topic 99", 0)?;
+    assert_eq!(
+        models.command("ann-rebuild", &json!({})).unwrap_err().0,
+        "embedding_space_changed"
+    );
+    let still_valid = models.vector_hits(&book.token, &json!({"query": "synthetic topic 3"}))?;
+    assert!(!still_valid.is_empty());
+
+    // Purge succeeds cleanly on the 1-reader pool without WAL-pinning errors.
+    let any_ev: String =
+        pooled.read(|db| Ok(db.query_row("SELECT id FROM evidence LIMIT 1", [], |r| r.get(0))?))?;
+    pooled.hide(&any_ev, true)?;
+    assert!(
+        models
+            .vector_hits(&book.token, &json!({"query": "synthetic topic 3"}))?
+            .is_empty()
+    );
+    pooled.close_pool();
+    Ok(())
+}
+
+#[test]
+fn vector_hits_respects_as_of_for_facts_changed_after_as_of() -> Result<()> {
+    let book = Book::new()?;
+    let ev1 = book.ledger.capture(
+        &book.token,
+        &json!({"session":"s","source":"f1","role":"user","text":"旧址位于北苑东街","privacy":0}),
+    )?["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let f1 = book.ledger.write(|db| {
+        propose(
+            db,
+            &json!({
+                "kind":"fact","slot":"office.addr","action":"assert","text":"旧址位于北苑东街",
+                "valid_at":"2025-01-01T00:00:00Z",
+                "refs":[{"id":ev1,"start":0,"end":8,"quote":"旧址位于北苑东街"}]
+            }),
+        )
+    })?;
+    evernook_memory::owner(
+        &book.ledger,
+        "owner_decide",
+        &json!({"id": f1, "accept": true}),
+    )?;
+
+    let server = embed_with(|text| {
+        if text.contains("北苑") || text.contains("地址") {
+            vec![1.0, 0.0, 0.0]
+        } else {
+            vec![0.9, 0.435_89, 0.0]
+        }
+    });
+    let models = book.models(server.local())?;
+    assert_eq!(
+        models.command("ann-rebuild", &json!({}))?,
+        json!({"indexed": 1})
+    );
+
+    // Change the fact effective 2025-06-01 (after our historical `as_of`).
+    let ev2 = book.ledger.capture(
+        &book.token,
+        &json!({"session":"s","source":"f2","role":"user","text":"新址搬到南山大道","privacy":0}),
+    )?["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let f2 = book.ledger.write(|db| {
+        propose(
+            db,
+            &json!({
+                "kind":"fact","slot":"office.addr","action":"change","target":f1,
+                "text":"新址搬到南山大道","valid_at":"2025-06-01T00:00:00Z",
+                "refs":[{"id":ev2,"start":0,"end":8,"quote":"新址搬到南山大道"}]
+            }),
+        )
+    })?;
+    evernook_memory::owner(
+        &book.ledger,
+        "owner_decide",
+        &json!({"id": f2, "accept": true}),
+    )?;
+
+    // Current view (no as_of) excludes superseded f1 (still in pre-rebuild ANN).
+    assert!(
+        models
+            .vector_hits(&book.token, &json!({"query": "地址"}))?
+            .is_empty()
+    );
+    // Point-in-time query before the 2025-06-01 change still returns f1!
+    let past_hits = models.vector_hits(
+        &book.token,
+        &json!({"query": "地址", "as_of": "2025-03-01T00:00:00Z"}),
+    )?;
+    assert_eq!(past_hits.len(), 1);
+    assert_eq!(past_hits[0].0, f1);
+    // Timezone offset in as_of is normalized identically to recall.
+    let offset_hits = models.vector_hits(
+        &book.token,
+        &json!({"query": "地址", "as_of": "2025-03-01T08:00:00+08:00"}),
+    )?;
+    assert_eq!(offset_hits.len(), 1);
+    assert_eq!(offset_hits[0].0, f1);
+    // Excluding ev1 filters out f1 even with as_of.
+    assert!(
+        models
+            .vector_hits(
+                &book.token,
+                &json!({"query": "地址", "as_of": "2025-03-01T00:00:00Z", "exclude_evidence": ev1})
+            )?
+            .is_empty()
+    );
+    // Point-in-time query after the change does not return f1.
+    assert!(
+        models
+            .vector_hits(
+                &book.token,
+                &json!({"query": "地址", "as_of": "2025-07-01T00:00:00Z"})
+            )?
+            .is_empty()
+    );
+
+    // After rebuilding ANN (now indexing f2), querying before f2.valid must NOT
+    // leak post-as_of f2, while querying after f2.valid returns f2.
+    assert_eq!(
+        models.command("ann-rebuild", &json!({}))?,
+        json!({"indexed": 1})
+    );
+    assert!(
+        models
+            .vector_hits(
+                &book.token,
+                &json!({"query": "地址", "as_of": "2025-03-01T00:00:00Z"})
+            )?
+            .is_empty()
+    );
+    let after_hits = models.vector_hits(
+        &book.token,
+        &json!({"query": "地址", "as_of": "2025-07-01T00:00:00Z"}),
+    )?;
+    assert_eq!(after_hits.len(), 1);
+    assert_eq!(after_hits[0].0, f2);
+    Ok(())
+}
