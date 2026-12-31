@@ -252,6 +252,12 @@ fn prepare(
         snapshot
             .source_ids_by_fact
             .retain(|id, _| kept.contains(id));
+        let used: HashSet<_> = snapshot.source_ids_by_fact.values().flatten().collect();
+        snapshot
+            .page
+            .sources
+            .retain(|source| used.contains(&source.id));
+        snapshot.page.facts = snapshot.order.iter().map(|id| json!({"id":id})).collect();
         // Record exposure of reflected facts and raw sources for this run.
         for fact_id in &snapshot.order {
             db.execute(

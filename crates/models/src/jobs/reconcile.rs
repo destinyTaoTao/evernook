@@ -8,7 +8,7 @@
 use super::Job;
 use crate::{
     SOURCE_WINDOW,
-    drafts::{Counts, normalized_text, revision},
+    drafts::{Counts, normalized_text},
     embeddings::{BATCH, decode_normalized_into, normalize_in_place},
     page::Page,
     providers::{Provider, Router},
@@ -198,13 +198,20 @@ pub(crate) fn prefetch_semantic(
             // Roll back `run_inputs` if the lease expired before commit.
             return Err(PREFETCH_STALE.into());
         }
-        Ok(Some((query, candidates, included, at, until)))
+        batch.retain(|s| included.contains(&s.id));
+        let page = Page {
+            sources: batch,
+            start: Some(at),
+            deadline: Some(until),
+            ..Page::default()
+        };
+        Ok(Some((query, candidates, included, page)))
     });
-    let Ok(Some((query, candidates, audited, start, until))) = prepared else {
+    let Ok(Some((query, candidates, audited, page))) = prepared else {
         return (Vec::new(), HashSet::new());
     };
-    let committed = selection::current_time();
-    if router.revoked() || committed < start || committed >= until {
+    let verify = || job.still_valid(ledger, &page);
+    if router.revoked() || !verify() {
         // Nothing was sent yet; clean up the pre-send audit rows.
         let _ = ledger.write(|db| {
             for sid in &audited {
@@ -217,7 +224,7 @@ pub(crate) fn prefetch_semantic(
         });
         return (Vec::new(), HashSet::new());
     }
-    let Ok(mut embedded) = router.embed(embed_provider, &[query.as_str()], true) else {
+    let Ok(mut embedded) = router.embed(embed_provider, &[query.as_str()], true, &verify) else {
         return (Vec::new(), audited);
     };
     let Some(mut qvec) = embedded.pop() else {
@@ -495,10 +502,23 @@ pub(crate) fn entity_related(
     Ok((matched_recent, rows))
 }
 
-/// Deterministic high-cosine (>= 0.95) pre-proposal dedup outside any SQLite
-/// write lock. Gated on `job.still_valid(ledger, page)` before every outbound
-/// embedding call, degrades gracefully on embedding failure, and requires
-/// identical alphanumeric codes (`draft_codes`) so distinct IDs are never conflated.
+/// Embedding proximity is unreliable for quantities, dates, symbols and
+/// polarity. Keep such statements for exact comparison or human review.
+fn semantic_candidate(text: &str) -> bool {
+    static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)[\p{N}\p{S}\p{P}零〇一二两三四五六七八九十百千万亿年月日周星期昨明早晚时分秒不没无非否未别勿莫禁拒停取消反错]",
+            r"|\b(?:no|not|never|neither|nor|without|cannot|avoid|stop|cancel|deny|reject|false|off|",
+            r"today|yesterday|tomorrow|morning|evening|night|monday|tuesday|wednesday|thursday|friday|saturday|sunday|",
+            r"january|february|march|april|may|june|july|august|september|october|november|december)\b"
+        )).unwrap()
+    });
+    let text = text.trim().trim_end_matches(['。', '.']);
+    !text.is_empty() && !SENSITIVE.is_match(text)
+}
+
+/// Only ordinary new assertions are eligible for semantic dedup. Never
+/// reject an explicit change or correction just because it resembles its target.
 pub(crate) fn dedup_semantic(
     ledger: &Ledger,
     router: &Router,
@@ -519,12 +539,12 @@ pub(crate) fn dedup_semantic(
         .enumerate()
         .filter(|(_, d)| {
             d["kind"] == "fact"
-                && matches!(d["action"].as_str(), Some("assert" | "change" | "correct"))
+                && d["action"] == "assert"
                 && d["valid_at"].is_null()
                 && d["expires_at"].is_null()
                 && d["text"]
                     .as_str()
-                    .is_some_and(|t| !t.trim().is_empty() && !credential_signal(t))
+                    .is_some_and(|t| semantic_candidate(t) && !credential_signal(t))
         })
         .map(|(i, _)| i)
         .collect();
@@ -538,7 +558,7 @@ pub(crate) fn dedup_semantic(
             return Ok(Vec::new());
         }
         let sql = format!(
-            "SELECT m.id, m.body, e.vector FROM ({}) m
+            "SELECT m.body, e.vector FROM ({}) m
              JOIN ann_embeddings e ON e.space=?3 AND e.seq=m.seq
              WHERE m.action NOT IN ('retract', 'dispute') AND m.expires IS NULL
              ORDER BY m.decided DESC, m.seq DESC LIMIT {SCAN_LIMIT}",
@@ -547,11 +567,7 @@ pub(crate) fn dedup_semantic(
         let mut stmt = db.prepare(&sql)?;
         Ok(stmt
             .query_map(params![privacy, at, space], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Vec<u8>>(2)?,
-                ))
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     });
@@ -562,11 +578,10 @@ pub(crate) fn dedup_semantic(
         return;
     }
     let mut cached = Vec::with_capacity(existing.len());
-    for (id, body, blob) in existing {
+    for (body, blob) in existing {
         let mut vec = Vec::new();
-        if decode_normalized_into(&blob, &mut vec).is_ok() {
-            let codes = draft_codes(&body);
-            cached.push((id, codes, vec));
+        if semantic_candidate(&body) && decode_normalized_into(&blob, &mut vec).is_ok() {
+            cached.push(vec);
         }
     }
     if cached.is_empty() {
@@ -585,44 +600,21 @@ pub(crate) fn dedup_semantic(
         if texts.len() != chunk.len() {
             continue;
         }
-        let Ok(vectors) = router.embed(embed_provider, &texts, false) else {
+        let Ok(vectors) = router.embed(embed_provider, &texts, false, &|| {
+            job.still_valid(ledger, page)
+        }) else {
             return;
         };
         for (&idx, mut dvec) in chunk.iter().zip(vectors) {
             if normalize_in_place(&mut dvec).is_err() {
                 continue;
             }
-            let draft = &drafts[idx];
-            let text = draft["text"].as_str().unwrap_or_default();
-            let codes = draft_codes(text);
-            let is_rev = revision(draft);
-            let is_dup = if is_rev {
-                // Only dedup a revision against its own non-disputed target so
-                // superseded targets still surface `fact_revision_conflict`.
-                let target_id = draft["target"].as_str().unwrap_or_default();
-                let target_disputed = page
-                    .facts
-                    .iter()
-                    .any(|f| f["id"] == target_id && f["action"] == "dispute");
-                !target_disputed
-                    && cached.iter().any(|(id, existing_codes, evec)| {
-                        id == target_id
-                            && *existing_codes == codes
-                            && dot(&dvec, evec) >= DEDUP_COSINE_THRESHOLD
-                    })
-            } else {
-                cached.iter().any(|(_, existing_codes, evec)| {
-                    *existing_codes == codes && dot(&dvec, evec) >= DEDUP_COSINE_THRESHOLD
-                })
-            };
-            if is_dup {
+            if cached
+                .iter()
+                .any(|evec| dot(&dvec, evec) >= DEDUP_COSINE_THRESHOLD)
+            {
                 drop_indices.insert(idx);
-                let reason = if is_rev {
-                    "duplicate_fact_revision"
-                } else {
-                    "duplicate_fact"
-                };
-                *rejected.entry(reason.into()).or_default() += 1;
+                *rejected.entry("duplicate_fact".into()).or_default() += 1;
             }
         }
     }
@@ -637,8 +629,7 @@ pub(crate) fn dedup_semantic(
     }
 }
 
-/// Deterministic normalized-text equality check (case/width/punctuation/space
-/// insensitive, but preserving exact alphanumeric `draft_codes`).
+/// Compare with conservative spacing and full-stop normalization.
 pub(crate) fn same_fact_text(a: &str, b: &str) -> bool {
     let na = normalized_text(a);
     !na.is_empty() && na == normalized_text(b) && draft_codes(a) == draft_codes(b)
@@ -712,6 +703,32 @@ mod tests {
         assert!(!same_fact_text("Crate CR-745 in B", "Crate CR-746 in B"));
         assert!(!same_fact_text("木盒编号是 AB-241", "木盒编号是 ab-241"));
         assert!(!same_fact_text("   ", "   "));
+        for (a, b) in [
+            ("预算为1.5万元", "预算为15万元"),
+            ("温度为-5度", "温度为5度"),
+            ("到访日期为1/12", "到访日期为11/2"),
+            ("时间为1:23", "时间为12:3"),
+            ("use C#", "use C"),
+            ("not available", "notavailable"),
+        ] {
+            assert!(!same_fact_text(a, b), "{a} / {b}");
+        }
+    }
+
+    #[test]
+    fn semantic_comparison_excludes_polarity_dates_and_quantities() {
+        for text in [
+            "不是东门",
+            "没有预约",
+            "到访时间为周五",
+            "用 C#",
+            "使用 50%",
+            "no access",
+            "Do not notify",
+            "next Friday",
+        ] {
+            assert!(!semantic_candidate(text), "{text}");
+        }
     }
 
     #[test]

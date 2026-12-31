@@ -171,8 +171,10 @@ impl Reranker for ModelReranker<'_> {
         }
         let egress = self.egress();
         let local_only = self.privacy > 0 || !egress;
+        // A settings change during redaction must revoke this snapshot, never
+        // send local-only (already truncated) inputs to a replacement route.
+        let router = self.models.state()?.router.clone();
         let is_remote = {
-            let router = self.models.state()?.router.clone();
             let Some(provider) = router.selected("rerank", self.privacy, local_only) else {
                 return Ok(None);
             };
@@ -190,17 +192,19 @@ impl Reranker for ModelReranker<'_> {
             // Whole-document credential detection or egress refusal falls back cleanly to RRF.
             return Ok(None);
         };
-        let top_scores =
-            match self
-                .models
-                .rerank(Caller::trusted(egress), query, &texts, self.privacy)
-            {
-                Ok(Some(scores)) => scores,
-                Ok(None) => return Ok(None),
-                // Timeouts, transport errors, malformed replies, or egress refusals
-                // fall back cleanly to the incoming RRF order.
-                Err(_) => return Ok(None),
-            };
+        let top_scores = match self.models.rerank_with_router(
+            &router,
+            Caller::trusted(egress),
+            query,
+            &texts,
+            self.privacy,
+        ) {
+            Ok(Some(scores)) => scores,
+            Ok(None) => return Ok(None),
+            // Timeouts, transport errors, malformed replies, or egress refusals
+            // fall back cleanly to the incoming RRF order.
+            Err(_) => return Ok(None),
+        };
         if top_scores.len() != head || top_scores.iter().any(|s| !s.is_finite()) {
             return Ok(None);
         }

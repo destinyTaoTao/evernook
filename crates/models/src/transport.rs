@@ -59,7 +59,7 @@ pub(crate) struct Call<'a> {
     pub retries: u8,
     /// RFC 3339 instant after which no retry may start (page deadline).
     pub deadline: Option<&'a str>,
-    /// Optional lease/clock check run before every retry (and after backoff).
+    /// Validate the request's source snapshot before every dispatch.
     pub verify: Option<&'a dyn Fn() -> bool>,
 }
 
@@ -212,7 +212,11 @@ impl Router {
         let mut attempt = 0u32;
         loop {
             let mut timeout = call.timeout;
-            if attempt > 0 {
+            if attempt == 0 {
+                if call.verify.is_some_and(|check| !check()) {
+                    return Err(Failure::fatal("provider_failed"));
+                }
+            } else {
                 if !may_start(call.deadline, call.verify) {
                     return Err(Failure::fatal("provider_failed"));
                 }
@@ -240,9 +244,6 @@ impl Router {
             }
             if !self.sleep_unless_revoked(wait) {
                 return Err(Failure::fatal("provider_unconfigured"));
-            }
-            if !may_start(call.deadline, call.verify) {
-                return Err(failure);
             }
         }
     }
@@ -327,16 +328,13 @@ impl Router {
     /// 0.6 entry point kept for the embedding client. Embedding payloads are
     /// OpenAI-shaped (`{"model","input"}`) and are translated per protocol,
     /// with replies normalized back to `{"data":[{"index","embedding"}]}`.
-    pub fn request(
+    pub fn request_embeddings(
         &self,
         provider: &Provider,
         payload: &Value,
-        embedding: bool,
         query: bool,
+        verify: &dyn Fn() -> bool,
     ) -> Result<Value> {
-        if !embedding {
-            return Ok(self.call(provider, &Call::chat(provider, payload, None, None))?);
-        }
         let protocol = provider.protocol();
         let wire = protocol.embedding().ok_or("provider_unconfigured")?;
         let translated;
@@ -360,7 +358,7 @@ impl Router {
             },
             retries: if query { 0 } else { provider.retries() },
             deadline: None,
-            verify: None,
+            verify: Some(verify),
         };
         let value = wire.embed_reply(self.call(provider, &call)?);
         if !value.is_object() {
@@ -437,7 +435,7 @@ mod tests {
 
         for i in 0..3usize {
             let reply = router
-                .request(&provider, &json!({"n": i}), true, false)
+                .request_embeddings(&provider, &json!({"n": i}), false, &|| true)
                 .unwrap();
             assert_eq!(reply, json!({"call": i}));
         }
@@ -446,7 +444,7 @@ mod tests {
         // Per-request query_timeout override must fire on the 4th request.
         assert_eq!(
             router
-                .request(&provider, &json!({"n": 3}), true, true)
+                .request_embeddings(&provider, &json!({"n": 3}), true, &|| true)
                 .unwrap_err()
                 .0,
             "provider_timeout"
@@ -456,7 +454,7 @@ mod tests {
         router.revoke();
         assert_eq!(
             router
-                .request(&provider, &json!({"n": 4}), true, false)
+                .request_embeddings(&provider, &json!({"n": 4}), false, &|| true)
                 .unwrap_err()
                 .0,
             "provider_unconfigured"

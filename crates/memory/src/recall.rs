@@ -9,8 +9,7 @@ use crate::{
     packet::{Access, Packet},
     pipeline::{
         DEFAULT_SIMILARITY_FLOOR, DetailLevel, FilterContext, FusedCandidate, MmrFilter,
-        NoopReranker, PostFilter, RerankStage, Reranker, VectorHit, disclosure::memory_payload,
-        temporal,
+        PostFilter, RerankStage, Reranker, VectorHit, disclosure::memory_payload, temporal,
     },
     record::{Record, fetch_refs},
     search, topics,
@@ -24,6 +23,11 @@ use evernook_storage::{
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::collections::HashSet;
+
+enum Snapshot {
+    Packet(Value),
+    Candidates(Vec<FusedCandidate>),
+}
 
 struct Request<'a> {
     query: &'a str,
@@ -47,6 +51,7 @@ impl<'a> Request<'a> {
                 "deep",
                 "egress",
                 "remote_embedding",
+                "remote_rerank",
                 "exclude_evidence",
                 "topic",
                 "matched_profiles",
@@ -66,6 +71,11 @@ impl<'a> Request<'a> {
             .map_err(|_| Error::from("invalid_remote_embedding"))?;
         if remote && !egress {
             return Err("invalid_remote_embedding".into());
+        }
+        let remote_rerank = args::boolean(data, "remote_rerank", false)
+            .map_err(|_| Error::from("invalid_remote_rerank"))?;
+        if remote_rerank && !egress {
+            return Err("invalid_remote_rerank".into());
         }
         let matched = args::boolean(data, "matched_profiles", false)
             .map_err(|_| Error::from("invalid_matched_profiles"))?;
@@ -208,9 +218,9 @@ impl<'a> Request<'a> {
         ledger: &Ledger,
         scope: &Scope<'_>,
         vectors: &[VectorHit],
-        reranker: &dyn Reranker,
+        rerank: Option<&RerankStage>,
         heat_store: &HeatStore,
-    ) -> Result<Value> {
+    ) -> Result<Snapshot> {
         let mut header = json!({
             "budget_unit": "utf8_bytes",
             "soul": [],
@@ -266,7 +276,7 @@ impl<'a> Request<'a> {
                     originals.topic(scope, &mut packet, &topic_refs, &mut seen)?;
                 }
             }
-            return Ok(packet.into_value());
+            return Ok(Snapshot::Packet(packet.into_value()));
         }
         let anchor = temporal::ledger_local_anchor(
             scope.db,
@@ -326,12 +336,17 @@ impl<'a> Request<'a> {
             let filter_ctx = FilterContext {
                 ledger,
                 scope,
-                query: self.query,
                 remaining_budget: budget.saturating_sub(packet.bytes()),
                 heat: heat_store,
             };
             let after_heat = HeatRanker.filter(&filter_ctx, trailing)?;
-            let after_rerank = RerankStage { reranker }.filter(&filter_ctx, after_heat)?;
+            let after_rerank = match rerank {
+                Some(stage) => stage.filter(&filter_ctx, after_heat)?,
+                None if after_heat.len() >= 2 && !self.query.trim().is_empty() => {
+                    return Ok(Snapshot::Candidates(after_heat));
+                }
+                None => after_heat,
+            };
             MmrFilter::default().filter(&filter_ctx, after_rerank)?
         } else {
             Vec::new()
@@ -394,7 +409,7 @@ impl<'a> Request<'a> {
                 }
             }
         }
-        Ok(packet.into_value())
+        Ok(Snapshot::Packet(packet.into_value()))
     }
 }
 
@@ -413,14 +428,41 @@ pub fn context_with_reranker(
     hits: &[VectorHit],
     reranker: &dyn Reranker,
 ) -> Result<Value> {
+    retrieve(ledger, token, args, hits, Some(reranker))
+}
+
+fn retrieve(
+    ledger: &Ledger,
+    token: &str,
+    args: &Value,
+    hits: &[VectorHit],
+    reranker: Option<&dyn Reranker>,
+) -> Result<Value> {
     let heat_store = heat::default_store();
-    let packet = ledger.read(|db| {
-        let request = Request::parse(db, token, args)?;
-        let at = now();
-        let fact_valid_at = request.as_of.as_deref().unwrap_or(&at);
-        let scope = Scope::new_as_of(db, &at, fact_valid_at, request.access.tier, request.exclude);
-        request.run(ledger, &scope, hits, reranker, heat_store)
-    })?;
+    // Only model-backed requests with enough candidates need a second read.
+    // Release the pooled reader before any model callback (including grant
+    // checks) and revalidate authorization and visibility even on fallback.
+    let mut stage = reranker.is_none().then(RerankStage::default);
+    let packet = loop {
+        let snapshot = ledger.read(|db| {
+            let request = Request::parse(db, token, args)?;
+            let at = now();
+            let fact_valid_at = request.as_of.as_deref().unwrap_or(&at);
+            let scope =
+                Scope::new_as_of(db, &at, fact_valid_at, request.access.tier, request.exclude);
+            request.run(ledger, &scope, hits, stage.as_ref(), heat_store)
+        })?;
+        match snapshot {
+            Snapshot::Packet(packet) => break packet,
+            Snapshot::Candidates(candidates) => {
+                stage = Some(RerankStage::score(
+                    reranker.ok_or("invalid_arguments")?,
+                    args::string(args, "query")?,
+                    candidates,
+                )?);
+            }
+        }
+    };
     if args["topic"].is_null() && args["as_of"].is_null() {
         heat::remember(ledger, &packet);
     }
@@ -435,7 +477,7 @@ pub fn context_scored(
     args: &Value,
     hits: &[VectorHit],
 ) -> Result<Value> {
-    context_with_reranker(ledger, token, args, hits, &NoopReranker)
+    retrieve(ledger, token, args, hits, None)
 }
 
 /// Backward-compatible rank-only wrapper around [`context_scored`].

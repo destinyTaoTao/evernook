@@ -148,7 +148,6 @@ pub(crate) trait Fusion {
 pub(crate) struct FilterContext<'a> {
     pub ledger: &'a evernook_storage::Ledger,
     pub scope: &'a Scope<'a>,
-    pub query: &'a str,
     pub remaining_budget: usize,
     pub heat: &'a HeatStore,
 }
@@ -161,19 +160,19 @@ pub(crate) trait PostFilter {
     ) -> Result<Vec<FusedCandidate>>;
 }
 
-pub(crate) struct RerankStage<'a> {
-    pub reranker: &'a dyn Reranker,
+#[derive(Default)]
+pub(crate) struct RerankStage {
+    candidates: Vec<FusedCandidate>,
+    scores: Vec<f32>,
 }
 
-impl PostFilter for RerankStage<'_> {
-    fn filter(
-        &self,
-        ctx: &FilterContext<'_>,
+impl RerankStage {
+    /// Called only after the snapshot that selected these records was released.
+    pub fn score(
+        reranker: &dyn Reranker,
+        query: &str,
         candidates: Vec<FusedCandidate>,
-    ) -> Result<Vec<FusedCandidate>> {
-        if candidates.len() < 2 {
-            return Ok(candidates);
-        }
+    ) -> Result<Self> {
         let docs: Vec<RerankDoc<'_>> = candidates
             .iter()
             .map(|c| RerankDoc {
@@ -183,15 +182,38 @@ impl PostFilter for RerankStage<'_> {
                 score: c.score,
             })
             .collect();
-        let Some(scores) = self.reranker.rerank(ctx.query, &docs)? else {
-            return Ok(candidates);
+        let Some(scores) = reranker.rerank(query, &docs)? else {
+            return Ok(Self::default());
         };
         if scores.len() != candidates.len() || scores.iter().any(|s| !s.is_finite()) {
+            return Ok(Self::default());
+        }
+        Ok(Self { candidates, scores })
+    }
+}
+
+impl PostFilter for RerankStage {
+    fn filter(
+        &self,
+        _ctx: &FilterContext<'_>,
+        candidates: Vec<FusedCandidate>,
+    ) -> Result<Vec<FusedCandidate>> {
+        // Scores refer to a particular ordered list. On any change use the
+        // fresh ordering, including candidates added during the model call.
+        if self.scores.is_empty()
+            || candidates.len() != self.candidates.len()
+            || self.candidates.iter().zip(&candidates).any(|(old, new)| {
+                old.record.id != new.record.id
+                    || old.record.body != new.record.body
+                    || old.record.kind != new.record.kind
+                    || old.record.privacy != new.record.privacy
+            })
+        {
             return Ok(candidates);
         }
         let mut paired: Vec<(usize, f32, FusedCandidate)> = candidates
             .into_iter()
-            .zip(scores)
+            .zip(self.scores.iter().copied())
             .enumerate()
             .map(|(i, (c, s))| (i, s, c))
             .collect();

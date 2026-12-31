@@ -394,6 +394,103 @@ fn entity_graph_prefetch_recovers_older_fact_by_alias_and_isolates_privacy() -> 
 }
 
 #[test]
+fn withdrawn_fact_dependency_blocks_replay_even_if_current_sources_are_visible() -> Result<()> {
+    let book = Book::new()?;
+    let (fact, source) = approve_fact(
+        &book.ledger,
+        &book.token,
+        "prior",
+        "合成记录存放在东区。",
+        0,
+    )?;
+    book.capture("new", "请核对本次资料。", 0)?;
+    book.end()?;
+    let ledger = book.ledger.clone();
+    let chat = MockServer::spawn(move |_, req| {
+        let input = user_input(req);
+        assert_eq!(input["fact_heads"][0]["id"], fact);
+        assert!(
+            input["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|s| s["id"] != source)
+        );
+        ledger.hide(&source, false).unwrap();
+        Reply::Status(503, "{}".into())
+    });
+    let models = book.models(json!({
+        "micro":{"local":{"protocol":"openai","base_url":chat.v1(),"model":"fixture"}}
+    }))?;
+    assert!(run(&models).is_err());
+    assert_eq!(chat.calls(), 1);
+    assert_eq!(book.count("SELECT count(*) FROM micro_processed")?, 0);
+    Ok(())
+}
+
+#[test]
+fn revisions_and_changed_assertions_survive_even_identical_embeddings() -> Result<()> {
+    let book = Book::new()?;
+    let prior = [
+        ("amount", "预算为 1.5 万元", "预算为 15 万元"),
+        ("temperature", "温度为 -5 度", "温度为 5 度"),
+        ("date", "到访日期为 1/12", "到访日期为 11/2"),
+        ("consent", "同意通知", "不同意通知"),
+        ("direction", "集合点在东门", "集合点在西门"),
+    ];
+    let mut drafts = vec![];
+    for (slot, before, after) in prior {
+        let (id, _) = approve_fact(&book.ledger, &book.token, slot, before, 0)?;
+        drafts.push(json!({"kind":"fact","slot":slot,"action":"correct","text":after,"target":id}));
+    }
+    for (slot, body) in [
+        ("alternate", "预算为 150 万元"),
+        ("weekday", "下周五到访"),
+        ("opt_out", "不允许发送消息"),
+        ("symbol", "折扣 -10%"),
+    ] {
+        drafts.push(json!({"kind":"fact","slot":slot,"text":body}));
+    }
+    let total = drafts.len() as i64;
+    let text = drafts
+        .iter()
+        .map(|d| d["text"].as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("。");
+    let chat = MockServer::spawn(move |_, req| {
+        let input = user_input(req);
+        let source = &input["sources"][0];
+        for draft in &mut drafts {
+            draft["sources"] = json!([{"id":source["id"],"quote":draft["text"]}]);
+        }
+        chat_ok(json!({"drafts":drafts}))
+    });
+    let embed = MockServer::spawn(|_, req| {
+        let data = req.body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(i, _)| json!({"index":i,"embedding":[1.,0.]}))
+            .collect::<Vec<_>>();
+        Reply::Json(json!({"data":data}))
+    });
+    let models = book.models(json!({
+        "micro":{"local":{"base_url":chat.v1(),"model":"fixture"}},
+        "embedding":{"local":{"base_url":embed.v1(),"model":"fixture"}}
+    }))?;
+    models.command("ann-rebuild", &json!({}))?;
+    book.capture("updates", &text, 0)?;
+    book.end()?;
+    assert_eq!(run(&models)?, "completed");
+    assert_eq!(
+        book.count("SELECT count(*) FROM memories WHERE kind='fact' AND state='pending'")?,
+        total
+    );
+    Ok(())
+}
+
+#[test]
 fn deterministic_dedup_drops_normalized_and_high_cosine_duplicates_while_protecting_codes()
 -> Result<()> {
     let book = Book::new()?;

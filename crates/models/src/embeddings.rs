@@ -119,9 +119,18 @@ fn parse(response: &Value, count: usize) -> Result<Vec<Vec<f32>>> {
 }
 
 impl Router {
-    pub fn embed(&self, provider: &Provider, texts: &[&str], query: bool) -> Result<Vec<Vec<f32>>> {
+    pub fn embed(
+        &self,
+        provider: &Provider,
+        texts: &[&str],
+        query: bool,
+        verify: &dyn Fn() -> bool,
+    ) -> Result<Vec<Vec<f32>>> {
         let request = json!({"model":provider.model,"input":inputs(texts,provider.remote)?});
-        parse(&self.request(provider, &request, true, query)?, texts.len())
+        parse(
+            &self.request_embeddings(provider, &request, query, verify)?,
+            texts.len(),
+        )
     }
 }
 

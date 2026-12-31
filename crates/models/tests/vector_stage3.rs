@@ -155,6 +155,90 @@ impl Book {
 }
 
 #[test]
+fn desktop_rerank_releases_the_only_reader_and_rechecks_withdrawal() -> Result<()> {
+    let book = Book::new()?;
+    let revoked = book.record("one", "合成潮汐测试记录甲", 0)?;
+    let kept = book.record("two", "合成潮汐测试记录乙", 0)?;
+    let source = book.ledger.read(|db| {
+        Ok(db.query_row(
+            "SELECT evidence FROM refs WHERE memory=?",
+            [&revoked],
+            |r| r.get::<_, String>(0),
+        )?)
+    })?;
+    book.ledger.enable_pool(1)?;
+    let ledger = book.ledger.clone();
+    let server = Server::spawn(move |_, _, request| {
+        assert_eq!(request["documents"].as_array().unwrap().len(), 2);
+        ledger.hide(&source, false).unwrap();
+        json!({"results":[{"index":0,"relevance_score":0.9},{"index":1,"relevance_score":0.2}]})
+    });
+    let models = Models::desktop(&book.ledger)?;
+    models.command(
+        "configure",
+        &json!({
+            "mode":"local", "base_url":"", "model":"", "key_env":"",
+            "micro":false,"dream":false,"at":"21:00","consent":false,
+            "routes":{"rerank":{"mode":"local","base_url":server.url(),"model":"fixture"}}
+        }),
+    )?;
+    let token = book.token.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = thread::spawn(move || {
+        let _ = tx.send(models.context(&token, &json!({"query":"合成潮汐测试记录"})));
+    });
+    let packet = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("nested read exhausted the pool")?;
+    worker.join().unwrap();
+    assert_eq!(server.calls(), 1);
+    assert_eq!(packet["memories"].as_array().unwrap().len(), 1);
+    assert_eq!(packet["memories"][0]["id"], kept);
+    assert!(!packet.to_string().contains(&revoked));
+    Ok(())
+}
+
+#[test]
+fn remote_rerank_requires_request_opt_in_even_with_a_server_grant() -> Result<()> {
+    let book = Book::new()?;
+    book.record("one", "合成潮汐记录甲", 0)?;
+    book.record("two", "合成潮汐记录乙", 0)?;
+    let local = Server::spawn(|_, _, _| json!({"results":[]}));
+    // Missing synthetic key prevents all network I/O on the remote branch.
+    let routes = json!({"rerank":{
+        "local":{"base_url":local.url(),"model":"local"},
+        "remote":{"base_url":"https://synthetic.invalid/v1","model":"remote",
+            "remote":true,"key_env":"EVERNOOK_ABSENT_SYNTHETIC_RERANK_KEY"}
+    }});
+    let models = book.models(json!({"providers":routes, "remote_tasks":["rerank"]}))?;
+    for params in [
+        json!({"query":"合成潮汐记录"}),
+        json!({"query":"合成潮汐记录","egress":true,"remote_embedding":true}),
+        json!({"query":"合成潮汐记录","remote_rerank":false}),
+    ] {
+        models.context(&book.token, &params)?;
+    }
+    assert_eq!(local.calls(), 3);
+    let explicit = json!({"query":"合成潮汐记录","remote_rerank":true});
+    models.context(&book.token, &explicit)?;
+    assert_eq!(local.calls(), 3);
+    let no_grant = book.models(json!({"providers":routes}))?;
+    no_grant.context(&book.token, &explicit)?;
+    assert_eq!(local.calls(), 4);
+    for params in [
+        json!({"query":"合成潮汐记录","egress":false,"remote_rerank":true}),
+        json!({"query":"合成潮汐记录","remote_rerank":"true"}),
+    ] {
+        assert_eq!(
+            models.context(&book.token, &params).unwrap_err().0,
+            "invalid_remote_rerank"
+        );
+    }
+    assert_eq!(local.calls(), 4);
+    Ok(())
+}
+
+#[test]
 fn model_reranker_reorders_context_and_caps_at_top_20() -> Result<()> {
     let book = Book::new()?;
     let mut ids = Vec::new();

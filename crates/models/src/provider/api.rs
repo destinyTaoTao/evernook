@@ -63,6 +63,18 @@ impl Models {
         docs: &[String],
         privacy: i64,
     ) -> Result<Option<Vec<f32>>> {
+        let router = self.state()?.router.clone();
+        self.rerank_with_router(&router, caller, query, docs, privacy)
+    }
+
+    pub(crate) fn rerank_with_router(
+        &self,
+        router: &Router,
+        caller: Caller<'_>,
+        query: &str,
+        docs: &[String],
+        privacy: i64,
+    ) -> Result<Option<Vec<f32>>> {
         if !matches!(privacy, 0 | 1) {
             return Ok(None);
         }
@@ -87,7 +99,6 @@ impl Models {
                 Ok(())
             })?;
         }
-        let router = self.state()?.router.clone();
         let local_only = privacy > 0 || !caller.egress();
         let Some(provider) = router.selected("rerank", privacy, local_only) else {
             return Ok(None);

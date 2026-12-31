@@ -114,7 +114,15 @@ impl<'a> Space<'a> {
             .iter()
             .map(|(_, text)| text.as_str())
             .collect::<Vec<_>>();
-        let vectors = router.embed(self.provider, &inputs, false)?;
+        let verify = || {
+            ledger
+                .read(|db| {
+                    check_epoch(db, epoch)?;
+                    Ok(self.page(db, keys)? == page)
+                })
+                .unwrap_or(false)
+        };
+        let vectors = router.embed(self.provider, &inputs, false, &verify)?;
         ledger.write(|db| {
             check_epoch(db, epoch)?;
             let visible = self.page(db, keys)?;
@@ -272,17 +280,16 @@ impl Models {
         } else {
             Vec::new()
         };
-        let egress = args.get("egress").and_then(Value::as_bool).unwrap_or(true);
-        let rerank_possible = router.selected("rerank", 0, !egress).is_some()
-            || (!egress && router.selected("rerank", 1, true).is_some());
-        if !rerank_possible {
+        // Egress selects a disclosure view. It is not permission to send a
+        // query to a model. Each remote task requires its own request flag.
+        let remote = args["remote_rerank"] == true && args["egress"] != false;
+        if router.selected("rerank", 0, !remote).is_none() {
             return evernook_memory::context_scored(&self.ledger, token, args, &hits);
         }
         let ceiling = validate_context(&self.ledger, token, args)?;
-        let reranker_egress = egress && ceiling == 0;
         let reranker = crate::rerank_bridge::ModelReranker::new(
             self,
-            crate::Caller::trusted(reranker_egress),
+            crate::Caller::token_with_egress(token, remote && ceiling == 0),
             ceiling,
         );
         evernook_memory::context_with_reranker(&self.ledger, token, args, &hits, &reranker)
@@ -355,7 +362,9 @@ impl Models {
             self.ledger.read(authorize_tier)?;
             // An unavailable model or a mismatched vector falls back to lexical search.
             let hits = router
-                .embed(provider, &[query], true)
+                .embed(provider, &[query], true, &|| {
+                    self.ledger.read(authorize_tier).is_ok()
+                })
                 .and_then(|vectors| index.search(&vectors[0]))
                 .unwrap_or_default();
             let keys = hits.iter().map(|hit| hit.0).collect::<Vec<_>>();

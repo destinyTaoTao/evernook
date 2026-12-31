@@ -33,8 +33,8 @@ pub(crate) fn now() -> String {
     })
 }
 
-// Each attempt samples the clock at snapshot, after audit and after commit.
-// A rollback after audit skips the third sample.
+// Sample at snapshot, after audit, after commit and when revalidating
+// immediately before dispatch. Rolled-back pages omit the last two checks.
 fn at<T>(samples: &[&str], command: impl FnOnce() -> Result<T>) -> Result<T> {
     SAMPLES.set(Some(samples.iter().map(|s| s.to_string()).collect()));
     let result = command();
@@ -116,7 +116,7 @@ fn refresh_during_audit(commit: bool) -> Result<()> {
     if commit {
         ticks.push(&start);
     }
-    ticks.extend([end.as_str(); 4]); // boundary followed by one full retry
+    ticks.extend([end.as_str(); 5]); // boundary followed by one full retry
     assert_eq!(at(&ticks, || run(&models))?, "completed");
     assert_eq!(server.calls(), 1);
     let payload = requests.try_recv().unwrap();
@@ -204,7 +204,7 @@ fn consecutive_expiries_requeue_without_inputs_or_drafts() -> Result<()> {
     for table in ["run_inputs", "run_memories", "micro_processed"] {
         assert_eq!(book.count(&format!("SELECT count(*) FROM {table}"))?, 0);
     }
-    assert_eq!(at(&[second.as_str(); 3], || run(&models))?, "completed");
+    assert_eq!(at(&[second.as_str(); 4], || run(&models))?, "completed");
     assert_eq!(server.calls(), 1);
     let payload = requests.try_recv().unwrap();
     assert_eq!(payload["sources"][0]["id"], source);
@@ -253,7 +253,7 @@ fn second_partition(dream: bool, lease: bool) -> Result<()> {
     let command = || models.command(op, &json!({}));
     let start = evernook_storage::now();
     // Normal page sent, then Private crosses the first edge during COMMIT.
-    let mut ticks = vec![start.as_str(); 5];
+    let mut ticks = vec![start.as_str(); 6];
     ticks.push(&boundary);
     if !lease {
         ticks.extend([first.as_str(), &first, &second]);
@@ -277,7 +277,7 @@ fn second_partition(dream: bool, lease: bool) -> Result<()> {
         assert_eq!(done["input_ids"], json!([normal]));
         assert_eq!(book.count("SELECT count(*) FROM micro_processed")?, 1);
     }
-    let completed = at(&[second.as_str(); 3], command)?;
+    let completed = at(&[second.as_str(); 4], command)?;
     assert_eq!(completed["status"], "completed");
     assert_eq!(server.calls(), 2);
     assert_eq!(context_ids(&book)?, [stable]);
@@ -382,7 +382,7 @@ fn private_successor_alone_expires_the_public_snapshot() -> Result<()> {
     assert_eq!(before.len(), 12);
     assert_eq!(before[11]["id"], prior);
     assert_eq!(
-        at(&[&start, &end, &end, &end, &end], || run(&models))?,
+        at(&[&start, &end, &end, &end, &end, &end], || run(&models))?,
         "completed"
     );
     assert_eq!(server.calls(), 1);
@@ -446,7 +446,7 @@ fn catch_up(case: Recovery) -> Result<()> {
     let models = book.models(json!({"micro":server.local()}))?;
     let start = evernook_storage::now();
     assert_eq!(
-        at(&[&start, &end, &end, &end, &end], || run(&models))?,
+        at(&[&start, &end, &end, &end, &end, &end], || run(&models))?,
         "completed"
     );
     assert_eq!(server.calls(), 1);

@@ -573,6 +573,79 @@ fn gemini_protocol_sends_header_key_response_schema_and_embed_content() -> Resul
 }
 
 #[test]
+fn withdrawal_during_audit_stops_the_first_dispatch() -> Result<()> {
+    let book = Book::new()?;
+    book.capture("withdrawn", "合成材料，首次发送前撤回。", 0)?;
+    book.end()?;
+    book.sql(
+        "CREATE TRIGGER withdraw_during_audit AFTER INSERT ON run_inputs
+         BEGIN UPDATE evidence SET hidden=1 WHERE id=NEW.evidence; END",
+    )?;
+    let server = MockHttp::spawn(|_, _| Reply::status(503, "", "{}"));
+    let models = book.models(json!({"micro":{"local":{
+        "base_url":server.v1(),"model":"fixture"
+    }}}))?;
+    assert!(run(&models).is_err());
+    assert_eq!(server.calls(), 0);
+    assert_eq!(book.count("SELECT count(*) FROM micro_processed")?, 0);
+    Ok(())
+}
+
+#[test]
+fn withdrawal_cancels_chat_retries_and_schema_fallback() -> Result<()> {
+    for code in [429, 503, 400] {
+        let book = Book::new()?;
+        let source = book.capture("withdrawn", "合成材料，撤回后不再发送。", 0)?;
+        book.end()?;
+        let ledger = book.ledger.clone();
+        let server = MockHttp::spawn(move |_, _| {
+            ledger.hide(&source, false).unwrap();
+            Reply::status(code, "Retry-After: 0\r\n", "{}")
+        });
+        let models = book.models(json!({"micro": {"local":{
+            "protocol":"openai","base_url":server.v1(),"model":"chat","retries":2
+        }}}))?;
+        assert!(run(&models).is_err());
+        assert_eq!(
+            server.calls(),
+            1,
+            "replayed withdrawn page after HTTP {code}"
+        );
+        assert_eq!(book.count("SELECT count(*) FROM micro_processed")?, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn withdrawal_cancels_embedding_retries() -> Result<()> {
+    let book = Book::new()?;
+    let text = "合成索引，撤回后不再发送。";
+    let source = book.capture("index", text, 0)?;
+    book.ledger.write(|db| {
+        evernook_memory::propose(
+            db,
+            &json!({
+                "kind":"episode","slot":"index","text":text,"materialize":true,
+                "refs":[{"id":source,"start":0,"end":text.chars().count(),"quote":text}]
+            }),
+        )
+    })?;
+    let ledger = book.ledger.clone();
+    let server = MockHttp::spawn(move |_, request| {
+        assert_eq!(request.path, "/v1/embeddings");
+        ledger.hide(&source, false).unwrap();
+        Reply::status(503, "Retry-After: 0\r\n", "{}")
+    });
+    let models = book.models(json!({"embedding":{"local":{
+        "protocol":"openai","base_url":server.v1(),"model":"emb","retries":2
+    }}}))?;
+    assert!(models.command("ann-rebuild", &json!({})).is_err());
+    assert_eq!(server.calls(), 1);
+    assert_eq!(book.count("SELECT count(*) FROM ann_embeddings")?, 0);
+    Ok(())
+}
+
+#[test]
 fn retry_honors_429_retry_after_5xx_and_aborts_when_lease_is_stolen() -> Result<()> {
     // 1) 429 with Retry-After: 0 then 503 then 200 succeeds within retries=2.
     let retry_server = MockHttp::spawn(|index, req| match index {

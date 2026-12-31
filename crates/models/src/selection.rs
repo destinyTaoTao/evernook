@@ -15,7 +15,7 @@ use crate::{
 use chrono::{DateTime, Duration, SecondsFormat};
 use evernook_memory::{
     MAX_BASIS, conflicting_code_subject, current_kind, effective_facts_sql, fact_heads,
-    history_candidates,
+    history_candidates, projection,
 };
 #[cfg(not(test))]
 use evernook_storage::now;
@@ -671,32 +671,87 @@ impl Job {
         Ok(Prepared::Refresh)
     }
 
-    /// Re-verify #335 invariants (clock monotonic, temporal deadline not
-    /// crossed, SQLite lease still held) before every transport retry.
+    /// A hide or purge can leave a job's lease untouched. Verify the actual
+    /// page and its dependencies in a fresh snapshot before every dispatch.
     pub fn still_valid(&self, ledger: &Ledger, page: &Page) -> bool {
-        let at = now();
-        if page
-            .start
-            .as_deref()
-            .is_some_and(|start| at.as_str() < start)
-            || page
-                .deadline
-                .as_deref()
-                .is_some_and(|end| at.as_str() >= end)
+        ledger
+            .read(|db| {
+                let at = now();
+                if page.start.as_ref().is_some_and(|start| &at < start)
+                    || page.deadline.as_ref().is_some_and(|end| &at >= end)
+                    || !db
+                        .prepare_cached(
+                            "SELECT 1 FROM jobs WHERE id=?1 AND lease=?2 AND cutoff=?3
+                     AND finished IS NULL AND lease_until>?4",
+                        )?
+                        .exists(params![self.id, self.lease, self.cutoff, at])?
+                {
+                    return Ok(false);
+                }
+                page.visible(db, &at)
+            })
+            .unwrap_or(false)
+    }
+}
+
+impl Page {
+    fn visible(&self, db: &Connection, at: &str) -> Result<bool> {
+        let Some(tier @ (0 | 1)) = self.sources.first().map(|s| s.privacy) else {
+            return Ok(false);
+        };
+        let sources: Vec<_> = self.sources.iter().map(|s| &s.id).collect();
+        if db
+            .prepare_cached(
+                "SELECT 1 FROM json_each(?1) s LEFT JOIN evidence e ON e.id=s.value
+             WHERE e.id IS NULL OR e.hidden=1 OR e.privacy<>?2
+             OR EXISTS (SELECT 1 FROM approval_intents WHERE evidence=e.id)
+             UNION ALL SELECT 1 FROM json_each(?3) b LEFT JOIN evidence e ON e.id=b.value
+             WHERE e.id IS NULL OR e.hidden=1 OR e.privacy>?2 LIMIT 1",
+            )?
+            .exists(params![
+                json!(sources).to_string(),
+                tier,
+                json!(self.basis).to_string()
+            ])?
         {
-            return false;
+            return Ok(false);
         }
-        matches!(
-            ledger.read(|db| {
-                Ok(db
-                    .prepare_cached(
-                        "SELECT 1 FROM jobs
-                         WHERE id=?1 AND lease=?2 AND cutoff=?3
-                           AND finished IS NULL AND lease_until>?4",
-                    )?
-                    .exists(params![self.id, self.lease, self.cutoff, at])?)
-            }),
-            Ok(true)
-        )
+        // Disputed heads can be sent as empty clarification targets, so
+        // they use the same partition-specific effective set as selection.
+        if !self.facts.is_empty() {
+            let ids: Vec<_> = self.facts.iter().map(|f| &f["id"]).collect();
+            let sql = format!(
+                "SELECT 1 FROM json_each(?3) WHERE value NOT IN (
+                    SELECT id FROM ({}) WHERE action<>'retract' AND (action<>'dispute' OR revisable)) LIMIT 1",
+                effective_facts_sql()
+            );
+            if db
+                .prepare_cached(&sql)?
+                .exists(params![tier, at, json!(ids).to_string()])?
+            {
+                return Ok(false);
+            }
+        }
+        if !self.history.is_empty() || !self.active.is_empty() {
+            let ids: Vec<_> = self
+                .history
+                .iter()
+                .chain(&self.active)
+                .map(|m| &m["id"])
+                .collect();
+            let sql = format!(
+                "{} SELECT 1 FROM json_each(?4) WHERE value NOT IN (SELECT id FROM visible WHERE privacy=?1) LIMIT 1",
+                projection(db)?
+            );
+            if db.prepare_cached(&sql)?.exists(params![
+                tier,
+                at,
+                None::<&str>,
+                json!(ids).to_string()
+            ])? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }

@@ -44,7 +44,25 @@ fn normalized(text: &str) -> (String, Vec<usize>) {
 }
 
 pub(crate) fn normalized_text(text: &str) -> String {
-    normalized(text).0
+    // Quotation matching tolerates missing punctuation. Fact equality cannot:
+    // a decimal point, sign, slash or unit separator can change the value.
+    // Only ignore a final full stop and spacing around Han characters.
+    let text = normalize(text);
+    let mut result = String::new();
+    let mut space = false;
+    let han = |c| matches!(c, '\u{3400}'..='\u{9fff}');
+    for c in text.trim().trim_end_matches(['。', '.']).chars() {
+        if c.is_whitespace() {
+            space = true;
+            continue;
+        }
+        if space && !han(c) && result.chars().next_back().is_some_and(|p| !han(p)) {
+            result.push(' ');
+        }
+        result.push(c);
+        space = false;
+    }
+    result
 }
 
 fn unique_index(text: &str, needle: &str) -> Option<usize> {
