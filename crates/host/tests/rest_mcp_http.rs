@@ -129,8 +129,37 @@ fn start_full_server(ledger: &Ledger) -> evernook_host::Server {
     serve(ledger, 0, move |token, op, args| match op {
         "capture" | "capture.turn" | "capture.receipt" | "stream.append" | "stream.read"
         | "pin" | "evidence" => book.rpc(token, op, args),
-        "context" | "fact" | "read_fact" | "read_topic" | "memory_map" | "browse"
-        | "proposal.list" | "proposal.decide" => memory::rpc(&book, token, op, args),
+        "entity" => {
+            book.read(|db| evernook_storage::authorize(db, token, "recall"))?;
+            Ok(json!({
+                "entities": [{
+                    "id": args["id"].as_str().unwrap_or("ent:aaaaaaaaaaaaaaaaaaaaaaaa"),
+                    "canonical": args["name"].as_str().unwrap_or("ZX-901"),
+                    "kind": args["kind"].as_str().unwrap_or("code"),
+                    "privacy": 0,
+                    "aliases": [],
+                    "mentions": [],
+                    "edges": []
+                }],
+                "truncated": false
+            }))
+        }
+        "entity_timeline" => {
+            book.read(|db| evernook_storage::authorize(db, token, "recall"))?;
+            Ok(json!({
+                "entities": [{
+                    "id": args["id"].as_str().unwrap_or("ent:aaaaaaaaaaaaaaaaaaaaaaaa"),
+                    "canonical": args["name"].as_str().unwrap_or("ZX-901"),
+                    "kind": args["kind"].as_str().unwrap_or("code"),
+                    "privacy": 0
+                }],
+                "events": [{"valid_at": args["valid_at"], "include_historical": args["include_historical"]}],
+                "edges": [],
+                "truncated": false
+            }))
+        }
+        "context" | "read_items" | "fact" | "read_fact" | "read_topic" | "memory_map"
+        | "browse" | "proposal.list" | "proposal.decide" => memory::rpc(&book, token, op, args),
         _ => Err("unknown_operation".into()),
     })
     .unwrap()
@@ -355,7 +384,9 @@ fn rest_v1_enforces_origin_host_auth_scopes_and_covers_all_routes() -> Result<()
     assert_eq!(decide.status, 200);
     assert_eq!(decide.json()["decided"], true);
 
-    // 7. POST /v1/recall, GET /v1/map, GET /v1/topics/{topic}, GET /v1/facts/{slot}.
+    // 7. POST /v1/recall (full + progressive disclosure detail=index), POST /v1/items,
+    //    GET /v1/map, GET /v1/topics/{topic}, GET /v1/facts/{slot},
+    //    GET /v1/entities/{entity}, GET /v1/entities/{entity}/timeline.
     let recall = json_req(
         port,
         "POST",
@@ -366,6 +397,64 @@ fn rest_v1_enforces_origin_host_auth_scopes_and_covers_all_routes() -> Result<()
     );
     assert_eq!(recall.status, 200);
     assert!(recall.json().to_string().contains("ZX-901"));
+
+    let recall_index = json_req(
+        port,
+        "POST",
+        "/v1/recall",
+        Some(&reader_tok),
+        &[],
+        Some(&json!({"query": "ZX-901", "detail": "index"})),
+    );
+    assert_eq!(recall_index.status, 200);
+    assert_eq!(recall_index.json()["detail"], "index");
+    assert_eq!(recall_index.json()["memories"][0]["id"], prop_id);
+    assert!(recall_index.json()["memories"][0]["abstract"].is_string());
+
+    let items = json_req(
+        port,
+        "POST",
+        "/v1/items",
+        Some(&reader_tok),
+        &[],
+        Some(&json!({"ids": [prop_id], "include_quotes": true})),
+    );
+    assert_eq!(items.status, 200);
+    assert_eq!(items.json()["items"][0]["text"], "蓝图编号是 ZX-901。");
+    assert_eq!(
+        items.json()["items"][0]["quotes"].as_array().unwrap().len(),
+        1
+    );
+
+    let ent_by_name = json_req(
+        port,
+        "GET",
+        "/v1/entities/ZX-901?kind=code",
+        Some(&reader_tok),
+        &[],
+        None,
+    );
+    assert_eq!(ent_by_name.status, 200);
+    assert_eq!(ent_by_name.json()["entities"][0]["canonical"], "ZX-901");
+    assert_eq!(ent_by_name.json()["entities"][0]["kind"], "code");
+
+    let ent_timeline = json_req(
+        port,
+        "GET",
+        "/v1/entities/ent%3A0123456789abcdef01234567/timeline?include_historical=false",
+        Some(&reader_tok),
+        &[],
+        None,
+    );
+    assert_eq!(ent_timeline.status, 200);
+    assert_eq!(
+        ent_timeline.json()["entities"][0]["id"],
+        "ent:0123456789abcdef01234567"
+    );
+    assert_eq!(
+        ent_timeline.json()["events"][0]["include_historical"],
+        false
+    );
 
     let map = json_req(
         port,
@@ -502,7 +591,7 @@ fn mcp_streamable_http_supports_sessions_resources_and_strict_write_gating() -> 
     assert_eq!(notif.status, 202);
     assert!(notif.body.is_empty());
 
-    // Recall-only token sees ONLY the 4 read-only tools (bilingual descriptions), never write tools.
+    // Recall-only token sees ONLY the 6 read-only tools (bilingual descriptions), never write tools.
     let list_read = json_req(
         port,
         "POST",
@@ -522,7 +611,19 @@ fn mcp_streamable_http_supports_sessions_resources_and_strict_write_gating() -> 
         .collect();
     assert_eq!(
         read_names,
-        ["recall", "memory_map", "read_topic", "read_fact"]
+        [
+            "recall",
+            "memory_map",
+            "read_topic",
+            "read_fact",
+            "read_items",
+            "entity"
+        ]
+    );
+    assert!(
+        read_tools
+            .iter()
+            .all(|t| t["annotations"]["readOnlyHint"] == true)
     );
     assert!(
         read_tools[0]["description"]
@@ -535,6 +636,67 @@ fn mcp_streamable_http_supports_sessions_resources_and_strict_write_gating() -> 
             .as_str()
             .unwrap()
             .contains("按问题召回")
+    );
+
+    // Call new read-only tools `recall(detail="index")`, `read_items`, and `entity` over HTTP MCP.
+    let mcp_index = json_req(
+        port,
+        "POST",
+        "/mcp",
+        Some(&reader_tok),
+        &[("Mcp-Session-Id", &session_id)],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {"name": "recall", "arguments": {"query": "RM-404", "detail": "index"}}
+        })),
+    );
+    assert_eq!(mcp_index.status, 200);
+    assert_eq!(mcp_index.json()["result"]["isError"], false);
+    assert_eq!(
+        mcp_index.json()["result"]["structuredContent"]["memories"][0]["id"],
+        fact_id
+    );
+
+    let mcp_items = json_req(
+        port,
+        "POST",
+        "/mcp",
+        Some(&reader_tok),
+        &[("Mcp-Session-Id", &session_id)],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {"name": "read_items", "arguments": {"ids": [fact_id], "include_quotes": true}}
+        })),
+    );
+    assert_eq!(mcp_items.status, 200);
+    assert_eq!(mcp_items.json()["result"]["isError"], false);
+    assert_eq!(
+        mcp_items.json()["result"]["structuredContent"]["items"][0]["text"],
+        "会议室编号是 RM-404。"
+    );
+
+    let mcp_entity = json_req(
+        port,
+        "POST",
+        "/mcp",
+        Some(&reader_tok),
+        &[("Mcp-Session-Id", &session_id)],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": {"name": "entity", "arguments": {"name": "RM-404", "timeline": true}}
+        })),
+    );
+    assert_eq!(mcp_entity.status, 200);
+    assert_eq!(mcp_entity.json()["result"]["isError"], false);
+    assert_eq!(
+        mcp_entity.json()["result"]["structuredContent"]["entities"][0]["canonical"],
+        "RM-404"
     );
 
     // Calling a write tool with recall-only token is rejected (-32602 Unknown tool).
@@ -713,6 +875,8 @@ fn mcp_streamable_http_supports_sessions_resources_and_strict_write_gating() -> 
             "memory_map",
             "read_topic",
             "read_fact",
+            "read_items",
+            "entity",
             "remember",
             "propose_fact",
             "forget"

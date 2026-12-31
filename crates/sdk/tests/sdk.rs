@@ -1,0 +1,249 @@
+//! Integration tests covering both `EmbeddedEngine` and `EverNookClient` over loopback REST v1.
+use evernook_host::serve;
+use evernook_memory::{self as memory, propose};
+use evernook_sdk::{
+    DetailLevel, EmbeddedEngine, EntityQuery, EntityTimelineQuery, EverNookClient, EvidenceRequest,
+    FactQuery, ProposalDecisionRequest, ReadItemsRequest, RecallRequest, Result, TopicQuery,
+    TurnRequest,
+};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+#[test]
+fn embedded_engine_roundtrips_capture_recall_disclosure_items_and_proposals() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let engine = EmbeddedEngine::create(tmp.path().join("sdk-embedded"))?;
+    let writer = engine.pair("sdk-writer", &["capture"])?;
+    let reader = engine.pair("sdk-reader", &["recall"])?;
+    let approver = engine.pair("sdk-approver", &["confirm"])?;
+    let browser = engine.pair("sdk-browser", &["browse"])?;
+
+    let ev_text = "测试样例编号 SDK-701。";
+    let ev = engine.capture_evidence(&writer, &EvidenceRequest::user("s1", "e1", ev_text))?;
+    assert!(ev.saved);
+    assert_eq!(ev.created, Some(true));
+
+    let fetched = engine.get_evidence(&reader, &ev.id)?;
+    assert_eq!(fetched.text, ev_text);
+
+    let turn = engine.capture_turn(
+        &writer,
+        &TurnRequest::new("s1", "t1", "集合点在松溪亭。", "已记录集合点。"),
+    )?;
+    assert!(turn.created);
+
+    // Propose a fact, list pending proposals, approve with a signed approval receipt.
+    let prop_id = engine.ledger().write(|db| {
+        propose(
+            db,
+            &json!({
+                "kind": "fact",
+                "slot": "sdk_code",
+                "text": "测试样例编号 SDK-701。",
+                "review_required": true,
+                "refs": [{"id": ev.id, "start": 0, "end": ev_text.chars().count(), "quote": ev_text}]
+            }),
+        )
+    })?;
+
+    let pending = engine.list_proposals(&approver)?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["id"], prop_id);
+
+    let mut approval_req = EvidenceRequest::user("s1", "approve-1", "确认 SDK-701");
+    approval_req.proposal = Some(prop_id.clone());
+    approval_req.approve = Some(true);
+    let approval = engine.capture_evidence(&writer, &approval_req)?;
+
+    let decided = engine.decide_proposal(
+        &approver,
+        &prop_id,
+        &ProposalDecisionRequest {
+            approval_id: approval.id,
+            accept: true,
+        },
+    )?;
+    assert!(decided.decided);
+    assert!(decided.accept);
+
+    // L0 progressive disclosure (`detail=index`) + L2 drilldown (`read_items`).
+    let index = engine.recall(
+        &reader,
+        &RecallRequest::new("SDK-701").detail(DetailLevel::Index),
+    )?;
+    assert_eq!(index.detail.as_deref(), Some("index"));
+    assert_eq!(index.memories.len(), 1);
+    assert_eq!(index.memories[0]["id"], prop_id);
+    assert!(index.memories[0]["abstract"].is_string());
+
+    let items = engine.read_items(
+        &reader,
+        &ReadItemsRequest::new([prop_id.as_str()]).include_quotes(true),
+    )?;
+    assert_eq!(items.items.len(), 1);
+    assert_eq!(items.items[0]["text"], "测试样例编号 SDK-701。");
+    assert_eq!(items.items[0]["quotes"].as_array().unwrap().len(), 1);
+
+    let map = engine.map(&reader, Some(4096))?;
+    assert!(!map.topic_index.is_empty());
+
+    let topic = engine.topic(&reader, &TopicQuery::new("事实资料"))?;
+    assert!(!topic.items.is_empty());
+
+    let fact = engine.fact(&reader, &FactQuery::new("sdk_code").include_quotes(true))?;
+    assert_eq!(fact.fact.unwrap()["text"], "测试样例编号 SDK-701。");
+    assert_eq!(fact.quotes.len(), 1);
+
+    let changes = engine.changes(&browser, None, Some(20))?;
+    assert!(!changes.items.is_empty());
+    assert!(!changes.next_cursor.is_empty());
+
+    Ok(())
+}
+
+#[test]
+fn loopback_rest_client_covers_all_typed_endpoints_and_keep_alive() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let engine = EmbeddedEngine::create(tmp.path().join("sdk-rest"))?;
+    let writer_tok = engine.pair("client-writer", &["capture"])?;
+    let reader_tok = engine.pair("client-reader", &["recall"])?;
+    let approver_tok = engine.pair("client-approver", &["confirm"])?;
+    let browse_tok = engine.pair("client-browser", &["browse"])?;
+
+    let ledger = engine.ledger().clone();
+    let entity_reply = Arc::new(json!({
+        "entities": [{
+            "id": "ent:0123456789abcdef01234567",
+            "canonical": "SDK-802",
+            "kind": "code",
+            "privacy": 0,
+            "aliases": [],
+            "mentions": [],
+            "edges": []
+        }],
+        "truncated": false
+    }));
+    let timeline_reply = Arc::new(json!({
+        "entities": [{"id": "ent:0123456789abcdef01234567", "canonical": "SDK-802", "kind": "code", "privacy": 0}],
+        "events": [],
+        "edges": [],
+        "truncated": false
+    }));
+    let e_rep = Arc::clone(&entity_reply);
+    let t_rep = Arc::clone(&timeline_reply);
+    let server = serve(engine.ledger(), 0, move |token, op, args| match op {
+        "capture" | "capture.turn" | "capture.receipt" | "stream.append" | "stream.read"
+        | "pin" | "evidence" => ledger.rpc(token, op, args),
+        "entity" => {
+            ledger.read(|db| evernook_storage::authorize(db, token, "recall"))?;
+            Ok((*e_rep).clone())
+        }
+        "entity_timeline" => {
+            ledger.read(|db| evernook_storage::authorize(db, token, "recall"))?;
+            Ok((*t_rep).clone())
+        }
+        "context" | "read_items" | "fact" | "read_fact" | "read_topic" | "memory_map"
+        | "browse" | "proposal.list" | "proposal.decide" => memory::rpc(&ledger, token, op, args),
+        _ => Err("unknown_operation".into()),
+    })?;
+
+    let writer = EverNookClient::new(server.port(), &writer_tok)?;
+    let reader = EverNookClient::new(server.port(), &reader_tok)?;
+    let approver = EverNookClient::new(server.port(), &approver_tok)?;
+    let browser = EverNookClient::new(server.port(), &browse_tok)?;
+
+    // Health + OpenAPI check.
+    let health = reader.health()?;
+    assert_eq!(health.status, "ok");
+    assert_eq!(health.entry, "client-reader");
+    assert_eq!(health.scopes, vec!["recall"]);
+
+    let spec: Value = reader.openapi()?;
+    assert_eq!(spec["openapi"], "3.1.0");
+    assert!(spec["paths"]["/v1/items"]["post"].is_object());
+    assert!(spec["paths"]["/v1/entities/{entity}"]["get"].is_object());
+    assert!(spec["paths"]["/v1/entities/{entity}/timeline"]["get"].is_object());
+
+    // Capture evidence & turn over REST.
+    let ev_text = "演示设备编号是 SDK-802。";
+    let ev = writer.capture_evidence(&EvidenceRequest::user("rs1", "e1", ev_text))?;
+    assert!(ev.saved);
+    let turn = writer.capture_turn(&TurnRequest::new(
+        "rs1",
+        "t1",
+        "记录 SDK-802。",
+        "已记下 SDK-802。",
+    ))?;
+    assert!(turn.created);
+
+    // Scope isolation: reader cannot write.
+    assert_eq!(
+        reader
+            .capture_evidence(&EvidenceRequest::user("rs1", "denied", "nope"))
+            .unwrap_err()
+            .0,
+        "permission_denied"
+    );
+
+    let fetched = reader.get_evidence(&ev.id)?;
+    assert_eq!(fetched.text, ev_text);
+
+    // Propose & confirm through typed SDK.
+    let prop_id = engine.ledger().write(|db| {
+        propose(
+            db,
+            &json!({
+                "kind": "fact",
+                "slot": "device_sdk_802",
+                "text": "演示设备编号是 SDK-802。",
+                "review_required": true,
+                "refs": [{"id": ev.id, "start": 0, "end": ev_text.chars().count(), "quote": ev_text}]
+            }),
+        )
+    })?;
+    let pending = approver.list_proposals()?;
+    assert_eq!(pending.len(), 1);
+
+    let mut approval_req = EvidenceRequest::user("rs1", "approve-802", "确认 SDK-802");
+    approval_req.proposal = Some(prop_id.clone());
+    approval_req.approve = Some(true);
+    let approval = writer.capture_evidence(&approval_req)?;
+    let decision = approver.decide_proposal(
+        &prop_id,
+        &ProposalDecisionRequest {
+            approval_id: approval.id,
+            accept: true,
+        },
+    )?;
+    assert!(decision.decided);
+
+    // Recall (index -> L2 items), map, topic, fact, entity, entity_timeline, changes.
+    let index = reader.recall(&RecallRequest::new("SDK-802").detail(DetailLevel::Index))?;
+    assert_eq!(index.memories.len(), 1);
+    let mem_id = index.memories[0]["id"].as_str().unwrap().to_owned();
+
+    let items = reader.read_items(&ReadItemsRequest::new([mem_id]).include_quotes(true))?;
+    assert_eq!(items.items.len(), 1);
+    assert_eq!(items.items[0]["text"], "演示设备编号是 SDK-802。");
+
+    let map = reader.map(Some(4096))?;
+    assert!(!map.topic_index.is_empty());
+
+    let topic = reader.topic(&TopicQuery::new("事实资料"))?;
+    assert!(!topic.items.is_empty());
+
+    let fact = reader.fact(&FactQuery::new("device_sdk_802").include_quotes(true))?;
+    assert_eq!(fact.fact.unwrap()["text"], "演示设备编号是 SDK-802。");
+
+    let ent = reader.entity(&EntityQuery::new("SDK-802"))?;
+    assert_eq!(ent.entities[0]["canonical"], "SDK-802");
+
+    let timeline =
+        reader.entity_timeline(&EntityTimelineQuery::new("ent:0123456789abcdef01234567"))?;
+    assert_eq!(timeline.entities[0]["id"], "ent:0123456789abcdef01234567");
+
+    let changes = browser.changes(None, Some(10))?;
+    assert!(!changes.items.is_empty());
+
+    Ok(())
+}

@@ -1335,6 +1335,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "evernook-sdk"
+version = "0.6.2"
+dependencies = [
+ "evernook-host",
+ "evernook-memory",
+ "evernook-storage",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "evernook-storage"
 version = "0.6.2"
 dependencies = [

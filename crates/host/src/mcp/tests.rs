@@ -97,6 +97,79 @@ fn stdio_lists_only_read_tools_without_querying_the_ledger() {
     assert_eq!(res[2]["error"]["code"], -32602);
 }
 
+#[test]
+fn stdio_without_matched_profiles_exposes_read_items_and_entity_read_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ledger = evernook_storage::Ledger::create(tmp.path().join("stdio-ext")).unwrap();
+    let token = ledger.pair("reader", &["recall"]).unwrap();
+    let server = crate::serve(&ledger, 0, |_, op, args| match op {
+        "read_items" => {
+            assert_eq!(args["egress"], true);
+            Ok(json!({"items": [{"id": args["ids"][0], "text": "合成条目"}], "truncated": false}))
+        }
+        "entity" => {
+            assert_eq!(args["egress"], true);
+            Ok(json!({"entities": [{"id": "ent:111111111111111111111111", "canonical": args["name"]}], "truncated": false}))
+        }
+        "entity_timeline" => {
+            assert_eq!(args["egress"], true);
+            Ok(json!({"entities": [], "events": [], "edges": [], "truncated": false}))
+        }
+        _ => Err("unknown_operation".into()),
+    })
+    .unwrap();
+    let client = Client::new(server.port(), &token).unwrap();
+    let mut input = Vec::new();
+    for msg in [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_items","arguments":{"ids":["m1"]}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"entity","arguments":{"name":"PRJ-402"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"entity","arguments":{"name":"PRJ-402","timeline":true}}}),
+    ] {
+        serde_json::to_writer(&mut input, &msg).unwrap();
+        input.push(b'\n');
+    }
+    let mut output = Vec::new();
+    serve_stdio(&client, false, false, input.as_slice(), &mut output).unwrap();
+    let replies: Vec<Value> = serde_json::Deserializer::from_slice(&output)
+        .into_iter::<Value>()
+        .map(|r| r.unwrap())
+        .collect();
+    let names: Vec<&str> = replies[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "recall",
+            "memory_map",
+            "read_topic",
+            "read_fact",
+            "read_items",
+            "entity"
+        ]
+    );
+    assert!(
+        replies[0]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["annotations"]["readOnlyHint"] == true)
+    );
+    assert_eq!(
+        replies[1]["result"]["structuredContent"]["items"][0]["id"],
+        "m1"
+    );
+    assert_eq!(
+        replies[2]["result"]["structuredContent"]["entities"][0]["canonical"],
+        "PRJ-402"
+    );
+    assert_eq!(replies[3]["result"]["isError"], false);
+}
+
 fn call(name: &str, arguments: Value) -> Value {
     json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}})
 }

@@ -101,6 +101,18 @@ paths:
                 matched_profiles:
                   type: boolean
                   default: false
+                detail:
+                  type: string
+                  enum: [index, summary, full]
+                  default: full
+                  description: Progressive disclosure level (L0 index cards, L1 clipped summary, or L2 full items).
+                as_of:
+                  type: [string, "null"]
+                  description: Optional RFC 3339 timestamp evaluating temporal fact validity as of this instant.
+                similarity_floor:
+                  type: [number, "null"]
+                  minimum: -1.0
+                  maximum: 1.0
       responses:
         "200":
           description: Memory recall packet
@@ -108,6 +120,62 @@ paths:
             application/json:
               schema:
                 type: object
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /v1/items:
+    post:
+      operationId: readItems
+      summary: Batch-fetch full visible memories (L2 drilldown) by ID
+      description: >
+        Dispatches to `read_items` (`egress=true` by default). Re-verifies visibility, privacy tier,
+        current-version status, and egress redaction for 1..=32 memory IDs on one read snapshot.
+        Requires `recall` scope.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ids]
+              properties:
+                ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 32
+                  items:
+                    type: string
+                include_quotes:
+                  type: boolean
+                  default: false
+                budget:
+                  type: integer
+                  minimum: 512
+                  maximum: 65536
+                  default: 16384
+                egress:
+                  type: boolean
+                  default: true
+                exclude_evidence:
+                  type: [string, "null"]
+      responses:
+        "200":
+          description: Batch of authorized memory items and optional verbatim quotes
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, truncated]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                  truncated:
+                    type: boolean
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -241,6 +309,137 @@ paths:
             application/json:
               schema:
                 type: object
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /v1/entities/{entity}:
+    get:
+      operationId: getEntity
+      summary: Look up an entity by canonical name, alias, or entity ID (`ent:<24 hex>`)
+      description: >
+        Dispatches to `entity` (`egress=true` by default). Returns currently visible entities,
+        verified aliases, active mentions, and bi-temporal relations within the caller's privacy
+        ceiling. Requires `recall` scope.
+      parameters:
+        - name: entity
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: kind
+          in: query
+          schema:
+            type: string
+        - name: budget
+          in: query
+          schema:
+            type: integer
+            minimum: 512
+            maximum: 65536
+            default: 8192
+        - name: egress
+          in: query
+          schema:
+            type: boolean
+            default: true
+        - name: exclude_evidence
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Entity card packet
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [entities, truncated]
+                properties:
+                  entities:
+                    type: array
+                    items:
+                      type: object
+                  truncated:
+                    type: boolean
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /v1/entities/{entity}/timeline:
+    get:
+      operationId: getEntityTimeline
+      summary: Read the bi-temporal event and relation timeline for an entity
+      description: >
+        Dispatches to `entity_timeline` (`egress=true` by default). Shows chronological events and
+        edge validity intervals across readable memories within the caller's privacy ceiling.
+        Requires `recall` scope.
+      parameters:
+        - name: entity
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: kind
+          in: query
+          schema:
+            type: string
+        - name: valid_at
+          in: query
+          schema:
+            type: string
+        - name: known_at
+          in: query
+          schema:
+            type: string
+        - name: include_historical
+          in: query
+          schema:
+            type: boolean
+            default: true
+        - name: budget
+          in: query
+          schema:
+            type: integer
+            minimum: 512
+            maximum: 65536
+            default: 8192
+        - name: egress
+          in: query
+          schema:
+            type: boolean
+            default: true
+        - name: exclude_evidence
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Entity timeline packet
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [entities, events, edges, truncated]
+                properties:
+                  entities:
+                    type: array
+                    items:
+                      type: object
+                  events:
+                    type: array
+                    items:
+                      type: object
+                  edges:
+                    type: array
+                    items:
+                      type: object
+                  truncated:
+                    type: boolean
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
