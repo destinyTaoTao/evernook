@@ -48,8 +48,27 @@ pub struct Extraction {
 /// Optional model-backed entity/relation extractor hook.
 /// Defaults to [`NoopEntityExtractor`] so deterministic extraction runs with
 /// zero model dependency; model providers can wire richer extraction later.
+///
+/// Privacy invariant: [`extract_with_privacy`] is called with each memory's
+/// `privacy` tier (`0` = Normal, `1` = Private; Secret never enters). The
+/// default implementation fails closed for `privacy != 0` so a privacy-blind
+/// extractor bound to a remote Normal route can never receive Private text.
 pub trait EntityExtractor {
     fn extract(&self, body: &str, kind: &str, slot: &str) -> Result<Extraction>;
+
+    fn extract_with_privacy(
+        &self,
+        body: &str,
+        kind: &str,
+        slot: &str,
+        privacy: i64,
+    ) -> Result<Extraction> {
+        if privacy == 0 {
+            self.extract(body, kind, slot)
+        } else {
+            Ok(Extraction::default())
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -158,17 +177,18 @@ fn index_record(db: &Connection, row: &Record, extractor: &dyn EntityExtractor) 
         return Ok(());
     }
 
-    // If a fact change or retraction supersedes a prior version, record
-    // bi-temporal `invalid_at` on the prior version's derived edges.
+    // If a fact change or retraction supersedes a prior version within the same
+    // privacy tier, record bi-temporal `invalid_at` on the prior version's derived
+    // edges. Never stamp a Private fact's timestamp onto a Normal edge.
     if row.kind == "fact"
         && matches!(row.action.as_str(), "change" | "retract" | "correct")
         && let Some(target) = &row.target
     {
         db.prepare_cached(
             "UPDATE entity_edges SET invalid_at=?1
-             WHERE memory=?2 AND (invalid_at IS NULL OR invalid_at>?1)",
+             WHERE memory=?2 AND privacy=?3 AND (invalid_at IS NULL OR invalid_at>?1)",
         )?
-        .execute((&row.valid, target))?;
+        .execute(params![&row.valid, target, row.privacy])?;
     }
 
     // Link structural relationships only when the record kind can participate.
@@ -226,7 +246,7 @@ fn index_record(db: &Connection, row: &Record, extractor: &dyn EntityExtractor) 
     }
 
     let det = extractor::extract_deterministic(&row.body);
-    let extra = extractor.extract(&row.body, &row.kind, &row.slot)?;
+    let extra = extractor.extract_with_privacy(&row.body, &row.kind, &row.slot, row.privacy)?;
     let extraction = merge_extractions(det, extra);
     if extraction.entities.is_empty() && extraction.edges.is_empty() {
         return Ok(());
@@ -485,10 +505,43 @@ fn flush_links(
     Ok(())
 }
 
+fn load_rebuild_rows(db: &Connection) -> Result<Vec<RebuildRow>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT id,kind,slot,body,action,privacy,valid,known,decided,expires,target
+         FROM memories
+         WHERE state='active' AND privacy IN (0, 1)
+         ORDER BY seq ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(RebuildRow {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                slot: r.get(2)?,
+                body: r.get(3)?,
+                action: r.get(4)?,
+                privacy: r.get(5)?,
+                valid: r.get(6)?,
+                known: r.get(7)?,
+                decided: r.get(8)?,
+                expires: r.get(9)?,
+                target: r.get(10)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 /// Deterministically clear and rebuild all entity/association tables from
 /// authoritative `memories` rows (`privacy IN (0, 1)`) in a single write
 /// transaction with batched SQL statements and cached entity IDs.
-pub(crate) fn rebuild_graph_in(db: &Connection, extractor: &dyn EntityExtractor) -> Result<Value> {
+/// Precomputed extractions (from running an external `EntityExtractor` outside
+/// the SQLite write lock) are keyed by `(memory_id, body)` so concurrently
+/// purged or edited memories are never resurrected or mismatched.
+pub(crate) fn rebuild_graph_commit(
+    db: &Connection,
+    mut precomputed: HashMap<String, (String, Extraction)>,
+) -> Result<Value> {
     db.execute_batch(
         "DELETE FROM memory_links;
          DELETE FROM entity_edges;
@@ -543,30 +596,7 @@ pub(crate) fn rebuild_graph_in(db: &Connection, extractor: &dyn EntityExtractor)
            AND p.privacy = d.privacy AND dm.derived <> dm.parent;",
     )?;
 
-    let records: Vec<RebuildRow> = {
-        let mut stmt = db.prepare_cached(
-            "SELECT id,kind,slot,body,action,privacy,valid,known,decided,expires,target
-             FROM memories
-             WHERE state='active' AND privacy IN (0, 1)
-             ORDER BY seq ASC",
-        )?;
-        stmt.query_map([], |r| {
-            Ok(RebuildRow {
-                id: r.get(0)?,
-                kind: r.get(1)?,
-                slot: r.get(2)?,
-                body: r.get(3)?,
-                action: r.get(4)?,
-                privacy: r.get(5)?,
-                valid: r.get(6)?,
-                known: r.get(7)?,
-                decided: r.get(8)?,
-                expires: r.get(9)?,
-                target: r.get(10)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-    };
+    let records = load_rebuild_rows(db)?;
 
     let mention_batch_sql = multi_row_insert_sql(
         "entity_mentions",
@@ -585,7 +615,7 @@ pub(crate) fn rebuild_graph_in(db: &Connection, extractor: &dyn EntityExtractor)
     let mut recent_by_entity: HashMap<String, EntityPeerRing> = HashMap::new();
     let mut pending_mentions: Vec<(String, String, i64, i64)> = Vec::with_capacity(BATCH_CHUNK * 2);
     let mut pending_links: Vec<(String, String, f64, String)> = Vec::with_capacity(BATCH_CHUNK * 4);
-    let mut pending_invalidations: Vec<(String, String)> = Vec::new();
+    let mut pending_invalidations: Vec<(String, String, i64)> = Vec::new();
     let mut distinct_entities: Vec<(String, String)> = Vec::new();
     let mut seen_ent_ids: HashSet<String> = HashSet::new();
 
@@ -606,15 +636,16 @@ pub(crate) fn rebuild_graph_in(db: &Connection, extractor: &dyn EntityExtractor)
                 && matches!(row.action.as_str(), "change" | "retract" | "correct")
                 && let Some(target) = &row.target
             {
-                pending_invalidations.push((row.valid.clone(), target.clone()));
+                pending_invalidations.push((row.valid.clone(), target.clone(), row.privacy));
             }
             if row.body.is_empty() || matches!(row.action.as_str(), "retract" | "dispute" | "close")
             {
                 continue;
             }
-            let det = extractor::extract_deterministic(&row.body);
-            let extra = extractor.extract(&row.body, &row.kind, &row.slot)?;
-            let extraction = merge_extractions(det, extra);
+            let extraction = match precomputed.remove(&row.id) {
+                Some((snap_body, ext)) if snap_body == row.body => ext,
+                _ => extractor::extract_deterministic(&row.body),
+            };
             if extraction.entities.is_empty() && extraction.edges.is_empty() {
                 continue;
             }
@@ -758,10 +789,10 @@ pub(crate) fn rebuild_graph_in(db: &Connection, extractor: &dyn EntityExtractor)
     if !pending_invalidations.is_empty() {
         let mut invalidate_edge = db.prepare_cached(
             "UPDATE entity_edges SET invalid_at=?1
-             WHERE memory=?2 AND (invalid_at IS NULL OR invalid_at>?1)",
+             WHERE memory=?2 AND privacy=?3 AND (invalid_at IS NULL OR invalid_at>?1)",
         )?;
-        for (valid, target) in pending_invalidations {
-            invalidate_edge.execute(params![valid, target])?;
+        for (valid, target, privacy) in pending_invalidations {
+            invalidate_edge.execute(params![valid, target, privacy])?;
         }
     }
 
@@ -785,10 +816,25 @@ pub(crate) fn rebuild_graph_in(db: &Connection, extractor: &dyn EntityExtractor)
 
 /// Rebuild the derived entity & association graph using the default deterministic extractor.
 pub fn rebuild_graph(ledger: &Ledger) -> Result<Value> {
-    rebuild_graph_with(ledger, &NoopEntityExtractor)
+    ledger.write(|db| rebuild_graph_commit(db, HashMap::new()))
 }
 
 /// Rebuild the derived entity & association graph with a custom [`EntityExtractor`] hook.
+/// Runs all [`EntityExtractor::extract_with_privacy`] calls outside the SQLite
+/// write transaction, then re-reads active memories inside one write transaction
+/// so concurrently purged memories are never resurrected.
 pub fn rebuild_graph_with(ledger: &Ledger, extractor: &dyn EntityExtractor) -> Result<Value> {
-    ledger.write(|db| rebuild_graph_in(db, extractor))
+    let snapshot = ledger.read(load_rebuild_rows)?;
+    let mut precomputed: HashMap<String, (String, Extraction)> =
+        HashMap::with_capacity(snapshot.len());
+    for row in snapshot {
+        if row.body.is_empty() || matches!(row.action.as_str(), "retract" | "dispute" | "close") {
+            continue;
+        }
+        let det = extractor::extract_deterministic(&row.body);
+        let extra = extractor.extract_with_privacy(&row.body, &row.kind, &row.slot, row.privacy)?;
+        let merged = merge_extractions(det, extra);
+        precomputed.insert(row.id, (row.body, merged));
+    }
+    ledger.write(|db| rebuild_graph_commit(db, precomputed))
 }

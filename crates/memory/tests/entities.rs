@@ -629,3 +629,566 @@ fn catalog_entities_and_entity_detail_support_observer_pagination_privacy_and_wi
     .unwrap_err();
     assert_eq!(err.0, "item_unavailable");
 }
+
+#[test]
+fn hidden_retracted_and_excluded_aliases_cannot_act_as_lookup_oracles() {
+    struct AliasOracleExtractor;
+    impl EntityExtractor for AliasOracleExtractor {
+        fn extract(&self, body: &str, _kind: &str, _slot: &str) -> Result<Extraction> {
+            let Some(pos) = body.find("星海计划") else {
+                return Ok(Extraction::default());
+            };
+            let start = body[..pos].chars().count();
+            let aliases = if body.contains("绝版代号") {
+                vec!["ghost-alias".to_owned()]
+            } else {
+                Vec::new()
+            };
+            Ok(Extraction {
+                entities: vec![ExtractedEntity {
+                    canonical: "星海计划".to_owned(),
+                    surface: "星海计划".to_owned(),
+                    kind: "project".to_owned(),
+                    start,
+                    end: start + 4,
+                    aliases,
+                }],
+                edges: Vec::new(),
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Ledger::create(dir.path().join("book")).unwrap();
+    let reader = ledger.pair("reader", &["recall"]).unwrap();
+
+    let add_fact = |slot: &str, text: &str, extra: Value| -> (String, String) {
+        let (ev, mem) = ledger
+            .write(|db| {
+                let (ev, _) = capture_local(
+                    db,
+                    "@notes",
+                    &json!({"session": "oracle", "source": id(), "role": "user", "text": text}),
+                )?;
+                let mut draft = json!({
+                    "kind": "fact",
+                    "slot": slot,
+                    "text": text,
+                    "refs": [{"id": ev, "start": 0, "end": text.chars().count(), "quote": text}],
+                });
+                draft
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                let mem = propose(db, &draft)?;
+                Ok((ev, mem))
+            })
+            .unwrap();
+        owner(&ledger, "owner_decide", &json!({"id": mem, "accept": true})).unwrap();
+        (ev, mem)
+    };
+
+    let (ev_alias, m_alias) = add_fact("proj.alias", "星海计划曾使用绝版代号记录。", json!({}));
+    let (_ev_live, m_live) = add_fact("proj.live", "星海计划目前在主航道推进。", json!({}));
+    rebuild_graph_with(&ledger, &AliasOracleExtractor).unwrap();
+
+    // Baseline: while m_alias is active and visible, ghost-alias resolves 星海计划 across all surfaces.
+    assert_eq!(
+        entity(&ledger, &reader, &json!({"name": "ghost-alias"})).unwrap()["entities"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        evernook_memory::dashboard(
+            &ledger,
+            "query",
+            &json!({"resource": "entities", "search": "ghost-alias"}),
+            false
+        )
+        .unwrap()["total"],
+        1
+    );
+    let ctx_before = rpc(
+        &ledger,
+        &reader,
+        "context",
+        &json!({"query": "ghost-alias", "budget": 8192}),
+    )
+    .unwrap();
+    assert!(ctx_before.to_string().contains(&m_live));
+
+    // 1. exclude_evidence = ev_alias must suppress the alias oracle while canonical lookup still works.
+    assert_eq!(
+        entity(
+            &ledger,
+            &reader,
+            &json!({"name": "ghost-alias", "exclude_evidence": ev_alias})
+        )
+        .unwrap()["entities"],
+        json!([])
+    );
+    assert_eq!(
+        entity_timeline(
+            &ledger,
+            &reader,
+            &json!({"name": "ghost-alias", "exclude_evidence": ev_alias})
+        )
+        .unwrap()["entities"],
+        json!([])
+    );
+    let ctx_excl = rpc(
+        &ledger,
+        &reader,
+        "context",
+        &json!({"query": "ghost-alias", "exclude_evidence": ev_alias, "budget": 8192}),
+    )
+    .unwrap();
+    assert!(!ctx_excl.to_string().contains(&m_live));
+    assert_eq!(
+        entity(
+            &ledger,
+            &reader,
+            &json!({"name": "星海计划", "exclude_evidence": ev_alias})
+        )
+        .unwrap()["entities"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 2. Retracting m_alias closes the alias oracle for current reads & catalog & recall.
+    add_fact(
+        "proj.alias",
+        "撤回该代号记录。",
+        json!({"action": "retract", "target": m_alias}),
+    );
+    assert_eq!(
+        entity(&ledger, &reader, &json!({"name": "ghost-alias"})).unwrap()["entities"],
+        json!([])
+    );
+    assert_eq!(
+        entity_timeline(
+            &ledger,
+            &reader,
+            &json!({"name": "ghost-alias", "include_historical": false})
+        )
+        .unwrap()["entities"],
+        json!([])
+    );
+    assert_eq!(
+        evernook_memory::dashboard(
+            &ledger,
+            "query",
+            &json!({"resource": "entities", "search": "ghost-alias"}),
+            false
+        )
+        .unwrap()["total"],
+        0
+    );
+    let ctx_retract = rpc(
+        &ledger,
+        &reader,
+        "context",
+        &json!({"query": "ghost-alias", "budget": 8192}),
+    )
+    .unwrap();
+    assert!(!ctx_retract.to_string().contains(&m_live));
+
+    // 3. Hiding ev_alias closes the alias oracle even for historical entity_timeline.
+    ledger.hide(&ev_alias, false).unwrap();
+    assert_eq!(
+        entity_timeline(
+            &ledger,
+            &reader,
+            &json!({"name": "ghost-alias", "include_historical": true})
+        )
+        .unwrap()["entities"],
+        json!([])
+    );
+    // Canonical lookup still finds the visible sibling memory m_live.
+    let live_ent = entity(&ledger, &reader, &json!({"name": "星海计划"})).unwrap();
+    assert_eq!(live_ent["entities"].as_array().unwrap().len(), 1);
+    assert!(live_ent.to_string().contains(&m_live));
+}
+
+#[test]
+fn private_fact_change_targeting_normal_fact_never_leaks_private_invalid_at_timestamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Ledger::create(dir.path().join("book")).unwrap();
+    let normal_reader = ledger.pair("normal", &["recall"]).unwrap();
+
+    let add = |privacy: i64, text: &str, extra: Value| -> String {
+        let mem = ledger
+            .write(|db| {
+                let (ev, _) = capture_local(
+                    db,
+                    "@notes",
+                    &json!({"session": "priv-inv", "source": id(), "role": "user", "text": text, "privacy": privacy}),
+                )?;
+                let mut draft = json!({
+                    "kind": "fact",
+                    "slot": "museum.ticket",
+                    "text": text,
+                    "privacy": privacy,
+                    "refs": [{"id": ev, "start": 0, "end": text.chars().count(), "quote": text}],
+                });
+                draft
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                propose(db, &draft)
+            })
+            .unwrap();
+        owner(&ledger, "owner_decide", &json!({"id": mem, "accept": true})).unwrap();
+        mem
+    };
+
+    let m_normal = add(
+        0,
+        "星桥展馆的门票编号是 AB-101。",
+        json!({"valid_at": "2026-01-01T00:00:00Z"}),
+    );
+    let priv_ts = "2026-04-07T13:24:56Z";
+    let _m_private_change = add(
+        1,
+        "星桥展馆的门票编号改为 PRIV-999。",
+        json!({"action": "change", "target": m_normal, "valid_at": priv_ts}),
+    );
+
+    let verify_no_leak = || {
+        // Normal `entity` sees empty because the slot was superseded.
+        assert_eq!(
+            entity(&ledger, &normal_reader, &json!({"name": "星桥展馆"})).unwrap()["entities"],
+            json!([])
+        );
+        // Normal `entity_timeline` sees historical edge with current=false and invalid_at=null.
+        let tl = entity_timeline(&ledger, &normal_reader, &json!({"name": "星桥展馆"})).unwrap();
+        let tl_str = tl.to_string();
+        assert!(
+            !tl_str.contains("2026-04-07"),
+            "leaked Private valid_at into Normal entity_timeline: {tl}"
+        );
+        assert!(!tl_str.contains("PRIV-999"));
+        let edges = tl["edges"].as_array().unwrap();
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0]["current"], false);
+        assert!(edges[0]["invalid_at"].is_null(), "edge: {}", edges[0]);
+
+        // Normal `catalog_entity_detail` also sees current=false and invalid_at=null.
+        let eid = tl["entities"][0]["id"].as_str().unwrap();
+        let detail = evernook_memory::dashboard(
+            &ledger,
+            "query",
+            &json!({"resource": "entity_detail", "id": eid}),
+            false,
+        )
+        .unwrap();
+        let detail_str = detail.to_string();
+        assert!(
+            !detail_str.contains("2026-04-07"),
+            "leaked Private valid_at into Normal entity_detail: {detail}"
+        );
+        assert_eq!(detail["edges"][0]["current"], false);
+        assert!(detail["edges"][0]["invalid_at"].is_null());
+        assert!(detail["timeline"][0]["invalid_at"].is_null());
+    };
+
+    verify_no_leak();
+    rebuild_graph(&ledger).unwrap();
+    verify_no_leak();
+}
+
+#[test]
+fn entity_and_timeline_enforce_fail_closed_egress_redaction_and_omit_unmatched_siblings() {
+    struct EgressEdgeExtractor;
+    impl EntityExtractor for EgressEdgeExtractor {
+        fn extract(&self, body: &str, _kind: &str, _slot: &str) -> Result<Extraction> {
+            if body.contains("SafeNode") {
+                let start = body.find("SafeNode").unwrap();
+                return Ok(Extraction {
+                    entities: vec![ExtractedEntity {
+                        canonical: "safenode".to_owned(),
+                        surface: "SafeNode".to_owned(),
+                        kind: "service".to_owned(),
+                        start,
+                        end: start + 8,
+                        aliases: Vec::new(),
+                    }],
+                    edges: vec![
+                        ExtractedEdge {
+                            src_canonical: "safenode".to_owned(),
+                            src_kind: "service".to_owned(),
+                            predicate: "contact alice@example.org".to_owned(),
+                            dst_canonical: "peerbox".to_owned(),
+                            dst_kind: "service".to_owned(),
+                        },
+                        ExtractedEdge {
+                            src_canonical: "safenode".to_owned(),
+                            src_kind: "service".to_owned(),
+                            predicate: "token sk-ant-api03-1234567890abcdef1234567890abcdef"
+                                .to_owned(),
+                            dst_canonical: "peerbox".to_owned(),
+                            dst_kind: "service".to_owned(),
+                        },
+                        ExtractedEdge {
+                            src_canonical: "safenode".to_owned(),
+                            src_kind: "service".to_owned(),
+                            predicate: "links".to_owned(),
+                            dst_canonical: "sk-ant-api03-1234567890abcdef1234567890abcdef"
+                                .to_owned(),
+                            dst_kind: "service".to_owned(),
+                        },
+                    ],
+                });
+            }
+            if body.contains("DupVisible") {
+                let start = body.find("DupVisible").unwrap();
+                return Ok(Extraction {
+                    entities: vec![ExtractedEntity {
+                        canonical: "dupnode".to_owned(),
+                        surface: "DupVisible".to_owned(),
+                        kind: "kind_a".to_owned(),
+                        start,
+                        end: start + 10,
+                        aliases: Vec::new(),
+                    }],
+                    edges: Vec::new(),
+                });
+            }
+            if body.contains("DupHidden") {
+                let start = body.find("DupHidden").unwrap();
+                return Ok(Extraction {
+                    entities: vec![ExtractedEntity {
+                        canonical: "dupnode".to_owned(),
+                        surface: "DupHidden".to_owned(),
+                        kind: "kind_b".to_owned(),
+                        start,
+                        end: start + 9,
+                        aliases: Vec::new(),
+                    }],
+                    edges: Vec::new(),
+                });
+            }
+            if body.contains("CredAnchor") {
+                let start = body.find("CredAnchor").unwrap();
+                return Ok(Extraction {
+                    entities: vec![ExtractedEntity {
+                        canonical: "credanchor".to_owned(),
+                        surface: "CredAnchor".to_owned(),
+                        kind: "service".to_owned(),
+                        start,
+                        end: start + 10,
+                        aliases: vec!["cred-alias".to_owned()],
+                    }],
+                    edges: vec![ExtractedEdge {
+                        src_canonical: "credanchor".to_owned(),
+                        src_kind: "service".to_owned(),
+                        predicate: "depends_on".to_owned(),
+                        dst_canonical: "peerbox".to_owned(),
+                        dst_kind: "service".to_owned(),
+                    }],
+                });
+            }
+            Ok(Extraction::default())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Ledger::create(dir.path().join("book")).unwrap();
+    let reader = ledger.pair("reader", &["recall"]).unwrap();
+
+    let add_ep = |slot: &str, text: &str| -> (String, String) {
+        let (ev, mem) = ledger
+            .write(|db| {
+                let (ev, _) = capture_local(
+                    db,
+                    "@notes",
+                    &json!({"session": "egress-ent", "source": id(), "role": "user", "text": text}),
+                )?;
+                let mem = propose(
+                    db,
+                    &json!({
+                        "kind": "episode",
+                        "slot": slot,
+                        "text": text,
+                        "materialize": true,
+                        "refs": [{"id": ev, "start": 0, "end": text.chars().count(), "quote": text}],
+                    }),
+                )?;
+                Ok((ev, mem))
+            })
+            .unwrap();
+        (ev, mem)
+    };
+
+    add_ep("safe.1", "SafeNode routes health traffic.");
+    add_ep("dup.vis", "DupVisible stays active.");
+    let (ev_dup_hidden, _) = add_ep("dup.hid", "DupHidden will be withdrawn.");
+    let (_ev_cred, m_cred) = add_ep("cred.1", "CredAnchor notes placeholder.");
+
+    rebuild_graph_with(&ledger, &EgressEdgeExtractor).unwrap();
+    ledger.hide(&ev_dup_hidden, false).unwrap();
+
+    // Inject a credential-bearing memory body directly to verify fail-closed egress drops
+    // mentions, edges, aliases, and cards derived from egress-blocked memories.
+    ledger
+        .write(|db| {
+            db.execute(
+                "UPDATE memories SET body=?1 WHERE id=?2",
+                (
+                    "CredAnchor secret sk-ant-api03-1234567890abcdef1234567890abcdef",
+                    &m_cred,
+                ),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // 1. `entity` & `entity_timeline` redact email predicates and fail-close credential edges.
+    let ent = entity(
+        &ledger,
+        &reader,
+        &json!({"name": "safenode", "kind": "service", "egress": true}),
+    )
+    .unwrap();
+    assert_eq!(ent["truncated"], true);
+    let edges = ent["entities"][0]["edges"].as_array().unwrap();
+    assert_eq!(
+        edges.len(),
+        1,
+        "credential edges must be dropped: {edges:?}"
+    );
+    assert_eq!(edges[0]["predicate"], "contact [redacted]");
+    assert!(!ent.to_string().contains("alice@example.org"));
+    assert!(!ent.to_string().contains("sk-ant-api03"));
+
+    let tl = entity_timeline(
+        &ledger,
+        &reader,
+        &json!({"name": "safenode", "kind": "service", "egress": true}),
+    )
+    .unwrap();
+    assert_eq!(tl["truncated"], true);
+    let tl_edges = tl["edges"].as_array().unwrap();
+    assert_eq!(
+        tl_edges.len(),
+        1,
+        "credential edges must be dropped in timeline: {tl_edges:?}"
+    );
+    assert_eq!(tl_edges[0]["predicate"], "contact [redacted]");
+    assert!(!tl.to_string().contains("alice@example.org"));
+    assert!(!tl.to_string().contains("sk-ant-api03"));
+
+    // 2. Egress-blocked memory cannot back surviving entity cards, edges, or aliases.
+    let cred_ent = entity(
+        &ledger,
+        &reader,
+        &json!({"name": "credanchor", "egress": true}),
+    )
+    .unwrap();
+    assert_eq!(cred_ent["truncated"], true);
+    assert_eq!(cred_ent["entities"], json!([]));
+
+    let cred_tl = entity_timeline(
+        &ledger,
+        &reader,
+        &json!({"name": "credanchor", "egress": true}),
+    )
+    .unwrap();
+    assert_eq!(cred_tl["truncated"], true);
+    assert_eq!(cred_tl["entities"], json!([]));
+    assert_eq!(cred_tl["events"], json!([]));
+    assert_eq!(cred_tl["edges"], json!([]));
+
+    // 3. `entity_timeline` omits hidden/unmatched sibling entities sharing the same canonical name.
+    let dup_tl = entity_timeline(&ledger, &reader, &json!({"name": "dupnode"})).unwrap();
+    let dup_entities = dup_tl["entities"].as_array().unwrap();
+    assert_eq!(dup_entities.len(), 1, "leaked hidden sibling: {dup_tl}");
+    assert_eq!(dup_entities[0]["kind"], "kind_a");
+}
+
+#[test]
+fn rebuild_graph_with_fails_closed_for_private_rows_and_runs_extractor_outside_write_lock() {
+    use std::sync::Mutex;
+
+    struct PrivacyObservingExtractor<'a> {
+        seen_bodies: Mutex<Vec<String>>,
+        ledger: &'a Ledger,
+        purge_ev: String,
+    }
+    impl EntityExtractor for PrivacyObservingExtractor<'_> {
+        fn extract(&self, body: &str, _kind: &str, _slot: &str) -> Result<Extraction> {
+            self.seen_bodies.lock().unwrap().push(body.to_owned());
+            // Concurrent purge inside extractor proves SQLite write lock is NOT held
+            // during external extraction, and the purged row must not be resurrected.
+            if body.contains("PurgeDuringExtract") {
+                self.ledger.hide(&self.purge_ev, true)?;
+            }
+            Ok(Extraction::default())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Ledger::create(dir.path().join("book")).unwrap();
+
+    let add_ep = |slot: &str, text: &str, privacy: i64| -> (String, String) {
+        ledger
+            .write(|db| {
+                let (ev, _) = capture_local(
+                    db,
+                    "@notes",
+                    &json!({"session": "priv-ext", "source": id(), "role": "user", "text": text, "privacy": privacy}),
+                )?;
+                let mem = propose(
+                    db,
+                    &json!({
+                        "kind": "episode",
+                        "slot": slot,
+                        "text": text,
+                        "privacy": privacy,
+                        "materialize": true,
+                        "refs": [{"id": ev, "start": 0, "end": text.chars().count(), "quote": text}],
+                    }),
+                )?;
+                Ok((ev, mem))
+            })
+            .unwrap()
+    };
+
+    add_ep("pub.1", "NormalSafeItem tracked cleanly.", 0);
+    let (purge_ev, purge_mem) = add_ep("pub.purge", "PurgeDuringExtract transient item.", 0);
+    add_ep(
+        "priv.1",
+        "PrivateOnlyBody must never hit default extractor.",
+        1,
+    );
+
+    let ext = PrivacyObservingExtractor {
+        seen_bodies: Mutex::new(Vec::new()),
+        ledger: &ledger,
+        purge_ev,
+    };
+    rebuild_graph_with(&ledger, &ext).unwrap();
+
+    let seen = ext.seen_bodies.lock().unwrap();
+    assert!(seen.iter().any(|b| b.contains("NormalSafeItem")));
+    assert!(
+        !seen.iter().any(|b| b.contains("PrivateOnlyBody")),
+        "default EntityExtractor::extract_with_privacy leaked Private row: {seen:?}"
+    );
+
+    // The memory purged during Phase 2 extraction must NOT exist in entity_mentions after commit.
+    let leftover: i64 = ledger
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM entity_mentions WHERE memory=?1",
+                [&purge_mem],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(leftover, 0);
+}

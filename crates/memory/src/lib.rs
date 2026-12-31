@@ -75,7 +75,7 @@ pub use pipeline::{
 pub use recall::{context, context_scored, context_with_reranker, validate_context};
 pub use views::export_if_changed;
 
-pub use projection::{current_kind, history_candidates, projection};
+pub use projection::{current_kind, history_candidates, invalidate_read_cache, projection};
 pub use proposal::propose;
 pub use visibility::{current, effective_facts_sql, fact_at, fact_heads, readable};
 

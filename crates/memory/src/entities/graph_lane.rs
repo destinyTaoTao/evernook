@@ -52,25 +52,69 @@ fn verify_current(
     Ok(resolved)
 }
 
-fn find_seed_entities(scope: &Scope<'_>, terms: &[String]) -> Result<Vec<String>> {
+fn find_seed_entities(
+    scope: &Scope<'_>,
+    terms: &[String],
+    checked: &mut HashMap<String, Option<Record>>,
+) -> Result<Vec<String>> {
     if terms.is_empty() {
         return Ok(Vec::new());
     }
     let encoded = serde_json::to_string(terms)?;
-    let mut stmt = scope.db.prepare_cached(
-        "WITH q AS (SELECT value FROM json_each(?1))
-         SELECT DISTINCT e.id FROM entities e
-         WHERE e.privacy <= ?2 AND (
-             e.canonical IN (SELECT value FROM q)
-             OR EXISTS (SELECT 1 FROM entity_aliases a WHERE a.entity = e.id AND a.alias IN (SELECT value FROM q))
-         )
-         LIMIT ?3",
-    )?;
-    let rows = stmt.query_map(
-        params![encoded, scope.ceiling, MAX_SEED_ENTITIES as i64],
-        |r| r.get::<_, String>(0),
-    )?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    let mut seeds = Vec::new();
+    let mut seen = HashSet::new();
+
+    // 1. Canonical entity matches within the caller's privacy ceiling.
+    {
+        let mut stmt = scope.db.prepare_cached(
+            "WITH q AS (SELECT value FROM json_each(?1))
+             SELECT e.id FROM entities e
+             WHERE e.privacy <= ?2 AND e.canonical IN (SELECT value FROM q)
+             ORDER BY e.privacy ASC, e.id ASC
+             LIMIT ?3",
+        )?;
+        for row in stmt.query_map(
+            params![&encoded, scope.ceiling, MAX_SEED_ENTITIES as i64],
+            |r| r.get::<_, String>(0),
+        )? {
+            let eid = row?;
+            if seen.insert(eid.clone()) {
+                seeds.push(eid);
+            }
+        }
+    }
+
+    // 2. Alias matches: only admit an entity via an alias if at least one
+    // backing memory for that alias is currently visible in `scope`.
+    if seeds.len() < MAX_SEED_ENTITIES {
+        let alias_rows: Vec<(String, String)> = {
+            let mut stmt = scope.db.prepare_cached(
+                "WITH q AS (SELECT value FROM json_each(?1))
+                 SELECT a.entity, a.memory FROM entity_aliases a
+                 JOIN entities e ON e.id = a.entity
+                 WHERE e.privacy <= ?2 AND a.alias IN (SELECT value FROM q)
+                 ORDER BY e.privacy ASC, a.entity ASC
+                 LIMIT 64",
+            )?;
+            stmt.query_map(params![&encoded, scope.ceiling], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (eid, mem_id) in alias_rows {
+            if seeds.len() >= MAX_SEED_ENTITIES {
+                break;
+            }
+            if seen.contains(&eid) {
+                continue;
+            }
+            if verify_current(scope, &mem_id, checked)?.is_some() && seen.insert(eid.clone()) {
+                seeds.push(eid);
+            }
+        }
+    }
+
+    Ok(seeds)
 }
 
 fn fetch_entity_mentions(
@@ -201,12 +245,12 @@ impl Retriever for GraphRetriever {
         if terms.is_empty() {
             return Ok(LaneOutput::Graph(Vec::new()));
         }
-        let seed_entities = find_seed_entities(ctx.scope, &terms)?;
+        let mut checked: HashMap<String, Option<Record>> = HashMap::new();
+        let seed_entities = find_seed_entities(ctx.scope, &terms, &mut checked)?;
         if seed_entities.is_empty() {
             return Ok(LaneOutput::Graph(Vec::new()));
         }
 
-        let mut checked: HashMap<String, Option<Record>> = HashMap::new();
         let mut verified_records: HashMap<String, Record> = HashMap::new();
         let mut seed_weights: HashMap<String, f64> = HashMap::new();
 
