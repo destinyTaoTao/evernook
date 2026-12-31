@@ -103,8 +103,7 @@ function setupModels() {
   }
 
   function fillRoute(prefix, data, fallbackMode) {
-    const modeEl = $(prefix + "-mode");
-    if (modeEl) modeEl.value = data?.mode || fallbackMode;
+    if (fallbackMode !== null) $(prefix + "-mode").value = data?.mode || fallbackMode;
     $(prefix + "-protocol").value = data?.protocol || "openai";
     const t = data?.timeout ?? data?.timeout_secs;
     $(prefix + "-timeout").value = t != null ? String(t) : "";
@@ -125,7 +124,7 @@ function setupModels() {
     dream.checked = Boolean(config.dream);
     at.value = config.at;
     localEnabled.checked = Boolean(config.local);
-    fillRoute("model-local", config.local, "local");
+    fillRoute("model-local", config.local, null);
     const routes = config.routes || {};
     fillRoute("route-micro", routes.micro, "");
     fillRoute("route-dream", routes.dream, "");

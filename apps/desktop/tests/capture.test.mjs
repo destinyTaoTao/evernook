@@ -14,7 +14,7 @@ function element() {
     children:[], classList:{toggle(){}}, style:{}, dataset:{}, value:"", checked:false,
     append(...args) { this.children.push(...args); },
     querySelector() { return this.children[0]; },
-    replaceChildren(){}, setAttribute(){}, removeAttribute(){}, addEventListener(){},
+    replaceChildren(...args) { this.children = [...args]; }, setAttribute(){}, removeAttribute(){}, addEventListener(){},
     focus(){}, scrollIntoView(){}, click() { if (!this.disabled) return this.onclick(); }
   };
 }
@@ -52,6 +52,7 @@ async function owner(mode = "off", view = null, onReady = null) {
     switch (action.op) {
       case "release": return {released:false};
       case "start": return {root:"synthetic", port:1, version:"test"};
+      case "hosts": return {hosts:[]};
       case "profiles": return {profiles:[{entry:"dsh", host:"dsh", recall:"ok",
         writer:mock.mode === "off" ? "off" : "ok", capture:mock.mode, pending:0, ready:0, activity:mock.activity}]};
       case "connect": mock.mode = action.capture; return {files:["dsh.json"]};
