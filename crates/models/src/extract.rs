@@ -11,11 +11,8 @@
 //!   and edge supporting quote is verified verbatim against the original `body`;
 //!   hallucinated or ungrounded items are discarded.
 //!
-//! Safety boundary: `ModelEntityExtractor` intentionally does **not** implement
-//! the privacy-blind `evernook_memory::EntityExtractor` trait. Callers must
-//! pass each memory's explicit `privacy` tier (`Models::extract_entities` or
-//! `ModelEntityExtractor::extract_for`) and perform model HTTP I/O strictly
-//! outside any SQLite `ledger.write` transaction.
+//! Graph rebuilds supply the privacy tier and a source check for every send.
+//! The CLI opts into loopback-only Normal extraction explicitly.
 use crate::{
     Models,
     provider::Chat,
@@ -71,13 +68,12 @@ If there are no clear entities or relations, return {\"entities\":[],\"edges\":[
 /// Privacy-routed, verbatim-validated model entity extractor for background
 /// and dream consolidation paths.
 ///
-/// Intentionally does not implement `evernook_memory::EntityExtractor` because
-/// that trait does not carry per-row `privacy` and `rebuild_graph_with` runs
-/// across mixed tiers inside a SQLite write lock.
+/// Graph calls receive a per-row privacy tier and run outside SQLite transactions.
 #[derive(Clone)]
 pub struct ModelEntityExtractor {
     router: Arc<Router>,
     privacy: i64,
+    local_only: bool,
 }
 
 impl Models {
@@ -89,7 +85,19 @@ impl Models {
         Ok(ModelEntityExtractor {
             router: self.state()?.router.clone(),
             privacy,
+            local_only: privacy != 0,
         })
+    }
+
+    /// Enrich Normal rows with an explicitly configured loopback provider.
+    /// Private rows keep deterministic indexing even if local chat is available.
+    pub fn rebuild_graph_local(&self) -> Result<Value> {
+        let mut extractor = self.entity_extractor(0)?;
+        extractor.local_only = true;
+        if !extractor.is_enabled() {
+            return Err("local_model_unavailable".into());
+        }
+        evernook_memory::rebuild_graph_with(&self.ledger, &extractor)
     }
 
     /// Per-row privacy-routed model entity extraction outside any DB write
@@ -105,6 +113,40 @@ impl Models {
     ) -> Result<Extraction> {
         self.entity_extractor(privacy)?
             .extract_for(privacy, body, kind, slot)
+    }
+}
+
+impl evernook_memory::EntityExtractor for ModelEntityExtractor {
+    fn extract(&self, _body: &str, _kind: &str, _slot: &str) -> Result<Extraction> {
+        // The trait's legacy entry point carries no tier. Fail closed.
+        Err("privacy_required".into())
+    }
+
+    fn extract_with_privacy(
+        &self,
+        body: &str,
+        kind: &str,
+        slot: &str,
+        privacy: i64,
+    ) -> Result<Extraction> {
+        self.extract_for(privacy, body, kind, slot)
+    }
+
+    fn extract_verified(
+        &self,
+        body: &str,
+        kind: &str,
+        slot: &str,
+        privacy: i64,
+        verify: &dyn Fn() -> bool,
+    ) -> Result<Extraction> {
+        if privacy != self.privacy {
+            return Ok(Extraction::default());
+        }
+        match self.checked(privacy, body, kind, slot, Some(verify)) {
+            Err(_) if !verify() => Ok(Extraction::default()),
+            result => result,
+        }
     }
 }
 
@@ -125,7 +167,7 @@ impl ModelEntityExtractor {
         if !matches!(self.privacy, 0 | 1) || self.router.revoked() {
             return None;
         }
-        let local_only = self.privacy > 0;
+        let local_only = self.local_only;
         self.router
             .selected("dream", self.privacy, local_only)
             .or_else(|| self.router.selected("micro", self.privacy, local_only))
@@ -171,6 +213,17 @@ impl ModelEntityExtractor {
         kind: &str,
         slot: &str,
     ) -> Result<Extraction> {
+        self.checked(privacy, body, kind, slot, None)
+    }
+
+    fn checked(
+        &self,
+        privacy: i64,
+        body: &str,
+        kind: &str,
+        slot: &str,
+        verify: Option<&dyn Fn() -> bool>,
+    ) -> Result<Extraction> {
         if privacy != self.privacy {
             return Err("privacy_mismatch".into());
         }
@@ -197,12 +250,18 @@ impl ModelEntityExtractor {
             json!({"kind": kind, "slot": slot, "body": body}).to_string()
         };
         let schema = extraction_schema();
-        let response = self.dispatch_chat(provider, &payload_input, &schema)?;
+        let response = self.dispatch_chat(provider, &payload_input, &schema, verify)?;
         let parsed = decode_reply(provider, &response)?;
         validate_extraction(body, &parsed)
     }
 
-    fn dispatch_chat(&self, provider: &Provider, user: &str, schema: &Value) -> Result<Value> {
+    fn dispatch_chat(
+        &self,
+        provider: &Provider,
+        user: &str,
+        schema: &Value,
+        verify: Option<&dyn Fn() -> bool>,
+    ) -> Result<Value> {
         let structured = provider.structured();
         let chat = Chat {
             system: SYSTEM_PROMPT,
@@ -211,7 +270,7 @@ impl ModelEntityExtractor {
         };
         let wire = provider.protocol().chat();
         let req_body = wire.chat_body(provider, &chat);
-        let call = Call::chat(provider, &req_body, None, None);
+        let call = Call::chat(provider, &req_body, None, verify);
         match self.router.call(provider, &call) {
             Ok(resp) => Ok(resp),
             Err(failure) if structured && failure.rejected() && !self.router.revoked() => {
@@ -222,7 +281,7 @@ impl ModelEntityExtractor {
                     schema: None,
                 };
                 let req_body = wire.chat_body(provider, &fallback);
-                let call = Call::chat(provider, &req_body, None, None);
+                let call = Call::chat(provider, &req_body, None, verify);
                 Ok(self.router.call(provider, &call)?)
             }
             Err(failure) => Err(failure.into()),

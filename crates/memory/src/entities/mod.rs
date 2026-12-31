@@ -50,7 +50,7 @@ pub struct Extraction {
 
 /// Optional model-backed entity/relation extractor hook.
 /// Defaults to [`NoopEntityExtractor`] so deterministic extraction runs with
-/// zero model dependency; model providers can wire richer extraction later.
+/// zero model dependency. Model-backed hooks must recheck before retries.
 ///
 /// Privacy invariant: [`extract_with_privacy`] is called with each memory's
 /// `privacy` tier (`0` = Normal, `1` = Private; Secret never enters). The
@@ -71,6 +71,19 @@ pub trait EntityExtractor {
         } else {
             Ok(Extraction::default())
         }
+    }
+
+    /// Called outside a transaction with an input-specific validity check.
+    /// Implementations making multiple requests must use it before each send.
+    fn extract_verified(
+        &self,
+        body: &str,
+        kind: &str,
+        slot: &str,
+        privacy: i64,
+        _verify: &dyn Fn() -> bool,
+    ) -> Result<Extraction> {
+        self.extract_with_privacy(body, kind, slot, privacy)
     }
 }
 
@@ -857,7 +870,23 @@ pub fn rebuild_graph_with(ledger: &Ledger, extractor: &dyn EntityExtractor) -> R
                 .filter(|head| head.id == key))
         })?;
         let Some(row) = current else { continue };
-        let extra = extractor.extract_with_privacy(&row.body, &row.kind, &row.slot, row.privacy)?;
+        let verify = || {
+            ledger
+                .read(|db| {
+                    let at = now();
+                    Ok(Scope::new(db, &at, row.privacy, None)
+                        .current(&row.kind, &row.slot)?
+                        .is_some_and(|head| {
+                            head.id == key
+                                && head.seq == row.seq
+                                && head.privacy == row.privacy
+                                && head.body == row.body
+                        }))
+                })
+                .unwrap_or(false)
+        };
+        let extra =
+            extractor.extract_verified(&row.body, &row.kind, &row.slot, row.privacy, &verify)?;
         if !extra.entities.is_empty() || !extra.edges.is_empty() {
             precomputed.insert(key, (row, extra));
         }

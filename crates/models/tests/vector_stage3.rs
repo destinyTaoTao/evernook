@@ -482,6 +482,59 @@ fn model_reranker_enforces_privacy_routing_and_auth() -> Result<()> {
 }
 
 #[test]
+fn graph_rebuild_uses_only_normal_loopback_and_rechecks_before_schema_fallback() -> Result<()> {
+    let book = Book::new()?;
+    let keep = book.record("keep", "星溪小组邀请了南岚。", 0)?;
+    book.record("private", "私密标记月桥。", 1)?;
+    let withdrawn = book.record("withdraw", "雨舟记录需要撤回。", 0)?;
+    let source: String = book.ledger.read(|db| {
+        Ok(db.query_row(
+            "SELECT evidence FROM refs WHERE memory=?",
+            [&withdrawn],
+            |r| r.get(0),
+        )?)
+    })?;
+    let ledger = book.ledger.clone();
+    let server = Server::spawn(move |_, _, request| {
+        let input = request["messages"][1]["content"].as_str().unwrap();
+        assert!(!input.contains("月桥"));
+        if input.contains("雨舟") {
+            ledger.hide(&source, false).unwrap();
+            return Value::String("HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nunsupported".into());
+        }
+        assert!(input.contains("南岚"));
+        let reply = json!({"entities":[{"surface":"南岚","canonical":"南岚","kind":"person"},
+            {"surface":"无此人物","canonical":"无此人物","kind":"person"}], "edges":[]});
+        json!({"choices":[{"message":{"content":reply.to_string()}}]})
+    });
+    let models = book.models(json!({"providers":{"dream":{"local":{
+        "base_url":server.url(), "model":"fixture", "retries":1
+    }}}}))?;
+    let extractor = models.entity_extractor(0)?;
+    assert!(
+        evernook_memory::EntityExtractor::extract(&extractor, "无分层文本", "episode", "a")
+            .is_err()
+    );
+    assert_eq!(server.calls(), 0);
+    models.rebuild_graph_local()?;
+    assert_eq!(server.calls(), 2);
+    book.ledger.read(|db| {
+        let ids = db.prepare("SELECT em.memory FROM entity_mentions em JOIN entities e ON e.id=em.entity WHERE e.kind='person' AND e.canonical IN ('南岚','无此人物')")?
+            .query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(ids, vec![keep]);
+        Ok(())
+    })?;
+    assert_eq!(
+        Models::new(&book.ledger, None)?
+            .rebuild_graph_local()
+            .unwrap_err()
+            .0,
+        "local_model_unavailable"
+    );
+    Ok(())
+}
+
+#[test]
 fn model_entity_extractor_validates_verbatim_spans_supports_schema_fallback_and_ollama()
 -> Result<()> {
     let book = Book::new()?;

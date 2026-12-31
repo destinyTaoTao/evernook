@@ -191,14 +191,18 @@ fn run(args: &[String]) -> Result<Option<(String, OutputFormat)>> {
             if sub != "rebuild" {
                 return Err("invalid_arguments".into());
             }
-            let options = parse_range(rest, 0, 1, &["--data-dir", "--format"], &[])?;
+            let options = parse_range(rest, 0, 1, &["--data-dir", "--format", "--models"], &[])?;
             let root = resolve_dir_with_flag(
                 options.positional.first().copied(),
                 options.get("--data-dir"),
             )?;
             let format = OutputFormat::parse(options.get("--format"), OutputFormat::Json)?;
             let book = Ledger::open(&root)?;
-            let value = ergonomic::graph_rebuild(&book)?;
+            let value = if let Some(path) = options.get("--models") {
+                Models::new(&book, Some(&absolute(path)?))?.rebuild_graph_local()?
+            } else {
+                ergonomic::graph_rebuild(&book)?
+            };
             return Ok(Some((
                 ergonomic::render_output("graph", &value, format)?,
                 format,
