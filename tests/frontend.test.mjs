@@ -545,3 +545,217 @@ test("a selected range preserves original CRLF and rejects an ambiguous pasted L
   await el("revise").onsubmit(submit);
   assert.equal(calls[2].quote, selected);
 });
+
+test("model UI supports protocol picker, timeout, local private fallback, per-task routes and remote consent", async () => {
+  const calls = [];
+  let config = {mode:"off", base_url:"", model:"", key_env:"", micro:false, dream:false, at:"21:00"};
+  const {el, run} = await desktop(action => {
+    calls.push(action);
+    if (action.op === "configure") {
+      const {op, consent, ...rest} = action;
+      config = rest;
+    }
+    return {
+      config,
+      routes: config.mode === "off" ? {} : {
+        micro: {
+          normal: {route:"remote", protocol:"anthropic", model:"claude-sonnet"},
+          private: {route:"local", protocol:"ollama", model:"qwen2.5:7b"}
+        },
+        embedding: {normal: {route:"local", protocol:"ollama", model:"bge-m3"}}
+      },
+      jobs:{queued:0}, recent:[], running:false
+    };
+  });
+  await run("models.refresh()");
+  const form = el("model-form");
+  function edit(id, value) {
+    const target = el(id);
+    if (typeof value === "boolean") target.checked = value;
+    else target.value = value;
+    form.oninput({target});
+  }
+  edit("model-mode", "remote");
+  edit("model-protocol", "anthropic");
+  edit("model-timeout", "45");
+  edit("model-url", "https://api.anthropic.com");
+  edit("model-name", "claude-sonnet");
+  edit("model-env", "ANTHROPIC_API_KEY");
+  edit("model-micro", true);
+  // Configure local Private fallback
+  edit("model-local-enabled", true);
+  edit("model-local-protocol", "ollama");
+  edit("model-local-timeout", "180");
+  edit("model-local-url", "http://127.0.0.1:11434");
+  edit("model-local-name", "qwen2.5:7b");
+  // Configure per-task embedding & rerank routes
+  edit("route-embedding-mode", "local");
+  edit("route-embedding-protocol", "ollama");
+  edit("route-embedding-url", "http://127.0.0.1:11434");
+  edit("route-embedding-name", "bge-m3");
+  edit("route-rerank-mode", "local");
+  edit("route-rerank-url", "http://127.0.0.1:8080/v1");
+  edit("route-rerank-name", "bge-reranker");
+  assert.equal(el("model-local-section").hidden, false);
+  assert.equal(el("model-local-fields").hidden, false);
+  assert.equal(el("model-authorization").hidden, false);
+  assert.equal(el("model-save").disabled, true);
+  // Invalid timeout rejects locally without calling backend
+  edit("model-timeout", "999");
+  edit("model-consent", true);
+  await form.onsubmit(submit);
+  assert.equal(calls.length, 1);
+  edit("model-timeout", "45");
+  edit("model-consent", true);
+  await form.onsubmit(submit);
+  assert.deepEqual(calls.at(-1), {
+    op:"configure", mode:"remote", protocol:"anthropic", timeout:45,
+    base_url:"https://api.anthropic.com", model:"claude-sonnet", key_env:"ANTHROPIC_API_KEY",
+    micro:true, dream:false, at:"21:00", consent:true,
+    local:{base_url:"http://127.0.0.1:11434", model:"qwen2.5:7b", key_env:"", protocol:"ollama", timeout:180},
+    routes:{
+      embedding:{mode:"local", base_url:"http://127.0.0.1:11434", model:"bge-m3", key_env:"", protocol:"ollama", consent:false},
+      rerank:{mode:"local", base_url:"http://127.0.0.1:8080/v1", model:"bge-reranker", key_env:"", consent:false}
+    }
+  });
+  assert.equal(el("model-routes-summary").hidden, false);
+  assert.match(JSON.stringify(el("model-routes-summary")), /claude-sonnet/);
+  assert.match(JSON.stringify(el("model-routes-summary")), /qwen2\.5:7b/);
+  // Local primary + remote per-task override still requires explicit remote consent
+  edit("model-mode", "local");
+  edit("model-protocol", "ollama");
+  edit("model-url", "http://127.0.0.1:11434");
+  edit("model-name", "qwen2.5:7b");
+  edit("model-env", "");
+  edit("model-timeout", "");
+  edit("model-dream", true);
+  edit("route-dream-mode", "remote");
+  edit("route-dream-protocol", "gemini");
+  edit("route-dream-url", "https://generativelanguage.googleapis.com/v1beta");
+  edit("route-dream-name", "gemini-2.5-flash");
+  edit("route-dream-env", "GEMINI_API_KEY");
+  assert.equal(el("model-local-section").hidden, true);
+  assert.equal(el("model-authorization").hidden, false);
+  assert.equal(el("model-save").disabled, true);
+  edit("model-consent", true);
+  await form.onsubmit(submit);
+  assert.equal(calls.at(-1).local, undefined);
+  assert.equal(calls.at(-1).consent, false);
+  assert.equal(calls.at(-1).routes.dream.consent, true);
+  assert.equal(calls.at(-1).routes.dream.protocol, "gemini");
+});
+
+test("model probe tests unsaved routes without consent and surfaces ok, missing model, and error states", async () => {
+  const probes = [];
+  let reply = {ok:true, reachable:true, protocol:"ollama", route:"local", model:"qwen2.5:7b",
+    model_available:true, models:["qwen2.5:7b", "bge-m3"], latency_ms:14};
+  const {el, run} = await desktop(action => {
+    if (action.op === "model_probe") {
+      probes.push(action);
+      return reply;
+    }
+    return {config:{mode:"off", base_url:"", model:"", key_env:"", micro:false, dream:false, at:"21:00"},
+      jobs:{}, recent:[], running:false};
+  });
+  await run("models.refresh()");
+  const form = el("model-form");
+  function edit(id, value) {
+    const target = el(id);
+    if (typeof value === "boolean") target.checked = value;
+    else target.value = value;
+    form.oninput({target});
+  }
+  edit("model-mode", "local");
+  edit("model-protocol", "ollama");
+  edit("model-url", "http://127.0.0.1:11434");
+  edit("model-name", "qwen2.5:7b");
+  edit("model-timeout", "10");
+  await el("model-probe").onclick();
+  assert.deepEqual(probes.at(-1), {
+    op:"model_probe", base_url:"http://127.0.0.1:11434", remote:false,
+    model:"qwen2.5:7b", protocol:"ollama", timeout:10
+  });
+  assert.match(el("model-probe-status").textContent, /连接成功.*模型可用.*14 ms/);
+
+  reply = {ok:true, reachable:true, protocol:"ollama", route:"local", model:"missing-model",
+    model_available:false, models:["qwen2.5:7b"], latency_ms:9};
+  edit("model-name", "missing-model");
+  await el("model-probe").onclick();
+  assert.match(el("model-probe-status").textContent, /未在模型列表中找到 missing-model/);
+
+  reply = {ok:false, reachable:true, protocol:"ollama", route:"local", model:"missing-model",
+    status:401, error:"provider_key_unavailable", latency_ms:7};
+  await el("model-probe").onclick();
+  assert.match(el("model-probe-status").textContent, /环境变量.*HTTP 401/);
+  // Probe never forces desktop offline
+  assert.equal(el("failure").hidden, true);
+
+  // Non-loopback local URL is rejected before IPC
+  edit("model-url", "http://example.invalid:11434");
+  const before = probes.length;
+  await el("model-probe").onclick();
+  assert.equal(probes.length, before);
+  assert.match(el("model-probe-status").textContent, /回环/);
+});
+
+test("observer web HTML has unique ids and entity view renders list, timeline, edges and handles withdrawal", async () => {
+  const html = readFileSync(new URL("../apps/cli/web/index.html", import.meta.url), "utf8");
+  const ids = Array.from(html.matchAll(/\sid="([^"]+)"/g), match => match[1]);
+  assert.deepEqual([...new Set(ids)], ids);
+
+  const {run, el, server, tick} = viewer();
+  const requests = [];
+  const entityList = {
+    checkpoint:"A", total:1, next_cursor:null,
+    items:[{id:"ent:alpha", canonical:"项目代号 XZ-9", kind:"project", aliases:["XZ-9"], mentions:2, edges:1}]
+  };
+  const entityDetail = {
+    checkpoint:"A",
+    entity:{id:"ent:alpha", canonical:"项目代号 XZ-9", kind:"project", aliases:["XZ-9"]},
+    memories:[{id:"mem-1", kind:"fact", topic:"项目", state:"current", current:true,
+      text:"项目代号 XZ-9 计划周五发布", created_at:"2026-12-30T10:00:00Z", valid_at:"2026-12-30T10:00:00Z"}],
+    edges:[{src:"ent:alpha", src_name:"项目代号 XZ-9", predicate:"负责", dst:"ent:beta", dst_name:"合成测试人",
+      memory_id:"mem-1", valid_from:"2026-12-30T10:00:00Z", invalid_at:null, known_at:"2026-12-30T10:00:00Z", current:true}],
+    timeline:[{memory_id:"mem-1", kind:"fact", topic:"项目", state:"current", current:true,
+      predicate:"负责", other_name:"合成测试人", text:"项目代号 XZ-9 计划周五发布",
+      valid_from:"2026-12-30T10:00:00Z", invalid_at:null, known_at:"2026-12-30T10:00:00Z"}]
+  };
+  server.query = body => {
+    requests.push(body);
+    if (body.resource === "entities") return result(entityList);
+    if (body.resource === "entity_detail") return result(entityDetail);
+    return result(graph("A", []));
+  };
+  run('explorer.open({resource:"entities", search:"XZ-9", kind:"project"})');
+  await settled();
+  assert.deepEqual(requests.at(-1), {resource:"entities", search:"XZ-9", kind:"project"});
+  assert.equal(run("explorer.isEntityView()"), true);
+  assert.match(JSON.stringify(el("catalog-results")), /项目代号 XZ-9/);
+  assert.match(JSON.stringify(el("catalog-results")), /XZ-9/);
+
+  run('explorer.open({resource:"entity_detail", id:"ent:alpha"})');
+  await settled();
+  assert.deepEqual(requests.at(-1), {resource:"entity_detail", id:"ent:alpha"});
+  const rendered = JSON.stringify(el("catalog-results"));
+  assert.match(rendered, /实体时间线（1）/);
+  assert.match(rendered, /关联关系（1）/);
+  assert.match(rendered, /相关记忆（1）/);
+  assert.match(rendered, /合成测试人/);
+  assert.match(rendered, /项目代号 XZ-9 计划周五发布/);
+
+  // Late pre-withdrawal entity detail response is ignored once checkpoint advances
+  let resolveOld;
+  server.query = body => {
+    requests.push(body);
+    if (server.stamp === "A") return new Promise(resolve => { resolveOld = resolve; });
+    return result({error:"item_unavailable"}, 400);
+  };
+  run('explorer.open({resource:"entity_detail", id:"ent:gone"})');
+  server.stamp = "B";
+  await tick();
+  resolveOld(result({...entityDetail, entity:{...entityDetail.entity, canonical:"已撤回实体"}}));
+  await settled();
+  await tick();
+  assert.doesNotMatch(JSON.stringify(el("catalog-results")), /已撤回实体/);
+  assert.match(el("catalog-info").textContent, /不可见/);
+});

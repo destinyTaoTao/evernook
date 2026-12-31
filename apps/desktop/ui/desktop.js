@@ -55,8 +55,9 @@ const errors = {
   remote_https_required: "远端服务须使用 HTTPS 地址。",
   remote_consent_required: "请核对服务地址、所选任务和远端授权。",
   invalid_dream_time: "请填写每日梦境的本机时间。",
-  model_task_required: "请选择会话沉淀或每日梦境。",
+  model_task_required: "请至少启用一项整理、嵌入或重排任务。",
   models_disabled: "请先启用模型并保存设置。",
+  provider_rate_limited: "请求过于频繁，请稍后重试。",
   sensitive_draft: "内容可能含凭据，请移除敏感信息。",
   item_unavailable: "记录已不可用，请重新查询。",
   proposal_unavailable: "提案已不可用，请重新查询。",
@@ -170,9 +171,10 @@ function offline(code) {
 
 async function invoke(action) {
   const result = await window.__TAURI__.core.invoke("manage", { action });
-  // Background failures accompany valid configuration or progress data.
+  // Background failures accompany valid configuration, progress or probe data.
   const progress = action.op.startsWith("capture_") && typeof result.running === "boolean";
-  if (result.error && !result.config && !progress) throw result.error;
+  const probe = action.op === "model_probe" && typeof result.ok === "boolean";
+  if (result.error && !result.config && !progress && !probe) throw result.error;
   return result;
 }
 
