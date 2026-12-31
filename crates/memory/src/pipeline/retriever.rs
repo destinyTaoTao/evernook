@@ -26,7 +26,7 @@ fn canonical_rank_bits(rank: f64) -> u64 {
 
 fn memory_selection_sql() -> String {
     format!(
-        "FROM memory_search s CROSS JOIN memories m ON m.id=s.id
+        "FROM memory_search s CROSS JOIN memories m ON m.seq=s.rowid
           WHERE memory_search MATCH ?4 AND m.state='active' AND m.privacy<=?1
           AND m.kind IN ('episode','fact','experience','insight')
           AND ((m.kind<>'fact' AND m.valid<=?2) OR (m.kind='fact' AND ({})))",
@@ -337,7 +337,7 @@ impl Retriever for ProfileRetriever {
             return Ok(LaneOutput::Profile(Vec::new()));
         }
         let sql = format!(
-            "{} SELECT m.* FROM memory_search s CROSS JOIN visible m ON m.id=s.id
+            "{} SELECT m.* FROM memory_search s CROSS JOIN visible m ON m.seq=s.rowid
             WHERE memory_search MATCH ?4 AND m.kind='user' ORDER BY rank,m.seq DESC LIMIT 32",
             user_projection()
         );

@@ -236,12 +236,13 @@ fn save(
             params![key, proposal, e.approve],
         )?;
     } else {
+        let rowid = db.last_insert_rowid();
         if let Some(calendar) = local {
             db.execute("INSERT INTO evidence_clock VALUES (?,?)", [&key, &calendar])?;
         }
         db.execute(
-            "INSERT INTO original_search VALUES(?,?)",
-            params![key, lexical::index_terms(&e.text)],
+            "INSERT INTO original_search(rowid, terms) VALUES(?,?)",
+            params![rowid, lexical::index_terms(&e.text)],
         )?;
         if let Some(idle) = idle {
             schedule_micro(db, entry, &e.session, &e.branch, &recorded, idle)?;

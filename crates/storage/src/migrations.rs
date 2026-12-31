@@ -1,10 +1,10 @@
 //! Versioned SQLite schema migrations and derived-object maintenance.
-use crate::Result;
+use crate::{Result, lexical};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 pub const APPLICATION_ID: i64 = 0x45564e4b;
 pub const MIN_SCHEMA_VERSION: i64 = 1;
-pub const CURRENT_SCHEMA_VERSION: i64 = 3;
+pub const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 struct Migration {
     version: i64,
@@ -19,6 +19,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 3,
         apply: migrate_v2_to_v3,
+    },
+    Migration {
+        version: 4,
+        apply: migrate_v3_to_v4,
     },
 ];
 
@@ -159,6 +163,64 @@ fn migrate_v2_to_v3(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn migrate_v3_to_v4(db: &Connection) -> Result<()> {
+    // Rebuild derived FTS5 tables as contentless (`content=''`,
+    // `contentless_delete=1`) keyed directly by `evidence.rowid` and
+    // `memories.seq`. Raw evidence and memory bodies remain authoritative in
+    // `evidence` and `memories`, eliminating redundant `*_search_content`
+    // storage (~50% DB footprint reduction) while retaining rowid-keyed DELETE.
+    // Note: SQLite FTS5 `contentless_delete=1` already purges posting lists on
+    // rowid DELETE and rejects the legacy `'secure-delete'` config command.
+    db.execute_batch(
+        "DROP TABLE IF EXISTS original_search;
+         DROP TABLE IF EXISTS memory_search;
+         CREATE VIRTUAL TABLE original_search USING fts5(terms, content='', contentless_delete=1);
+         CREATE VIRTUAL TABLE memory_search USING fts5(terms, content='', contentless_delete=1);",
+    )?;
+    // Repopulate visible non-secret, non-receipt evidence rows.
+    let mut ev_rows = db.prepare(
+        "SELECT e.rowid, e.body FROM evidence e
+         WHERE e.hidden = 0 AND e.privacy < 2 AND e.body IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM approval_intents a WHERE a.evidence = e.id)",
+    )?;
+    let mut ins_ev = db.prepare("INSERT INTO original_search(rowid, terms) VALUES (?1, ?2)")?;
+    let mut cursor = ev_rows.query([])?;
+    while let Some(row) = cursor.next()? {
+        let rid: i64 = row.get(0)?;
+        let body: String = row.get(1)?;
+        let terms = lexical::index_terms(&body);
+        ins_ev.execute(params![rid, terms])?;
+    }
+    drop(cursor);
+    drop(ev_rows);
+    drop(ins_ev);
+
+    // Repopulate active non-empty memories (matching `record::index` semantics;
+    // archived memories are deleted from `memory_search` on merge).
+    let mut mem_rows =
+        db.prepare("SELECT seq, body FROM memories WHERE state = 'active' AND length(body) > 0")?;
+    let mut ins_mem = db.prepare("INSERT INTO memory_search(rowid, terms) VALUES (?1, ?2)")?;
+    let mut mcursor = mem_rows.query([])?;
+    while let Some(row) = mcursor.next()? {
+        let seq: i64 = row.get(0)?;
+        let body: String = row.get(1)?;
+        let terms = lexical::index_terms(&body);
+        ins_mem.execute(params![seq, terms])?;
+    }
+    Ok(())
+}
+
+fn contentless_fts_present(db: &Connection) -> Result<bool> {
+    let count: i64 = db.query_row(
+        "SELECT count(*) FROM sqlite_master
+         WHERE type = 'table' AND name IN ('original_search', 'memory_search')
+           AND instr(lower(sql), 'contentless_delete=1') > 0",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(count == 2)
+}
+
 fn all_derived_objects_present(db: &Connection) -> Result<bool> {
     let installed: i64 = db.query_row(
         "SELECT count(*) FROM sqlite_master WHERE name IN
@@ -173,7 +235,7 @@ fn all_derived_objects_present(db: &Connection) -> Result<bool> {
         [],
         |r| r.get(0),
     )?;
-    Ok(installed == DERIVED_OBJECTS.len() as i64)
+    Ok(installed == DERIVED_OBJECTS.len() as i64 && contentless_fts_present(db)?)
 }
 
 /// Apply all derived extensions and versioned migrations on a freshly created
@@ -214,10 +276,14 @@ pub(crate) fn ensure_current(db: &mut Connection) -> Result<()> {
             current = migration.version;
         }
     }
-    // If an already-current ledger is missing a derived index or table, restore it idempotently.
+    // If an already-current ledger is missing a derived index, table, or contentless FTS5,
+    // restore it idempotently.
     if current == CURRENT_SCHEMA_VERSION && !all_derived_objects_present(&tx)? {
         migrate_v1_to_v2(&tx)?;
         migrate_v2_to_v3(&tx)?;
+        if !contentless_fts_present(&tx)? {
+            migrate_v3_to_v4(&tx)?;
+        }
     }
     tx.commit()?;
     Ok(())

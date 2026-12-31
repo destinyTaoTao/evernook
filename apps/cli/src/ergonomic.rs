@@ -301,7 +301,7 @@ pub fn recall_local(
                 "{proj} SELECT v.id, v.kind, v.slot, v.body, v.action, v.privacy,
                         v.valid, v.known, v.expires, v.decided, v.topic
                  FROM memory_search s
-                 JOIN visible v ON v.id = s.id
+                 JOIN visible v ON v.seq = s.rowid
                  WHERE memory_search MATCH ?4 AND v.privacy <= ?1{topic_filter}
                  ORDER BY s.rank, v.seq DESC
                  LIMIT 24"
@@ -374,7 +374,7 @@ pub fn recall_local(
             let mut stmt = db.prepare(
                 "SELECT e.id, e.role, e.occurred, e.privacy, e.body
                  FROM original_search s
-                 JOIN evidence e ON e.id = s.id
+                 JOIN evidence e ON e.rowid = s.rowid
                  WHERE original_search MATCH ?1
                    AND e.hidden = 0 AND e.privacy <= ?2
                    AND NOT EXISTS (SELECT 1 FROM approval_intents a WHERE a.evidence = e.id)

@@ -363,7 +363,7 @@ fn related(
         ))
     };
     let sql = format!(
-        "SELECT m.id,m.slot,m.body,m.action,m.privacy FROM ({}) m JOIN memory_search ON memory_search.id=m.id
+        "SELECT m.id,m.slot,m.body,m.action,m.privacy FROM ({}) m JOIN memory_search ON memory_search.rowid=m.seq
          WHERE memory_search MATCH ?3 AND (m.decided,m.seq)<(?4,?5) AND m.action NOT IN ('retract','dispute') AND revisable
          ORDER BY m.decided DESC,m.seq DESC",
         effective_facts_sql()

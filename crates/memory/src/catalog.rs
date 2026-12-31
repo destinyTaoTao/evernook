@@ -391,7 +391,7 @@ fn evidence_search(
         filter
             .predicates
             .insert(0, format!("original_search MATCH {expr}"));
-        "original_search s CROSS JOIN evidence e ON e.id=s.id"
+        "original_search s CROSS JOIN evidence e ON e.rowid=s.rowid"
     };
     let param = filter.bind(pattern);
     let pos = format!("instr(lower(e.body),lower({param}))");

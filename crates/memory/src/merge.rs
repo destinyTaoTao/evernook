@@ -110,7 +110,7 @@ pub(crate) fn publish(db: &Connection, mut draft: Draft, key: &str, merge: Merge
             "UPDATE memories SET state='archived' WHERE id=?",
             [&parent.id],
         )?;
-        db.execute("DELETE FROM memory_search WHERE id=?", [&parent.id])?;
+        db.execute("DELETE FROM memory_search WHERE rowid=?", [parent.seq])?;
         db.execute(
             "INSERT INTO memory_blocks VALUES (?,?,?) ON CONFLICT(kind,slot)
             DO UPDATE SET cutoff=max(cutoff,excluded.cutoff)",

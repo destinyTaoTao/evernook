@@ -201,17 +201,17 @@ pub(crate) fn ranked(
     let mut priority = String::new();
     if !expression.is_empty() {
         sql.push_str(&format!(
-            ",lexical AS MATERIALIZED (SELECT id,rank FROM memory_search WHERE memory_search MATCH {expr_p})"
+            ",lexical AS MATERIALIZED (SELECT rowid AS seq,rank FROM memory_search WHERE memory_search MATCH {expr_p})"
         ));
         hits.push(
             "SELECT s.id,row_number() OVER(ORDER BY f.rank,s.seq DESC)
-             FROM lexical f JOIN scoped s ON s.id=f.id"
+             FROM lexical f JOIN scoped s ON s.seq=f.seq"
                 .to_owned(),
         );
         let alias = crate::search::alias_filter_with(valid_param);
         hits.push(format!(
             "SELECT s.id,row_number() OVER(ORDER BY f.rank,s.seq DESC)
-            FROM lexical f CROSS JOIN memories m ON m.id=f.id
+            FROM lexical f CROSS JOIN memories m ON m.seq=f.seq
             CROSS JOIN scoped s ON s.kind='fact' AND s.slot=m.slot AND s.id<>m.id
             JOIN memory_topics t ON t.memory=m.id AND t.topic=s.topic WHERE {alias}"
         ));
@@ -227,7 +227,8 @@ pub(crate) fn ranked(
         if deep {
             hits.push(format!(
                 "SELECT s.id,row_number() OVER(ORDER BY f.rank,s.seq DESC)
-                FROM original_search f JOIN refs r ON r.evidence=f.id JOIN scoped s ON s.id=r.memory
+                FROM original_search f JOIN evidence e ON e.rowid=f.rowid
+                JOIN refs r ON r.evidence=e.id JOIN scoped s ON s.id=r.memory
                 WHERE original_search MATCH {expr_p}"
             ));
         }

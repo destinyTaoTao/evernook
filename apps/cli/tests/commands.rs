@@ -428,7 +428,7 @@ fn modernized_cli_supports_env_data_dir_inline_args_recall_facts_doctor_and_mode
             .contains("EverNook Doctor: OK")
     );
 
-    // `models test` works with and without config.
+    // `models test` and `models list` work with and without config.
     let mt = run_with_env(&["models", "test"], "");
     assert!(
         mt.status.success(),
@@ -437,4 +437,40 @@ fn modernized_cli_supports_env_data_dir_inline_args_recall_facts_doctor_and_mode
     );
     let mt_val: Value = serde_json::from_slice(&mt.stdout).unwrap();
     assert_eq!(mt_val["ok"], true);
+
+    let ml = run_with_env(&["models", "list"], "");
+    assert!(
+        ml.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ml.stderr)
+    );
+    let ml_val: Value = serde_json::from_slice(&ml.stdout).unwrap();
+    assert!(ml_val["routes"].is_object());
+
+    // `graph rebuild` and `entity` work against the v3/v4 entity graph.
+    let gr = run_with_env(&["graph", "rebuild"], "");
+    assert!(
+        gr.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gr.stderr)
+    );
+    let gr_val: Value = serde_json::from_slice(&gr.stdout).unwrap();
+    assert!(gr_val["entities"].as_u64().unwrap() >= 1);
+
+    let ent = run_with_env(&["entity", "MN-808"], "");
+    assert!(
+        ent.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ent.stderr)
+    );
+    let ent_val: Value = serde_json::from_slice(&ent.stdout).unwrap();
+    assert!(!ent_val["entities"].as_array().unwrap().is_empty());
+
+    let ent_text = run_with_env(&["entity", "MN-808", "--timeline", "--format", "text"], "");
+    assert!(ent_text.status.success());
+    assert!(
+        String::from_utf8(ent_text.stdout)
+            .unwrap()
+            .contains("MN-808")
+    );
 }

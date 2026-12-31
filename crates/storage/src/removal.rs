@@ -55,7 +55,10 @@ pub fn suppress(db: &Connection, key: &str) -> Result<()> {
         "INSERT INTO controls VALUES (?,'hide',?,?)",
         params![id(), key, now()],
     )?;
-    db.execute("DELETE FROM original_search WHERE id=?", [key])?;
+    db.execute(
+        "DELETE FROM original_search WHERE rowid IN (SELECT rowid FROM evidence WHERE id=?)",
+        [key],
+    )?;
     if db.execute("UPDATE evidence SET hidden=1 WHERE id=?", [key])? != 1 {
         return Err("not_found".into());
     }
@@ -84,7 +87,7 @@ impl Ledger {
                 return Err("not_found".into())
             }
             db.execute("INSERT INTO controls VALUES (?,'purge',?,?)",params![id(),key,now()])?;
-            db.execute("DELETE FROM original_search WHERE id=?",[key])?;
+            db.execute("DELETE FROM original_search WHERE rowid IN (SELECT rowid FROM evidence WHERE id=?)",[key])?;
             db.execute("DELETE FROM stream_chunks WHERE (entry,session,branch,source) IN
                 (SELECT entry,session,branch,source FROM evidence WHERE id=?)",[key])?;
             // Materialize once so cascades cannot change the set between steps.
@@ -112,7 +115,8 @@ impl Ledger {
                 WHERE m.state='active' AND m.seq=(SELECT max(seq) FROM memories
                     WHERE kind=m.kind AND slot=m.slot AND state='active')
                 ON CONFLICT(kind,slot) DO UPDATE SET cutoff=max(cutoff,excluded.cutoff);
-                DELETE FROM memory_search WHERE id IN (SELECT id FROM affected);
+                DELETE FROM memory_search WHERE rowid IN (
+                    SELECT m.seq FROM memories m JOIN affected a ON a.id=m.id);
                 DELETE FROM memories WHERE id IN (SELECT id FROM affected);
                 DROP TABLE IF EXISTS temp.affected;")?;
             db.execute("DELETE FROM evidence WHERE id=?",[key])?;

@@ -429,15 +429,17 @@ fn graph_retriever_and_entity_ops_scale_cleanly_at_ten_thousand_memories() {
             )?;
             let mut ins_ref =
                 db.prepare("INSERT INTO refs(memory,evidence,start,end) VALUES (?1,?2,0,6)")?;
-            let mut ins_fts = db.prepare("INSERT INTO memory_search VALUES (?1,?2)")?;
+            let mut ins_fts =
+                db.prepare("INSERT INTO memory_search(rowid, terms) VALUES (?1,?2)")?;
             let bg_terms = evernook_storage::lexical::index_terms("日常巡检记录");
             for i in 0..9998usize {
                 let id = format!("bgmem{:027}", i);
                 let slot = format!("bg.{i}");
                 let body = format!("日常巡检记录 站点{} 批次 BT-{:04}", i % 50, i % 200);
                 ins_mem.execute((&id, &slot, &body, at))?;
+                let seq = db.last_insert_rowid();
                 ins_ref.execute((&id, &ev_bg))?;
-                ins_fts.execute((&id, &bg_terms))?;
+                ins_fts.execute(rusqlite::params![seq, &bg_terms])?;
             }
             Ok((m_a, m_b))
         })

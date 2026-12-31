@@ -216,7 +216,7 @@ pub(super) fn meeting(scope: &Scope<'_>) -> Result<Option<Record>> {
     // Pending proposals have no FTS row; check their own text too.
     let sql = format!(
         "{}, meetings AS (SELECT m.slot FROM memory_search s CROSS JOIN memories m
-            ON s.id=m.id WHERE memory_search MATCH ?4 AND ({}))
+            ON s.rowid=m.seq WHERE memory_search MATCH ?4 AND ({}))
         SELECT * FROM classified WHERE status IN ('current','pending') AND
             ((kind IN ('fact','active','episode')
                AND (instr(body,'集合') OR instr(body,'碰头') OR instr(body,'会合')
@@ -309,7 +309,7 @@ fn followup(scope: &Scope<'_>, source: &Source, cue: &str, plan: Option<&str>) -
     let lookup = |s: &str| plan.is_some() && super::history::lookup(s);
     let mut matched = scope.db.prepare_cached(
         "SELECT CASE WHEN length(e.body)<=160 THEN e.body END
-        FROM original_search s CROSS JOIN evidence e ON s.id=e.id
+        FROM original_search s CROSS JOIN evidence e ON s.rowid=e.rowid
         WHERE original_search MATCH ?1 AND e.role='user' AND e.hidden=0 AND e.privacy<=?2
         AND e.id IS NOT ?3 AND e.id<>?4 AND e.occurred>=?5 LIMIT 9",
     )?;

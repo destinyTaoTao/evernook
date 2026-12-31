@@ -230,7 +230,7 @@ impl<'a> Originals<'a> {
             // over thousands of non-top matches) and sort equal-rank tie groups
             // by e.recorded DESC to preserve exact ranking semantics.
             let sql = format!(
-                "SELECT e.*,s.rank FROM original_search s CROSS JOIN evidence e ON e.id=s.id
+                "SELECT e.*,s.rank FROM original_search s CROSS JOIN evidence e ON e.rowid=s.rowid
                 WHERE original_search MATCH ?1 AND e.hidden=0 AND e.privacy<=?2 AND e.id IS NOT ?3
                 {filter} ORDER BY s.rank"
             );
@@ -360,11 +360,11 @@ impl<'a> Originals<'a> {
             1..=WINDOW => format!(
                 "WITH recent AS MATERIALIZED (
                  SELECT e.*,e.rowid AS rid FROM evidence e WHERE {ELIGIBLE})
-                 SELECT e.* FROM original_search s JOIN recent e ON e.id=s.id
+                 SELECT e.* FROM original_search s JOIN recent e ON e.rid=s.rowid
                  WHERE original_search MATCH ?4"
             ),
             _ => format!(
-                "SELECT e.*,e.rowid AS rid FROM original_search s JOIN evidence e ON e.id=s.id
+                "SELECT e.*,e.rowid AS rid FROM original_search s JOIN evidence e ON e.rowid=s.rowid
                  WHERE original_search MATCH ?4 AND {ELIGIBLE}"
             ),
         };

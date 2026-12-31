@@ -256,6 +256,124 @@ fn v1_to_v2_migration_matches_fresh_schema_and_is_idempotent() -> Result<()> {
 }
 
 #[test]
+fn v3_to_v4_contentless_fts_rebuilds_from_raw_rows_and_deletes_by_rowid() -> Result<()> {
+    let temp = TempDir::new()?;
+    let root = temp.path().join("v1-contentless");
+    provision_private_directory(&root)?;
+    drop(create_private_file(&root.join(DATABASE))?);
+    let ev_visible_id = id();
+    let ev_hidden_id = id();
+    let mem_active_id = id();
+    let mem_archived_id = id();
+    {
+        // Build a legacy v1 ledger with populated content-storing FTS5 tables.
+        let db = rusqlite::Connection::open(root.join(DATABASE))?;
+        db.execute_batch("PRAGMA journal_mode=WAL;")?;
+        db.execute_batch(include_str!("../src/schema.sql"))?;
+        db.execute_batch(include_str!("../src/extensions.sql"))?;
+        db.execute(
+            "INSERT INTO ledger VALUES ('fts-legacy', randomblob(32))",
+            [],
+        )?;
+        let ts = now();
+        db.execute(
+            "INSERT INTO evidence VALUES (?1,'@notes','s','main','src1','user',?2,?2,0,'合成蓝盒编码 ZQ-404',randomblob(32),0)",
+            rusqlite::params![&ev_visible_id, &ts],
+        )?;
+        db.execute(
+            "INSERT INTO evidence VALUES (?1,'@notes','s','main','src2','user',?2,?2,0,'已隐藏旧编码 ZQ-999',randomblob(32),1)",
+            rusqlite::params![&ev_hidden_id, &ts],
+        )?;
+        db.execute(
+            "INSERT INTO original_search VALUES (?1, ?2)",
+            rusqlite::params![&ev_visible_id, lexical::index_terms("合成蓝盒编码 ZQ-404")],
+        )?;
+        db.execute(
+            "INSERT INTO memories(id,kind,slot,body,action,privacy,valid,known,state,decided)
+             VALUES (?1,'fact','box.code','蓝盒编码 ZQ-404','assert',0,?2,?2,'active',?2)",
+            rusqlite::params![&mem_active_id, &ts],
+        )?;
+        db.execute(
+            "INSERT INTO memories(id,kind,slot,body,action,privacy,valid,known,state,decided)
+             VALUES (?1,'episode','old.ep','归档旧记录 ZQ-888','assert',0,?2,?2,'archived',?2)",
+            rusqlite::params![&mem_archived_id, &ts],
+        )?;
+        db.execute(
+            "INSERT INTO memory_search VALUES (?1, ?2)",
+            rusqlite::params![&mem_active_id, lexical::index_terms("蓝盒编码 ZQ-404")],
+        )?;
+        // Verify legacy schema has *_content shadow tables before upgrade.
+        let has_content: i64 = db.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name IN ('original_search_content','memory_search_content')",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(has_content, 2);
+    }
+
+    // Opening upgrades cleanly to v4 with contentless FTS5 (`content=''`, `contentless_delete=1`).
+    let book = Ledger::open(&root)?;
+    assert_eq!(
+        book.read(migrations::schema_version)?,
+        CURRENT_SCHEMA_VERSION
+    );
+    book.read(|db| {
+        let content_tables: i64 = db.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name IN ('original_search_content','memory_search_content')",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(content_tables, 0, "contentless FTS5 must have no *_content shadow tables");
+
+        let expr = lexical::query_expression("ZQ-404", true);
+        let ev_hit: String = db.query_row(
+            "SELECT e.id FROM original_search s JOIN evidence e ON e.rowid = s.rowid WHERE original_search MATCH ?1",
+            [&expr],
+            |r| r.get(0),
+        )?;
+        assert_eq!(ev_hit, ev_visible_id);
+
+        let hidden_expr = lexical::query_expression("ZQ-999", true);
+        let hidden_hits: i64 = db.query_row(
+            "SELECT count(*) FROM original_search WHERE original_search MATCH ?1",
+            [&hidden_expr],
+            |r| r.get(0),
+        )?;
+        assert_eq!(hidden_hits, 0);
+
+        let mem_hit: String = db.query_row(
+            "SELECT m.id FROM memory_search s JOIN memories m ON m.seq = s.rowid WHERE memory_search MATCH ?1",
+            [&expr],
+            |r| r.get(0),
+        )?;
+        assert_eq!(mem_hit, mem_active_id);
+
+        let archived_expr = lexical::query_expression("ZQ-888", true);
+        let archived_hits: i64 = db.query_row(
+            "SELECT count(*) FROM memory_search WHERE memory_search MATCH ?1",
+            [&archived_expr],
+            |r| r.get(0),
+        )?;
+        assert_eq!(archived_hits, 0);
+        Ok(())
+    })?;
+
+    // Suppressing evidence deletes by rowid in contentless FTS5 cleanly.
+    book.hide(&ev_visible_id, false)?;
+    book.read(|db| {
+        let expr = lexical::query_expression("ZQ-404", true);
+        let remaining: i64 = db.query_row(
+            "SELECT count(*) FROM original_search WHERE original_search MATCH ?1",
+            [&expr],
+            |r| r.get(0),
+        )?;
+        assert_eq!(remaining, 0);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
 fn pooled_ledger_supports_concurrent_reads_writes_data_version_and_cleanup() -> Result<()> {
     const _: fn() = || {
         fn assert_traits<T: Send + Sync + Clone + std::fmt::Debug>() {}

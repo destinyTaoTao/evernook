@@ -177,10 +177,11 @@ pub(crate) fn head(db: &Connection, kind: &str, slot: &str) -> Result<Option<Rec
 }
 
 pub(crate) fn index(db: &Connection, key: &str, body: &str) -> Result<()> {
-    db.execute(
-        "INSERT INTO memory_search VALUES (?,?)",
-        (key, index_terms(body)),
-    )?;
+    let seq: i64 = db
+        .prepare_cached("SELECT seq FROM memories WHERE id=?")?
+        .query_row([key], |r| r.get(0))?;
+    db.prepare_cached("INSERT INTO memory_search(rowid, terms) VALUES (?1, ?2)")?
+        .execute(rusqlite::params![seq, index_terms(body)])?;
     Ok(())
 }
 
