@@ -87,9 +87,16 @@ impl Ledger {
     /// an offline queue cannot bring the deleted evidence or an older fact back.
     pub fn hide(&self, key: &str, purge: bool) -> Result<()> {
         identifier(key)?;
+        if !purge {
+            return self.write(|db| suppress(db, key));
+        }
         self.write(|db|{
-            if !purge{return suppress(db,key)}
             if db.execute("INSERT INTO purged_sources SELECT entry,session,branch,source FROM evidence WHERE id=?",[key])?!=1 {
+                // A previous attempt may have committed before checkpointing
+                // (busy WAL reader, process exit, or lost reply).
+                if db.prepare("SELECT 1 FROM controls WHERE kind='purge' AND target=?")?.exists([key])? {
+                    return Ok(());
+                }
                 return Err("not_found".into())
             }
             db.execute("INSERT INTO controls VALUES (?,'purge',?,?)",params![id(),key,now()])?;

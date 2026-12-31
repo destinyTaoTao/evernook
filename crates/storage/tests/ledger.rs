@@ -916,6 +916,80 @@ fn purge_and_hide_scrub_contentless_fts_shadow_data_immediately() -> Result<()> 
 }
 
 #[test]
+fn purge_retries_wal_cleanup_after_a_reader_releases_its_snapshot() -> Result<()> {
+    check_blocked_purge(false)
+}
+
+#[test]
+fn pooled_purge_retries_wal_cleanup_after_a_reader_releases_its_snapshot() -> Result<()> {
+    check_blocked_purge(true)
+}
+
+fn check_blocked_purge(pooled: bool) -> Result<()> {
+    let temp = TempDir::new()?;
+    let root = temp.path().join("blocked-purge");
+    let ledger = Ledger::create(&root)?;
+    if pooled {
+        ledger.enable_pool(1)?;
+    }
+    let token = ledger.pair("entry", &["capture"])?;
+    let marker = "SYNTHETIC-PURGE-791";
+    let event = serde_json::json!({
+        "session": "s", "source": "one", "role": "user", "text": marker
+    });
+    let reader = rusqlite::Connection::open(root.join(DATABASE))?;
+    reader.execute_batch("PRAGMA query_only=ON; SELECT count(*) FROM evidence;")?;
+    let receipt = ledger.capture(&token, &event)?;
+    let key = receipt["id"].as_str().unwrap();
+    reader.execute_batch("BEGIN;")?;
+    let read_body = || {
+        reader.query_row("SELECT body FROM evidence WHERE id=?", [key], |r| {
+            r.get::<_, String>(0)
+        })
+    };
+    assert_eq!(read_body()?, marker);
+    let wal = root.join(format!("{DATABASE}-wal"));
+    let contains_marker =
+        |bytes: &[u8]| bytes.windows(marker.len()).any(|w| w == marker.as_bytes());
+    assert!(contains_marker(&fs::read(&wal)?));
+
+    assert_eq!(
+        ledger.hide(key, true).unwrap_err().0,
+        "purge_checkpoint_pending"
+    );
+    assert_eq!(read_body()?, marker);
+    assert!(contains_marker(&fs::read(&wal)?));
+    assert_eq!(
+        ledger.capture(&token, &event).unwrap_err().0,
+        "source_deleted"
+    );
+    reader.execute_batch("COMMIT;")?;
+
+    // Re-open so the retry must recover from the committed purge record alone.
+    drop(ledger);
+    let retry = Ledger::open(&root)?;
+    if pooled {
+        retry.enable_pool(1)?;
+    }
+    assert_eq!(retry.hide("unrelated", true).unwrap_err().0, "not_found");
+    retry.hide(key, true)?;
+    assert_eq!(fs::metadata(&wal)?.len(), 0);
+    assert!(!contains_marker(&fs::read(root.join(DATABASE))?));
+    retry.hide(key, true)?;
+    retry.read(|db| {
+        let counts: (i64, i64, i64) = db.query_row(
+            "SELECT (SELECT count(*) FROM evidence),
+                    (SELECT count(*) FROM purged_sources),
+                    (SELECT count(*) FROM controls WHERE kind='purge' AND target=?)",
+            [key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(counts, (0, 1, 1));
+        Ok(())
+    })
+}
+
+#[test]
 fn pooled_purge_truncates_wal_scrubs_disk_bytes_and_removes_ann_temp_files() -> Result<()> {
     let temp = TempDir::new()?;
     let root = temp.path().join("pooled-purge-wal");

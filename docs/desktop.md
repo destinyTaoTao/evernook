@@ -65,6 +65,8 @@ dsh 需自行安装并配置运行环境和对话模型。**dsh 会按自身配�
 
 升级、卸载或更换路径前，先保存草稿，检查与补投，停止采集，退出忆栖及配对宿主。卸载会保留独立记忆目录、配对和私密内容。请另存加密快照。
 
+从 0.6.2 升级时，请用原版或 0.7.1 的 `backup` 创建快照。0.7.0 的 `backup` 会先升级旧库，即使两次口令不一致也可能已改库。0.7.1 以只读方式备份旧账本，保留原库版本。热度只包含服务已写入账本的部分。建议先用新版把快照恢复到全新目录核对，再决定是否升级原库。旧程序无法打开已升级的账本。
+
 以下示例适用于 Windows 默认安装位置，在本人可信的 PowerShell 7 中执行。先在“本机与数据”核对账本路径。也可使用同版[终端包](trial.md)的 `evernook`。快照文件和恢复目录都要使用未占用的新路径，数据库上限 128 MiB。按提示输入独立快照口令，至少 12 个 UTF-8 字节。
 
 ~~~powershell
@@ -72,6 +74,7 @@ $core = Join-Path $env:LOCALAPPDATA 'EverNook Desktop\core\EverNookCore.exe'
 $root = Join-Path $env:LOCALAPPDATA 'EverNookData-0.6'
 $snapshot = Join-Path $env:LOCALAPPDATA 'EverNook-0.6-backup.en'
 & $core backup $root $snapshot
+if ($LASTEXITCODE) { throw '备份失败，请先保留原账本' }
 ~~~
 
 需要恢复时，将快照恢复到新目录。完全退出已有桌面实例后，用 `--data-dir` 打开本次恢复的账本。快捷方式仍使用默认目录。
@@ -84,5 +87,7 @@ if ($LASTEXITCODE) { throw '恢复失败' }
 ~~~
 
 快照只含已入账数据，隐藏与删除状态截至备份时刻。保留原目录、待发队列及未导入的 Markdown 编辑，逐项核对恢复结果。恢复后需重新配对、手动合并新片段，从新游标同步。保险库仍需原保险库口令。
+
+永久删除时若提示 `purge_checkpoint_pending`，删除已提交，旧记录可能仍留在 SQLite 主文件或 WAL 日志中。请先关闭仍在读取账本的程序，再用原账本路径和同一原话 ID 重试原来的 `purge` 命令。重试只补做日志清理，不重复写入删除记录。已有快照等外部副本不会随之删除。
 
 如需核对私密内容，先退出桌面应用，在可信终端用 `& $core inbox $root` 复核提案，或用 `& $core local $root --no-open` 进入本机菜单。选 `5` 查原话，选 `6` 核对完整 ID 和正文。输入 `hide` 只隐藏指定原话，若显示同轮另一条，核对后输入 `hide-turn` 可隐藏整轮。选 `0` 退出。

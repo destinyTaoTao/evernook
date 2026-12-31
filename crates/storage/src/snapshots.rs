@@ -16,7 +16,23 @@ use std::{
 
 const MAGIC: &[u8] = b"EverNook snapshot\0\x01";
 const MAX_BYTES: usize = 128 * 1024 * 1024;
+
 pub fn backup(book: &Ledger, destination: &Path, password: &str) -> Result<()> {
+    backup_inner(&book.root, Some(&book.identity), destination, password)
+}
+
+/// Back up any supported on-disk layout without upgrading the source ledger.
+/// Restoring a legacy snapshot upgrades only the newly created destination.
+pub fn backup_readonly(root: &Path, destination: &Path, password: &str) -> Result<()> {
+    backup_inner(root, None, destination, password)
+}
+
+fn backup_inner(
+    root: &Path,
+    expected_identity: Option<&str>,
+    destination: &Path,
+    password: &str,
+) -> Result<()> {
     let path = external(destination)?;
     if path.try_exists()? {
         return Err("snapshot_exists".into());
@@ -24,7 +40,10 @@ pub fn backup(book: &Ledger, destination: &Path, password: &str) -> Result<()> {
     let salt = salt()?;
     let cipher = wrapper(password, &salt)?;
     let mut temp = Connection::open_in_memory()?;
-    book.read(|db| {
+    Ledger::read_without_migration(root, |db, identity| {
+        if expected_identity.is_some_and(|expected| expected != identity) {
+            return Err("ledger_changed".into());
+        }
         let size: i64 = db.query_row(
             "SELECT page_count*page_size FROM pragma_page_count,pragma_page_size",
             [],

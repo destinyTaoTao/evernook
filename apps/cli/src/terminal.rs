@@ -1,5 +1,5 @@
-use evernook_memory::{self as memory, owner};
-use evernook_storage::{Error, Ledger, Result, backup, restore};
+use evernook_memory::owner;
+use evernook_storage::{Error, Ledger, Result, backup_readonly, restore};
 use serde_json::{Value, json};
 use std::{
     io::{self, IsTerminal, Write},
@@ -121,10 +121,19 @@ fn passphrase(confirm: bool) -> Result<Zeroizing<String>> {
 }
 pub fn snapshot(op: &str, root: &Path, file: &Path) -> Result<Value> {
     trusted()?;
+    snapshot_with(op, root, file, passphrase)
+}
+
+fn snapshot_with(
+    op: &str,
+    root: &Path,
+    file: &Path,
+    passphrase: impl FnOnce(bool) -> Result<Zeroizing<String>>,
+) -> Result<Value> {
     if op == "backup" {
-        let book = Ledger::open(root)?;
-        memory::flush_heat(&book)?;
-        backup(&book, file, &passphrase(true)?)?;
+        // Heat is buffered in the service process and flushed there on exit.
+        // A standalone backup must never open the source for writes or migration.
+        backup_readonly(root, file, &passphrase(true)?)?;
         Ok(json!({"snapshot":file}))
     } else {
         Ok(json!({"root":restore(file,root,&passphrase(false)?)?.root}))
@@ -144,6 +153,62 @@ pub fn vault(book: &Ledger, key: Option<&str>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use evernook_memory as memory;
+
+    #[test]
+    fn backup_leaves_legacy_layout_intact_even_on_confirmation_failure() -> Result<()> {
+        use evernook_storage::{
+            CURRENT_SCHEMA_VERSION, DATABASE, create_private_file, provision_private_directory,
+        };
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("legacy");
+        provision_private_directory(&root)?;
+        let path = root.join(DATABASE);
+        drop(create_private_file(&path)?);
+        {
+            let db = rusqlite::Connection::open(&path)?;
+            db.execute_batch("PRAGMA journal_mode=WAL;")?;
+            db.execute_batch(include_str!("../../../crates/storage/src/schema.sql"))?;
+            db.execute_batch(include_str!("../../../crates/storage/src/extensions.sql"))?;
+            db.execute_batch(
+                "INSERT INTO ledger VALUES ('synthetic-legacy', randomblob(32));
+                 INSERT INTO evidence VALUES ('ev1','entry','s','main','note','user',
+                    '2026-01-01','2026-01-01',0,'synthetic note ZX-231',randomblob(32),0);",
+            )?;
+        }
+        let before = std::fs::read(&path)?;
+        let file = temp.path().join("backup.enk");
+        let mismatch = snapshot_with("backup", &root, &file, |confirm| {
+            assert!(confirm);
+            Err("passphrase_mismatch".into())
+        });
+        assert_eq!(mismatch.unwrap_err().0, "passphrase_mismatch");
+        assert!(!file.exists());
+        assert_eq!(Ledger::inspect_readonly(&root)?.schema_version, 1);
+        let phrase = |_| Ok(Zeroizing::new("synthetic-passphrase-only".to_owned()));
+        snapshot_with("backup", &root, &file, phrase)?;
+        assert_eq!(Ledger::inspect_readonly(&root)?.schema_version, 1);
+        assert_eq!(
+            snapshot_with("backup", &root, &file, phrase).unwrap_err().0,
+            "snapshot_exists"
+        );
+        assert_eq!(Ledger::inspect_readonly(&root)?.schema_version, 1);
+        assert!(std::fs::read(&path)? == before);
+        let restored = temp.path().join("restored");
+        snapshot_with("restore", &restored, &file, phrase)?;
+        let summary = Ledger::inspect_readonly(&restored)?;
+        assert_eq!(summary.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(summary.evidence, 1);
+        let copy = Ledger::open(&restored)?;
+        let reader = copy.pair("reader", &["recall"])?;
+        assert_eq!(
+            copy.rpc(&reader, "evidence", &json!({"evidence":"ev1"}))?["text"],
+            "synthetic note ZX-231"
+        );
+        assert_eq!(Ledger::inspect_readonly(&root)?.schema_version, 1);
+        Ok(())
+    }
+
     fn pending(book: &Ledger, token: &str, source: &str, slot: &str) -> String {
         let text = format!("补充上下文。{source}");
         let ev = book

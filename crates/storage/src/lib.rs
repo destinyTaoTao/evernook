@@ -24,4 +24,4 @@ pub use removal::*;
 pub use stream::stream_safe_prefix;
 
 mod snapshots;
-pub use snapshots::{backup, restore};
+pub use snapshots::{backup, backup_readonly, restore};

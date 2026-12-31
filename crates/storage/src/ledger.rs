@@ -133,6 +133,17 @@ pub(crate) fn verify_identity(db: &Connection, expected: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn truncate_purge_wal(db: &Connection, expected: &str) -> Result<()> {
+    verify_identity(db, expected)?;
+    // A blocked checkpoint returns SQLITE_OK with busy=1 in the result row.
+    // The purge is committed at this point. Retrying it must only retry cleanup.
+    let busy: i64 = db.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+    if busy != 0 {
+        return Err("purge_checkpoint_pending".into());
+    }
+    Ok(())
+}
+
 /// Return SQLite's connection-local `PRAGMA data_version` counter.
 /// Useful for validating upper-layer caches against writes from other connections.
 pub fn data_version(db: &Connection) -> Result<i64> {
@@ -177,16 +188,19 @@ impl Ledger {
         })
     }
 
-    /// Inspect an existing ledger in strict SQLite read-only mode without
-    /// modifying the file or running schema migrations.
-    pub fn inspect_readonly(root: impl AsRef<Path>) -> Result<LedgerSummary> {
-        let root = external(root.as_ref())?;
+    /// Pin the layout check, identity and reads to a single SQLite snapshot.
+    /// Keep read-only opens separate from the normal migration path.
+    pub(crate) fn read_without_migration<T>(
+        root: &Path,
+        read: impl FnOnce(&Connection, String) -> Result<T>,
+    ) -> Result<T> {
+        let root = external(root)?;
         if !root.join(DATABASE).is_file() {
             return Err("unsupported_layout".into());
         }
         check_paths(&root)?;
         let path = root.join(DATABASE);
-        let conn = Connection::open_with_flags(
+        let mut conn = Connection::open_with_flags(
             &path,
             OpenFlags::SQLITE_OPEN_READ_ONLY
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -194,24 +208,32 @@ impl Ledger {
         )?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA query_only=ON;")?;
-        let schema_version = migrations::schema_version(&conn)?;
-        let identity = identity(&conn).map_err(|_| Error::from("unsupported_layout"))?;
-        let evidence: i64 =
-            conn.query_row("SELECT count(*) FROM evidence WHERE hidden=0", [], |r| {
-                r.get(0)
-            })?;
-        let active_memories: i64 = conn.query_row(
-            "SELECT count(*) FROM memories WHERE state='active'",
-            [],
-            |r| r.get(0),
-        )?;
-        let clients: i64 = conn.query_row("SELECT count(*) FROM clients", [], |r| r.get(0))?;
-        Ok(LedgerSummary {
-            identity,
-            schema_version,
-            evidence,
-            active_memories,
-            clients,
+        let tx = conn.transaction()?;
+        let identity = identity(&tx).map_err(|_| Error::from("unsupported_layout"))?;
+        let result = read(&tx, identity)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    /// Inspect an existing ledger in strict SQLite read-only mode without
+    /// modifying the file or running schema migrations.
+    pub fn inspect_readonly(root: impl AsRef<Path>) -> Result<LedgerSummary> {
+        Self::read_without_migration(root.as_ref(), |db, identity| {
+            Ok(LedgerSummary {
+                identity,
+                schema_version: migrations::schema_version(db)?,
+                evidence: db.query_row(
+                    "SELECT count(*) FROM evidence WHERE hidden=0",
+                    [],
+                    |r| r.get(0),
+                )?,
+                active_memories: db.query_row(
+                    "SELECT count(*) FROM memories WHERE state='active'",
+                    [],
+                    |r| r.get(0),
+                )?,
+                clients: db.query_row("SELECT count(*) FROM clients", [], |r| r.get(0))?,
+            })
         })
     }
 
@@ -282,9 +304,7 @@ impl Ledger {
             }
         }
         let db = connect(&self.root)?;
-        verify_identity(&db, &self.identity)?;
-        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-        Ok(())
+        truncate_purge_wal(&db, &self.identity)
     }
 
     fn unpooled_transaction<T>(

@@ -6,7 +6,7 @@
 //! writer connection, and 1 lazy lightweight version-monitor connection.
 use crate::{
     DATABASE, Error, Result,
-    ledger::{check_paths, verify_identity},
+    ledger::{check_paths, truncate_purge_wal, verify_identity},
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use std::{
@@ -276,11 +276,7 @@ impl ConnectionPool {
                 open_pooled_writer(&self.root, file_key).map_err(PoolError::Error)?
             }
         };
-        let result = (|| -> Result<()> {
-            verify_identity(&pc.conn, expected_identity)?;
-            pc.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-            Ok(())
-        })();
+        let result = truncate_purge_wal(&pc.conn, expected_identity);
         if pc.conn.is_autocommit() {
             guard.conn = Some(pc);
         }
