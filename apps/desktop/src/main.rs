@@ -81,6 +81,10 @@ struct DesktopRoute {
     keep_alive: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     num_ctx: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reflect: Option<bool>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -117,6 +121,10 @@ struct DesktopTaskRoute {
     keep_alive: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     num_ctx: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reflect: Option<bool>,
     #[serde(default)]
     consent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,6 +168,10 @@ struct DesktopConfigure {
     keep_alive: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     num_ctx: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reflect: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local: Option<Box<DesktopRoute>>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]

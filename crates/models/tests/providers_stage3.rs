@@ -320,37 +320,37 @@ fn entity_graph_prefetch_recovers_older_fact_by_alias_and_isolates_privacy() -> 
             0,
         )?;
     }
-    // Seed the v3 entity graph schema (same tables/columns as Stage 3 memory-perf #26).
+    // v3 entity graph tables already exist via migration (use IF NOT EXISTS for standalone safety).
     book.sql(
-        "CREATE TABLE entities(id TEXT PRIMARY KEY, canonical TEXT NOT NULL, kind TEXT NOT NULL, privacy INTEGER NOT NULL);
-         CREATE TABLE entity_aliases(entity TEXT NOT NULL, alias TEXT NOT NULL, memory TEXT NOT NULL);
-         CREATE TABLE entity_mentions(entity TEXT NOT NULL, memory TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL);
-         CREATE TABLE entity_edges(src TEXT NOT NULL, predicate TEXT NOT NULL, dst TEXT NOT NULL, memory TEXT NOT NULL, valid_from TEXT, invalid_at TEXT, known_at TEXT, privacy INTEGER NOT NULL);",
+        "CREATE TABLE IF NOT EXISTS entities(id TEXT PRIMARY KEY, canonical TEXT NOT NULL, kind TEXT NOT NULL, privacy INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS entity_aliases(entity TEXT NOT NULL, alias TEXT NOT NULL, memory TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS entity_mentions(entity TEXT NOT NULL, memory TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS entity_edges(src TEXT NOT NULL, predicate TEXT NOT NULL, dst TEXT NOT NULL, memory TEXT NOT NULL, valid_from TEXT, invalid_at TEXT, known_at TEXT, privacy INTEGER NOT NULL);",
     )?;
     book.ledger.write(|db| {
         db.execute(
-            "INSERT INTO entities VALUES('ent:norm', '星图服务', 'project', 0)",
+            "INSERT OR IGNORE INTO entities VALUES('ent:norm', '星图服务', 'project', 0)",
             [],
         )?;
         db.execute(
-            "INSERT INTO entity_aliases VALUES('ent:norm', 'AtlasCore', ?1)",
+            "INSERT OR IGNORE INTO entity_aliases VALUES('ent:norm', 'AtlasCore', ?1)",
             [&old_normal],
         )?;
         db.execute(
-            "INSERT INTO entity_mentions VALUES('ent:norm', ?1, 0, 4)",
+            "INSERT OR IGNORE INTO entity_mentions VALUES('ent:norm', ?1, 0, 4)",
             [&old_normal],
         )?;
         // Same alias on a Private entity must NEVER leak into Normal reconciliation.
         db.execute(
-            "INSERT INTO entities VALUES('ent:priv', '私密星图', 'project', 1)",
+            "INSERT OR IGNORE INTO entities VALUES('ent:priv', '私密星图', 'project', 1)",
             [],
         )?;
         db.execute(
-            "INSERT INTO entity_aliases VALUES('ent:priv', 'AtlasCore', ?1)",
+            "INSERT OR IGNORE INTO entity_aliases VALUES('ent:priv', 'AtlasCore', ?1)",
             [&old_private],
         )?;
         db.execute(
-            "INSERT INTO entity_mentions VALUES('ent:priv', ?1, 0, 4)",
+            "INSERT OR IGNORE INTO entity_mentions VALUES('ent:priv', ?1, 0, 4)",
             [&old_private],
         )?;
         Ok(())
