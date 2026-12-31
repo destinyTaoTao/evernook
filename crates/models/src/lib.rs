@@ -23,6 +23,7 @@ mod transport;
 mod vector;
 
 use evernook_storage::{Ledger, Result, authorize, identifier, now, schedule_micro};
+pub use prompt::PromptProfile;
 pub use provider::{Caller, Protocol};
 use providers::{Router, Settings};
 pub use runs::{job_status, query_runs};
