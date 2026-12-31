@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: EverNook Local Loopback API
-  version: "0.7.0"
+  version: "0.7.1"
   description: >
     Standardized loopback-only (127.0.0.1) REST v1 and MCP Streamable HTTP surface for EverNook.
     All endpoints enforce strict loopback Host/Origin checks (rejecting browser cross-origin and

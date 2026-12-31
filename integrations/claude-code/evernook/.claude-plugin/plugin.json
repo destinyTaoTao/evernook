@@ -1,6 +1,6 @@
 {
   "name": "evernook",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Read-only EverNook local memory over MCP plus a retrieval-discipline skill. Capture hooks ship only as an opt-in template.",
   "author": {
     "name": "EverNook contributors"

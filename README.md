@@ -2,9 +2,9 @@
 
 忆栖为个人助理、桌宠和开发工具提供共享的本地记忆。不同宿主可按权限查询同一条原话。用户可以在桌面引用它提出事实，也可以让整理任务生成草稿，再由本人决定是否采纳。改错、从今天起变化和撤回依据会产生不同的查询结果。
 
-**0.7.0** 使用 Rust 与 Tauri。桌面版面向 Windows x64 和 Apple Silicon，内含本机服务和只读 MCP。日常使用只需启动 **EverNook Desktop**，无需保留命令窗口。模型和采集默认关闭。dsh 仍是单独安装的可选宿主。
+**0.7.1** 使用 Rust 与 Tauri。桌面版面向 Windows x64 和 Apple Silicon，内含本机服务和只读 MCP。日常使用只需启动 **EverNook Desktop**，无需保留命令窗口。模型和采集默认关闭。dsh 仍是单独安装的可选宿主。
 
-[0.7.0 发布说明](docs/release-0.7.0.md) · [安装和备份](docs/desktop.md) · [接入助手](docs/hosts.md) · [终端和试用](docs/trial.md) · [从源码构建](CONTRIBUTING.md) · [记忆质量实测](docs/quality-0.6.2.md)
+[0.7.1 发布说明](docs/release-0.7.1.md) · [安装和备份](docs/desktop.md) · [接入助手](docs/hosts.md) · [终端和试用](docs/trial.md) · [从源码构建](CONTRIBUTING.md) · [记忆质量实测](docs/quality-0.6.2.md)
 
 ## 从一条记忆开始
 
@@ -20,7 +20,7 @@ Windows 收起约 15 秒后，空闲主窗会释放 WebView2。再次打开时�
 
 ## 数据与授权
 
-新库默认位于 Windows 的 `%LOCALAPPDATA%\EverNookData-0.6` 或 macOS 的 `~/Library/Application Support/EverNookData-0.6`。0.6 不会自动导入旧库。先退出旧版与接入它的 MCP 会话，再就地升级。程序、账本与备份分开存放，旧虚拟环境或旧路径生成的接入片段需要重新配对。
+新库默认位于 Windows 的 `%LOCALAPPDATA%\EverNookData-0.6` 或 macOS 的 `~/Library/Application Support/EverNookData-0.6`。**0.7.1 和 0.6.2 共用默认路径，常规打开会迁移旧库。** 试用时请使用独立目录。升级前请先退出旧版与接入它的 MCP 会话，按[备份与恢复说明](docs/desktop.md#桌面版备份与维护)核验副本。程序、账本与备份分开存放，旧虚拟环境或旧路径生成的接入片段需要重新配对。
 
 | 范围 | 使用方式 |
 | --- | --- |

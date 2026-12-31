@@ -1,6 +1,6 @@
 # 当前架构
 
-0.7.0 使用一个 [Cargo 工作区](../Cargo.toml)。桌面窗口、服务和只读 MCP 是独立的原生进程，便于宿主按需连接和隔离权限。用户只需打开桌面应用。关闭主窗口会留在托盘，退出时由父进程关闭管道并等待核心结束。dsh 是可选的外部 Node.js 宿主。静态界面沿用 HTML、CSS 和 JavaScript。
+0.7.1 使用一个 [Cargo 工作区](../Cargo.toml)。桌面窗口、服务和只读 MCP 是独立的原生进程，便于宿主按需连接和隔离权限。用户只需打开桌面应用。关闭主窗口会留在托盘，退出时由父进程关闭管道并等待核心结束。dsh 是可选的外部 Node.js 宿主。静态界面沿用 HTML、CSS 和 JavaScript。
 
 SQLite 是证据、控制和版本的权威来源。新库默认使用 `EverNookData-0.6`，保存在仓库外的本机专用目录。初始化只接收不存在的目录。Windows 检查固定 NTFS、文件类型和当前用户 DACL，macOS 检查本地卷、所有者、模式及扩展 ACL。RPC 只监听 127.0.0.1。请求与应答均用配对密钥认证加密，逐请求核验权限，客户端只接受绑定到本次请求的应答。
 
@@ -267,10 +267,19 @@ Windows Python 3.14 上，用 10,000 条合成原话和 2,000 条带引用的情
 Stage 3 在不引入独立图数据库、不放松隐私边界的前提下，补齐了实体图谱检索、时间意图路由、无正文全文索引、跨编码器重排、沉淀前向检索与类型化客户端 SDK：
 
 1. **SQLite 原生双时态实体图谱与时间路由（`crates/storage/src/migrations.rs`、`crates/memory/src/{entities,pipeline/temporal}.rs`）**：`user_version` 2 → 3 新增五张可重建派生表 `entities`、`entity_aliases`、`entity_mentions`、`entity_edges`（带 `valid_from` / `invalid_at` / `known_at`）与 `memory_links`，全部通过 `ON DELETE CASCADE` 绑定至 `memories(id)` 且约束 `privacy IN (0, 1)`，Secret 永不入图。提供确定性抽取器（中英文别名/代号/专名/关系）与可选 `EntityExtractor` 模型桥接、两跳个性化 PageRank 图检索通道、增量更新与快速批量 `rebuild_graph`，以及 `entity` / `entity_timeline` 查询和观察台 `entities` / `entity_detail` 目录视图。`temporal.rs` 新增零模型查询意图路由（精确编号、绝对/相对时间窗）和 `context(as_of=...)` 时点视图；对无时间线索查询做轻量前置守卫，避免冷进程编译未使用的 Unicode 正则自动机。
-2. **无正文 FTS5 与变更日志清理（`crates/storage`、`apps/cli/src/service.rs`）**：`user_version` 3 → 4 将 `original_search` 与 `memory_search` 迁移为 `USING fts5(terms, content='', contentless_delete=1)`，以 `evidence.rowid` 和 `memories.seq` 作为键并在打开旧库时自动从原始表重建，不再在 FTS5 `_content` 中重复存放十六进制词元串；删除与撤回在同一事务内按 rowid 删除并立即执行 FTS5 `optimize` 合并段，从 `*_data` / `*_idx` 影表中清除已删词元（物理删除同时清理失去全部引用的孤立 `entities` 行）。长驻服务每 30 分钟定期执行水位安全的 `prune_catalog_changes(10_000)`，保留最新 `seq` 游标不回退。既有 v3 库原地升级后释放的页可供后续写入复用，需要立刻回收磁盘文件体积时可执行 `VACUUM` 或备份恢复；新建 v4 库直接获得精简体积。
+2. **无正文 FTS5 与变更日志清理（`crates/storage`、`apps/cli/src/service.rs`）**：`user_version` 3 → 4 将 `original_search` 与 `memory_search` 迁移为 `USING fts5(terms, content='', contentless_delete=1)`，以 `evidence.rowid` 和 `memories.seq` 作为键并在打开旧库时自动从原始表重建，不再在 FTS5 `_content` 中重复存放十六进制词元串；删除与撤回在同一事务内按 rowid 删除并立即执行 FTS5 `optimize` 合并段，从 `*_data` / `*_idx` 影表中清除已删词元（物理删除同时清理失去全部引用的孤立 `entities` 行）。长驻服务每 30 分钟定期执行水位安全的 `prune_catalog_changes(10_000)`，保留最新 `seq` 游标不回退。既有 v3 库原地升级后释放的页可供后续写入复用，需要立刻回收磁盘文件体积时可执行 `VACUUM`，快照恢复不保证压缩；新建 v4 库直接获得精简体积。
 3. **重排、模型实体抽取与运行时 AVX2 SIMD（`crates/models/src/{rerank_bridge,extract,vector/simd}.rs`）**：`ModelReranker` 将 `RerankProvider` 接入 `Models::context`（含严格候选 ID 白名单、超时与故障静默回退）；`ModelEntityExtractor` 实现 `evernook_memory::EntityExtractor`，对模型输出做原文跨度核验与隐私边界过滤；`vector/simd.rs` 用零外部依赖的运行时分发 AVX2+FMA 替代受 MSVC 限制的第三方 SIMD 特性，加速冷态 F16/I8/F32 向量点积与构建。
-4. **沉淀前向检索、确定性去重、梦境反思与精简提示（`crates/models/src/jobs/{reconcile,reflect}.rs`、`prompt.rs`）**：微沉淀与每日梦境在选材阶段通过语义向量 + 实体图谱前向拉取历史相关事实与情景；发布前以规范化正文 + 余弦相似度 ≥ 0.95 执行确定性去重；可选 `reflect: true` 在每日梦境中检测冲突并生成待审 `dispute` 提案（永不自动覆盖或自动采纳）；支持 `prompt_profile: "compact"` 压缩规则提示词体积。
+4. **沉淀前向检索、确定性去重、梦境反思与精简提示（`crates/models/src/jobs/{reconcile,reflect}.rs`、`prompt.rs`）**：微沉淀与每日梦境在选材阶段通过语义向量 + 实体图谱前向拉取历史相关事实与情景；发布前保留数字和符号做正文比较，仅普通新增断言在排除数量、日期和常见否定等情形后再按余弦相似度 ≥ 0.95 辅助去重；可选 `reflect: true` 在每日梦境中检测冲突并生成待审 `dispute` 提案（永不自动覆盖或自动采纳）；支持 `prompt_profile: "compact"` 压缩规则提示词体积。
 5. **Rust SDK、扩展 REST/MCP、桌面与观察台 UI（`crates/sdk`、`crates/host`、`apps/{cli,desktop}`）**：新增 `evernook-sdk`（远程 `EverNookClient` 与内嵌 `EmbeddedEngine`）及 [integrations/sdk/README.md](../integrations/sdk/README.md) 的 `curl` / TypeScript / Python 示例；REST 新增 `POST /v1/items`、`GET /v1/entities/{entity}`、`GET /v1/entities/{entity}/timeline` 并同步更新 [openapi.yaml](openapi.yaml)；MCP 新增 `read_items`、`entity` 工具及 `recall` 的 `detail` / `as_of` 参数；桌面“整理与模型”支持多协议按任务×隐私混合路由、连通探测与 `prompt_profile` / `reflect` 配置；观察台新增实体探索视图；CLI 新增 `evernook entity`、`evernook graph rebuild`、`evernook models list`；Maneki 验收测试夹具迁移至纯 Rust 环回服务，移除 Node 夹具脚本。
+
+### 0.7.1 运行边界
+
+- 重排先读候选，释放数据库连接后调用模型，再用新读事务复核权限和可见性。远端重排需路由授权和当次 `remote_rerank=true`。查询向量外发使用独立的 `remote_embedding` 授权。模型每次重试和协议降级前复查来源，已发送的请求不能撤回。
+- 默认匹配画像仍允许一般问题走图谱与时间窗。精确查询、情境线索和常见当前值问法限制扩展。历史回执保留 `as_of`，索引、摘要和历史查询均不签发当前值快捷回执。图谱时间线按获知截止时刻可读的修订计算失效日。
+- `graph rebuild` 默认使用规则。显式指定模型配置时，命令行仅用本机模型补充当前可见的普通记忆，提交前再检查同一版本。增量与完整重建按记忆序号维护相同的邻居范围。
+- `backup` 只读打开原账本。旧版快照在恢复目标迁移，常规打开旧库仍触发迁移。物理删除提交后若 WAL 截断受阻，返回 `purge_checkpoint_pending`，允许用同一 ID 重试。REST 和 SDK 可用目录首页的检查点恢复已裁剪的变更订阅。
+
+[本版实施和验收记录](release-0.7.1.md)
 
 ### 0.7.0 加固后本机实测与验收边界（Windows x64，Release）
 
