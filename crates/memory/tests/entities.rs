@@ -77,6 +77,47 @@ fn historical_edges_obey_the_revision_knowledge_cutoff_before_and_after_rebuild(
 }
 
 #[test]
+fn timeline_caps_edges_after_current_visibility_and_reports_history_truncation() {
+    let f = Fixture::create();
+    let mut last = String::new();
+    for i in 0..65 {
+        let mut extra = json!({
+            "valid_at":format!("2024-01-01T{:02}:{:02}:00Z", i/60, i%60)
+        });
+        if i > 0 {
+            extra["action"] = json!("change");
+            extra["target"] = json!(last);
+        }
+        last = f.adopt(
+            "fact",
+            "ticket",
+            &format!("星桥展馆的门票编号是 AB-{i:03}。"),
+            extra,
+        );
+    }
+
+    let current = f
+        .recall(
+            "entity_timeline",
+            json!({"name":"星桥展馆","include_historical":false}),
+        )
+        .unwrap();
+    assert_eq!(current["events"].as_array().unwrap().len(), 1);
+    assert_eq!(current["events"][0]["id"], last);
+    assert_eq!(current["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(current["edges"][0]["memory_id"], last);
+    assert_eq!(current["edges"][0]["current"], true);
+    assert_eq!(current["truncated"], false);
+
+    let history = f
+        .recall("entity_timeline", json!({"name":"星桥展馆","budget":65536}))
+        .unwrap();
+    assert_eq!(history["events"].as_array().unwrap().len(), 65);
+    assert_eq!(history["edges"].as_array().unwrap().len(), 64);
+    assert_eq!(history["truncated"], true);
+}
+
+#[test]
 fn popular_entity_links_match_rebuild_even_when_confirmations_are_out_of_order() {
     let f = Fixture::create();
     let mut pending = Vec::new();

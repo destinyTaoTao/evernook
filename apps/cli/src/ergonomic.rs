@@ -154,6 +154,16 @@ fn format_entity_text(value: &Value) -> String {
     if entities.is_empty() {
         return "未找到匹配的可见实体。".into();
     }
+    let timeline_label = |row: &Value| {
+        if value["timeline"] != true {
+            return "";
+        }
+        match row["status"].as_str() {
+            Some("current") => "[现行] ",
+            Some("historical") => "[历史] ",
+            _ => "",
+        }
+    };
     let mut out = String::new();
     for ent in entities {
         let canonical = ent["canonical"].as_str().unwrap_or("");
@@ -182,7 +192,10 @@ fn format_entity_text(value: &Value) -> String {
                 .or_else(|| edge["dst"].as_str())
                 .unwrap_or("");
             let valid = edge["valid_from"].as_str().unwrap_or("");
-            out.push_str(&format!("  - {src} --{pred}--> {dst} (生效 {valid})\n"));
+            let status = timeline_label(edge);
+            out.push_str(&format!(
+                "  - {status}{src} --{pred}--> {dst} (生效 {valid})\n"
+            ));
         }
     }
     if let Some(memories) = value["memories"].as_array()
@@ -192,7 +205,8 @@ fn format_entity_text(value: &Value) -> String {
         for mem in memories {
             let kind = mem["kind"].as_str().unwrap_or("");
             let text = mem["text"].as_str().unwrap_or("");
-            out.push_str(&format!("  - [{kind}] {text}\n"));
+            let status = timeline_label(mem);
+            out.push_str(&format!("  - {status}[{kind}] {text}\n"));
         }
     }
     out.trim_end().to_owned()
@@ -1033,7 +1047,7 @@ pub fn entity_local(
             .prepare(&format!(
                 "{proj}
                  SELECT DISTINCT m.id, m.kind, m.slot, m.body, m.state, m.privacy,
-                        m.valid, m.known, m.topic
+                        m.valid, coalesce(m.decided, m.known), m.topic, m.status
                  FROM entity_mentions em
                  JOIN {source_table} m ON m.id = em.memory
                  WHERE em.entity IN (SELECT value FROM json_each(?4))
@@ -1054,20 +1068,32 @@ pub fn entity_local(
                         "valid_at": r.get::<_, String>(6)?,
                         "known_at": r.get::<_, String>(7)?,
                         "topic": r.get::<_, String>(8)?,
+                        "status": r.get::<_, String>(9)?,
                     }))
                 },
             )?
             .collect::<rusqlite::Result<_>>()?;
 
+        // The cached edge end can reflect a revision whose source is now hidden.
+        // Derive it from the same readable, same-tier revisions as entity_timeline.
         let edges: Vec<Value> = db
             .prepare(&format!(
-                "{proj}
+                "{proj}, revisions AS (
+                     SELECT target, privacy, min(valid) AS invalid_at
+                     FROM classified
+                     WHERE kind='fact' AND state='active' AND decided<=?2
+                       AND action IN ('change','correct','retract','dispute')
+                     GROUP BY target, privacy
+                 )
                  SELECT ee.src, s.canonical, ee.predicate, ee.dst, d.canonical,
-                        ee.memory, ee.valid_from, ee.invalid_at, ee.known_at
+                        ee.memory, ee.valid_from,
+                        CASE WHEN m.expires IS NULL OR rev.invalid_at < m.expires
+                            THEN rev.invalid_at ELSE m.expires END, ee.known_at, m.status
                  FROM entity_edges ee
                  JOIN entities s ON s.id = ee.src AND s.privacy <= ?1
                  JOIN entities d ON d.id = ee.dst AND d.privacy <= ?1
                  JOIN {source_table} m ON m.id = ee.memory AND m.privacy <= ?1
+                 LEFT JOIN revisions rev ON rev.target=m.id AND rev.privacy=m.privacy
                  WHERE ee.privacy <= ?1
                    AND (ee.src IN (SELECT value FROM json_each(?4))
                         OR ee.dst IN (SELECT value FROM json_each(?4)))
@@ -1087,6 +1113,7 @@ pub fn entity_local(
                         "valid_from": r.get::<_, String>(6)?,
                         "invalid_at": r.get::<_, Option<String>>(7)?,
                         "known_at": r.get::<_, String>(8)?,
+                        "status": r.get::<_, String>(9)?,
                     }))
                 },
             )?

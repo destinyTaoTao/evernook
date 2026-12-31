@@ -317,6 +317,97 @@ fn local_recall_scopes_sparse_and_deep_originals_to_visible_topic_references() {
 }
 
 #[test]
+fn entity_timeline_uses_decision_times_and_hides_inaccessible_revision_dates() {
+    let d = TempDir::new().unwrap();
+    let path = d.path().join("entity-ledger");
+    let root = path.to_str().unwrap();
+    let book = evernook_storage::Ledger::create(&path).unwrap();
+    let add = |text: &str, valid: &str, target: Option<&str>| {
+        let (evidence, memory) = book.write(|db| {
+            let (id, _) = evernook_storage::capture_local(db, "@notes", &json!({
+                "session":"timeline","source":evernook_storage::id(),"role":"user","text":text
+            }))?;
+            let mut draft = json!({
+                "kind":"fact","slot":"ticket","text":text,"valid_at":valid,
+                "refs":[{"id":id,"start":0,"end":text.chars().count(),"quote":text}]
+            });
+            if let Some(old) = target {
+                draft["action"] = json!("change");
+                draft["target"] = json!(old);
+            }
+            Ok((id, evernook_memory::propose(db, &draft)?))
+        }).unwrap();
+        evernook_memory::owner(&book, "owner_decide", &json!({"id":memory, "accept":true}))
+            .unwrap();
+        (evidence, memory)
+    };
+    let (_, old) = add(
+        "星桥展馆的门票编号是 AB-101。",
+        "2024-01-01T00:00:00Z",
+        None,
+    );
+    let changed = "2024-05-01T00:00:00Z";
+    let (source, new) = add("星桥展馆的门票编号改为 AB-202。", changed, Some(&old));
+    let decided: String = book
+        .read(|db| {
+            Ok(
+                db.query_row("SELECT decided FROM memories WHERE id=?", [&old], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .unwrap();
+    let timeline = || {
+        run(
+            &["entity", "星桥展馆", "--timeline", "--data-dir", root],
+            "",
+        )
+    };
+    let both = timeline();
+    assert_eq!(both["memories"][0]["id"], new);
+    assert_eq!(both["memories"][0]["status"], "current");
+    assert_eq!(both["memories"][1]["id"], old);
+    assert_eq!(both["memories"][1]["state"], "active");
+    assert_eq!(both["memories"][1]["status"], "historical");
+    assert_eq!(both["memories"][1]["known_at"], decided);
+    assert_eq!(both["edges"][1]["memory_id"], old);
+    assert_eq!(both["edges"][1]["known_at"], decided);
+    assert_eq!(both["edges"][1]["status"], "historical");
+    assert_eq!(
+        both["edges"][1]["invalid_at"],
+        evernook_storage::timestamp(changed).unwrap()
+    );
+
+    let rendered = start(&[
+        "entity",
+        "星桥展馆",
+        "--timeline",
+        "--format",
+        "text",
+        "--data-dir",
+        root,
+    ])
+    .output()
+    .unwrap();
+    assert!(rendered.status.success());
+    let text = String::from_utf8(rendered.stdout).unwrap();
+    assert!(text.contains("[历史] [fact] 星桥展馆的门票编号是 AB-101。"));
+    assert!(text.contains("[现行] [fact] 星桥展馆的门票编号改为 AB-202。"));
+    assert!(text.contains("[历史] 星桥展馆"));
+
+    book.hide(&source, false).unwrap();
+    let hidden = timeline();
+    assert_eq!(hidden["memories"].as_array().unwrap().len(), 1);
+    assert_eq!(hidden["memories"][0]["status"], "historical");
+    assert_eq!(hidden["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(hidden["edges"][0]["memory_id"], old);
+    assert!(hidden["edges"][0]["invalid_at"].is_null());
+    assert!(!hidden.to_string().contains("2024-05-01"));
+    let visible = run(&["entity", "星桥展馆", "--data-dir", root], "");
+    assert_eq!(visible["entities"], json!([]));
+}
+
+#[test]
 fn modernized_cli_supports_env_data_dir_inline_args_recall_facts_doctor_and_models_test() {
     let d = TempDir::new().unwrap();
     let data = d.path().join("modern-ledger");

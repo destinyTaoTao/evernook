@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
 const MAX_CARD_ROWS: usize = 48;
+const MAX_TIMELINE_EDGES: usize = 64;
 
 #[derive(Clone, Debug)]
 struct EntityRow {
@@ -569,45 +570,26 @@ pub(crate) fn entity_timeline_in(db: &Connection, token: &str, data: &Value) -> 
     let encoded_entities = serde_json::to_string(&entity_ids)?;
 
     // Gather candidate (memory, entity) pairs linked via mentions or edges.
-    let mention_links: Vec<(String, String)> = {
-        let mut stmt = db.prepare_cached(
-            "WITH target AS (SELECT value FROM json_each(?1))
-             SELECT DISTINCT em.memory, em.entity FROM entity_mentions em
-             WHERE em.entity IN target",
-        )?;
-        stmt.query_map([&encoded_entities], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let raw_edges: Vec<RawEdgeRow> = {
-        let mut stmt = db.prepare_cached(
-            "WITH target AS (SELECT value FROM json_each(?1))
-             SELECT src,predicate,dst,memory,valid_from,invalid_at,known_at
-             FROM entity_edges
-             WHERE privacy<=?2 AND known_at<=?3 AND (src IN target OR dst IN target)
-             ORDER BY valid_from ASC,known_at ASC LIMIT 64",
-        )?;
-        stmt.query_map(params![&encoded_entities, access.tier, &known_at], |r| {
-            Ok(RawEdgeRow {
-                src: r.get(0)?,
-                predicate: r.get(1)?,
-                dst: r.get(2)?,
-                memory: r.get(3)?,
-                valid_from: r.get(4)?,
-                invalid_at: r.get(5)?,
-                known_at: r.get(6)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-
-    let mut mem_id_set: HashSet<String> = HashSet::new();
+    let mut mem_id_set = HashSet::new();
     let mut entities_by_mention: HashMap<String, Vec<String>> = HashMap::new();
-    for (mid, eid) in mention_links {
-        mem_id_set.insert(mid.clone());
-        entities_by_mention.entry(mid).or_default().push(eid);
-    }
-    for edge in &raw_edges {
-        mem_id_set.insert(edge.memory.clone());
+    {
+        let mut stmt = db.prepare_cached(
+            "WITH target AS (SELECT value FROM json_each(?1))
+             SELECT memory, entity FROM entity_mentions WHERE entity IN target
+             UNION SELECT memory, NULL FROM entity_edges
+             WHERE privacy<=?2 AND known_at<=?3 AND (src IN target OR dst IN target)",
+        )?;
+        let mut links = stmt.query(params![&encoded_entities, access.tier, &known_at])?;
+        while let Some(link) = links.next()? {
+            let mid: String = link.get(0)?;
+            if let Some(eid) = link.get::<_, Option<String>>(1)? {
+                entities_by_mention
+                    .entry(mid.clone())
+                    .or_default()
+                    .push(eid);
+            }
+            mem_id_set.insert(mid);
+        }
     }
 
     let mut readable_records: Vec<(Record, String)> = Vec::new();
@@ -662,55 +644,58 @@ pub(crate) fn entity_timeline_in(db: &Connection, token: &str, data: &Value) -> 
         surviving_events.push((row.id, item));
     }
 
-    let mut peer_ids = HashSet::new();
-    let mut filtered_edges = Vec::new();
-    for mut edge in raw_edges {
-        let Some(end) = visible_ends.get(&edge.memory) else {
+    // Stream in timeline order. Historical or unreadable rows must never
+    // consume the edge limit or cause a false truncation signal.
+    let mut stmt = db.prepare_cached(
+        "WITH target AS (SELECT value FROM json_each(?1))
+         SELECT ee.src,ee.predicate,ee.dst,ee.memory,ee.valid_from,ee.known_at,s.canonical,d.canonical
+         FROM entity_edges ee
+         JOIN entities s ON s.id=ee.src AND s.privacy<=?2
+         JOIN entities d ON d.id=ee.dst AND d.privacy<=?2
+         WHERE ee.privacy<=?2 AND ee.known_at<=?3 AND (ee.src IN target OR ee.dst IN target)
+         ORDER BY ee.valid_from,ee.known_at,ee.memory,ee.src,ee.predicate,ee.dst",
+    )?;
+    let mut raw_edges = stmt.query(params![&encoded_entities, access.tier, &known_at])?;
+    let mut surviving_edges: Vec<(String, String, Value)> = Vec::new();
+    while let Some(edge) = raw_edges.next()? {
+        let memory: String = edge.get(3)?;
+        let Some(end) = visible_ends.get(&memory) else {
             continue;
         };
-        edge.invalid_at = end.clone();
-        let active_now = current_ids.contains(&edge.memory)
-            && edge.valid_from.as_str() <= valid_at.as_str()
-            && edge
-                .invalid_at
-                .as_deref()
-                .is_none_or(|inv| inv > valid_at.as_str());
+        let valid_from: String = edge.get(4)?;
+        let active_now = current_ids.contains(&memory)
+            && valid_from <= valid_at
+            && end.as_deref().is_none_or(|inv| inv > valid_at.as_str());
         if !include_historical && !active_now {
             continue;
         }
-        peer_ids.insert(edge.src.clone());
-        peer_ids.insert(edge.dst.clone());
-        filtered_edges.push((edge, active_now));
-    }
-
-    let peer_vec: Vec<String> = peer_ids.into_iter().collect();
-    let labels = entity_label_map(db, &peer_vec, access.tier)?;
-    let mut surviving_edges: Vec<(String, String, Value)> = Vec::new();
-    for (edge, active_now) in filtered_edges {
-        let (Some(src_ent), Some(dst_ent)) = (labels.get(&edge.src), labels.get(&edge.dst)) else {
-            continue;
-        };
         let (Some(src_name), Some(dst_name), Some(predicate)) = (
-            egress_text(access.egress, &src_ent.canonical),
-            egress_text(access.egress, &dst_ent.canonical),
-            egress_text(access.egress, &edge.predicate),
+            egress_text(access.egress, &edge.get::<_, String>(6)?),
+            egress_text(access.egress, &edge.get::<_, String>(7)?),
+            egress_text(access.egress, &edge.get::<_, String>(1)?),
         ) else {
             packet.set_truncated(true);
             continue;
         };
+        if surviving_edges.len() == MAX_TIMELINE_EDGES {
+            packet.set_truncated(true);
+            break;
+        }
+        let src: String = edge.get(0)?;
+        let dst: String = edge.get(2)?;
         surviving_edges.push((
-            edge.src.clone(),
-            edge.dst.clone(),
+            src.clone(),
+            dst.clone(),
             json!({
-                "src": edge.src,
+                "src": src,
                 "src_name": src_name,
                 "predicate": predicate,
-                "dst": edge.dst,
+                "dst": dst,
                 "dst_name": dst_name,
-                "memory_id": edge.memory,
-                "valid_from": edge.valid_from,
-                "invalid_at": edge.invalid_at,
-                "known_at": edge.known_at,
+                "memory_id": memory,
+                "valid_from": valid_from,
+                "invalid_at": end,
+                "known_at": edge.get::<_, String>(5)?,
                 "current": active_now,
             }),
         ));
