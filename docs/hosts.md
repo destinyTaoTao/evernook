@@ -89,10 +89,20 @@ $read.files
 | 入口 | 只读片段 | 主动启用问答采集后 |
 | --- | --- | --- |
 | `codex` | [Codex MCP](https://developers.openai.com/codex/mcp/) 的 `config.toml` | 将 `hooks.json` 合入专用 Codex 配置目录，在 `/hooks` 逐条核对命令与路径。新建或修改的钩子通过[宿主审查](https://developers.openai.com/codex/hooks/)后才运行 |
-| `claude` | [Claude Code MCP](https://code.claude.com/docs/en/mcp) 的 `.mcp.json`，可用 `--mcp-config` 指定 | 用 `--settings` 指定生成的 `settings.json`，或按[钩子文档](https://code.claude.com/docs/en/hooks)合入可信试用配置 |
+| `claude` | [Claude Code MCP](https://code.claude.com/docs/en/mcp) 的 `.mcp.json`，可用 `--mcp-config` 指定 | 用 `--settings` 指定生成的 `settings.json`（含 `UserPromptSubmit` / `Stop` / `StopFailure` / `PreCompact`），或按[钩子文档](https://code.claude.com/docs/en/hooks)合入可信试用配置 |
 | `opencode` | [OpenCode 2](https://opencode.ai/docs/mcp-servers/) 的 `opencode.json`，使用 `mcp.servers`。冷启动后等几秒再运行 `opencode mcp list`，检查 `evernook connected` | 由集成方在完成一轮后调用 `agent-submit` |
 | `dsh` | `dsh web --patch <dsh.json 的完整路径>` | 由桌面或 `agent-sync` 跟读一份已选的 dsh v4 日志 |
 | `generic` | 提供 `mcpServers` 格式的 `mcp.json`，也可摘取 `command` 和 `args` 用于任意 stdio MCP 客户端 | 由集成方调用 `agent-submit` 提交完整问答 |
+| `cursor` / `windsurf` / `vscode` / `cline` / `roo` / `claude-desktop` / `zed` / `openclaw` / `gemini-cli` | 通过 `crates/host/src/adapters/` 注册表生成对应格式的只读 stdio MCP 片段（`.cursor/mcp.json`、`mcp_config.json`、`.vscode/mcp.json`、`cline_mcp_settings.json`、`.roo/mcp.json`、`claude_desktop_config.json`、Zed `context_servers`、`openclaw.json`、Gemini CLI `settings.json`） | 当前默认只读；请求 `--capture` 会直接返回 `capture_not_supported` |
+
+便携式 Agent Skill 与 Claude Code 插件模板见 [integrations/README.md](../integrations/README.md)（默认只读，钩子以 `.example.json` 提供）。
+
+### 标准回环接口：REST `/v1/*` 与 Streamable HTTP `/mcp`
+
+同一本机回环监听端口（`127.0.0.1`）在保留既有加密 `POST /rpc` 的同时，提供标准化 HTTP 接口。全部路由共享同一套 `clients` 凭据作用域，并严格校对精确 `Host` 与拒绝浏览器 `Origin` 请求：
+
+- **REST v1**（`Authorization: Bearer <token>`）：`GET /v1/health`、`GET /v1/openapi.json`（对应仓库中的 [openapi.yaml](openapi.yaml)）、`POST /v1/recall`（默认 `egress=true`，支持 `detail=index|summary|full`）、`GET /v1/map`、`GET /v1/topics/{topic}`、`GET /v1/facts/{slot}`、`POST /v1/turns`、`POST /v1/evidence`、`GET /v1/evidence/{id}`、`GET /v1/proposals`、`POST /v1/proposals/{id}/decision`（仅 `confirm` 权限）、`GET /v1/changes`。统一返回 `{error:{code,message}}` 错误信封。
+- **MCP Streamable HTTP**（`POST/GET/DELETE /mcp`，`Authorization: Bearer <token>` + `Mcp-Session-Id`）：与 stdio MCP 共用工具与呈现层，新增只读 MCP Resources（`evernook://views/{soul,user,active,memory}` 与 `evernook://topics/{topic}`）和中英双语工具说明。默认仅暴露 4 个只读工具；仅当令牌具备 `capture` 权限时，才开放作用域受限的 `remember`、`propose_fact`（仅创建待审提案，永不自动采纳）与 `forget`（仅逻辑隐藏调用者本人非 Secret 原话）。
 
 ### 自选采集范围
 

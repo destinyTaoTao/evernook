@@ -32,9 +32,9 @@ Windows 收起约 15 秒后，空闲主窗会释放 WebView2。再次打开时�
 
 ## 可选的后台整理
 
-在“整理与模型”按用途选择可信本机模型，或明确允许远端处理 Normal。微沉淀从有引用的原话提取情景、待办和事实草稿。每日梦境按账本的本地时间回顾历史依据，默认时间为 21:00。模型提出的事实需要本人确认。已发送的请求无法撤回。[模型配置与暂停](docs/desktop.md#整理与模型)
+在“整理与模型”按用途选择可信本机模型（支持 OpenAI 兼容、`ollama` 原生接口，以及 llama.cpp / LM Studio / vLLM 等回环服务），或明确允许远端处理 Normal（支持 `openai`、`anthropic`、`gemini` 协议，并可按任务×隐私层混合路由，例如 Normal 走远端、Private 走本机 Ollama）。微沉淀从有引用的原话提取情景、待办和事实草稿；支持结构化 JSON Schema 输出与自动降级、`rerank` 任务槽、可配置超时与 429/5xx 退避重试，以及 `evernook models test` 连通与模型探测。每日梦境按账本的本地时间回顾历史依据，默认时间为 21:00。模型提出的事实需要本人确认。已发送的请求无法撤回。[模型配置与暂停](docs/desktop.md#整理与模型)
 
-终端提供 `local`、`serve`、`watch`、`inbox`、`backup` 和 `restore` 等命令。Normal 视图保存在账本下的 `views` 目录。手工修改 `SOUL.md` 或 `USER.md` 的用户设定区后须显式导入。自动刷新会避开手写草稿，手动导出会覆盖文件。恢复时需要全新目录，并重新配对。
+终端提供 `recall`、`remember`、`facts`、`doctor`、`models test`、`local`、`serve`、`watch`、`inbox`、`backup` 和 `restore` 等命令，支持 `EVERNOOK_DATA_DIR` / `--data-dir` 与 `--format json|text`。同一回环服务同时提供加密 `/rpc`、带 Bearer 鉴权的 REST `/v1/*`（含 OpenAPI 3.1 文档 `/v1/openapi.json`）以及 Streamable HTTP `/mcp`（含只读 MCP Resources 与按 `capture` 权限显式开放的写工具）；`connect` 注册表支持 Codex、Claude Code（含 `PreCompact` 钩子）、OpenCode、dsh、Cursor、Windsurf、VS Code、Cline、Roo、Claude Desktop、Zed、OpenClaw、Gemini CLI 与通用 MCP，另有可移植技能与插件模板见 [integrations/README.md](integrations/README.md)。Normal 视图保存在账本下的 `views` 目录。手工修改 `SOUL.md` 或 `USER.md` 的用户设定区后须显式导入。自动刷新会避开手写草稿，手动导出会覆盖文件。恢复时需要全新目录，并重新配对。
 
 ## 验证范围
 

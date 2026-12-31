@@ -250,3 +250,13 @@ Windows Python 3.14 上，用 10,000 条合成原话和 2,000 条带引用的情
 | 1,000 窄修订 · `memories(current, 25)` | 147.93 / 239.97 → 78.73 / 106.28 | 147.28 / 199.04 → 80.84 / 139.02 |
 
 此项仅覆盖目录与图谱只读直调，不含 HTTP 传输、前端渲染、十万级账本或并发写入竞争；带游标的后续分页仍为两趟查询以保持 `catalog_memory_order` 顺序定位。
+
+## 0.7 架构演进（Stage 1 & Stage 2）
+
+在保持原始证据不可变、三层隐私隔离、原生 ACL 检查与本机回环边界不变的前提下，0.7 引入了以下模块化能力：
+
+1. **存储与连接池（`crates/storage`）**：版本化 SQLite 迁移（`user_version` 1 → 2，新增四条窄/部分索引 `memories_target`、`memories_base`、`memories_active_normal`、`evidence_recorded_id` 与水位安全的 `prune_catalog_changes`）；长驻服务使用有界 SQLite 连接池（默认最多 4 个读连接 + 1 个串行写连接 + `PRAGMA data_version` 监视连接，保留每次事务路径 ACL 与身份核验及 128 条语句缓存），短生命周期 CLI 命令保持非池化；词法十六进制查找表与 release LTO/single-CGU/abort 配置。
+2. **模块化检索流水线（`crates/memory/src/pipeline/`）**：引入 `Retriever`、`Fusion`、`Reranker`、`PostFilter` trait 边界；`context_scored` 采用保留完整编号优先级的加权 RRF 与可配置相似度下限；紧预算下启用零模型 token-Jaccard MMR 去重；按账本身份隔离的 ACT-R 类别衰减热度；`context` 支持 `detail=index|summary|full` 渐进披露并新增 `read_items` 批量回读；零分配 `CountingWriter` 精确字节封包、水位/时间边界读缓存与 `export_if_changed` 空闲视图跳过。
+3. **量化增量向量索引（`crates/models/src/vector/`）**：`Models::vector_hits` 返回余弦相似度 `(id, similarity)` 并接入 `context_scored`；HNSW 支持 `F32`/`F16`/`I8` 量化（默认 `F16`），SQLite `ann_embeddings` 保持权威 f32；批量加载与在线增量增删替代全量重建；流式 SHA-256 校验与保存/加载消除 2× 峰值内存且不跨调用持有 Windows 文件句柄。
+4. **多协议模型层与混合路由（`crates/models/src/provider/`）**：引入 `ChatProvider` / `EmbeddingProvider` / `RerankProvider` trait 与 `Protocol`（`openai` / `ollama` / `anthropic` / `gemini`）、结构化 JSON Schema 输出及降级、可配置超时与遵循 #335 租约/时间边界的 429/5xx 退避重试、`rerank` 任务槽、按任务×隐私层混合路由及 `Models::probe` / `probe_all` 探测；保持 0.6 配置与 `desktop-models.json` 向后兼容。
+5. **标准对外接口、宿主注册表与 CLI（`crates/host/src/{server,adapters}/`、`apps/cli`）**：同一回环监听端口同时提供加密 `/rpc`（HTTP/1.1 Keep-Alive + 8 线程工作池 + `KeyCache`）、REST `/v1/*`（含 OpenAPI 3.1 [openapi.yaml](openapi.yaml)）和 Streamable HTTP `/mcp`（含只读 Resources、双语工具和 `capture` 权限写工具）；14 个宿主接入统一由 `HostAdapter` 静态注册表驱动，附带 Claude Code `PreCompact` 钩子与 [integrations/](../integrations/README.md) 可移植技能/插件模板；CLI 支持 `EVERNOOK_DATA_DIR`、`--format json|text`、`recall`、`remember`、`facts`、`doctor` 与 `models test`。
