@@ -1,6 +1,6 @@
 //! Loopback-only HTTP/1.1 REST v1 client with Bearer authentication and keep-alive reuse.
 use crate::types::*;
-use evernook_storage::{Error, Result, bounded_text};
+use evernook_storage::{Error, Result};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::{
@@ -32,7 +32,9 @@ impl EverNookClient {
             return Err("invalid_port".into());
         }
         let token = token.as_ref();
-        bounded_text(token, 128, false)?;
+        if token.is_empty() || token.len() > 128 || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("invalid_token".into());
+        }
         Ok(Self {
             port,
             token: token.to_owned(),
@@ -278,13 +280,19 @@ impl EverNookClient {
             return Attempt::Done(Err("service_unavailable".into()));
         }
 
-        let mut status_line = String::new();
-        match reader.read_line(&mut status_line) {
-            Ok(0) if reused => return Attempt::Stale,
-            Ok(0) => return Attempt::Done(Err("service_unavailable".into())),
-            Err(err) if reused && is_stale_error(err.kind()) => return Attempt::Stale,
-            Err(_) => return Attempt::Done(Err("service_unavailable".into())),
-            Ok(_) => {}
+        let status_line = match read_bounded_line(&mut reader, MAX_HEAD_BYTES) {
+            LineRead::Eof if reused => return Attempt::Stale,
+            LineRead::Eof => return Attempt::Done(Err("service_unavailable".into())),
+            LineRead::Error(err) if reused && is_stale_error(err.kind()) => return Attempt::Stale,
+            LineRead::Error(err) if err.kind() == io::ErrorKind::InvalidData => {
+                return Attempt::Done(Err("invalid_response".into()));
+            }
+            LineRead::Error(_) => return Attempt::Done(Err("service_unavailable".into())),
+            LineRead::TooLong => return Attempt::Done(Err("invalid_response".into())),
+            LineRead::Line(line) => line,
+        };
+        if !status_line.ends_with("\r\n") {
+            return Attempt::Done(Err("invalid_response".into()));
         }
 
         let Some(status_code) = status_line
@@ -298,32 +306,61 @@ impl EverNookClient {
         let mut head_bytes = status_line.len();
         let mut content_length: Option<usize> = None;
         let mut keep_alive = status_line.starts_with("HTTP/1.1 ");
+        let mut saw_close = false;
+        let mut saw_keep_alive = false;
         loop {
-            let mut line = String::new();
-            match reader.read_line(&mut line) {
-                Ok(0) => return Attempt::Done(Err("service_unavailable".into())),
-                Err(_) => return Attempt::Done(Err("service_unavailable".into())),
-                Ok(n) => head_bytes += n,
-            }
-            if head_bytes > MAX_HEAD_BYTES {
+            let remaining = MAX_HEAD_BYTES.saturating_sub(head_bytes);
+            if remaining == 0 {
                 return Attempt::Done(Err("invalid_response".into()));
             }
+            let line = match read_bounded_line(&mut reader, remaining) {
+                LineRead::Eof => return Attempt::Done(Err("service_unavailable".into())),
+                LineRead::Error(err) if err.kind() == io::ErrorKind::InvalidData => {
+                    return Attempt::Done(Err("invalid_response".into()));
+                }
+                LineRead::Error(_) => return Attempt::Done(Err("service_unavailable".into())),
+                LineRead::TooLong => return Attempt::Done(Err("invalid_response".into())),
+                LineRead::Line(line) => line,
+            };
+            head_bytes += line.len();
             if line == "\r\n" {
                 break;
+            }
+            if !line.ends_with("\r\n") {
+                return Attempt::Done(Err("invalid_response".into()));
             }
             if let Some((k, v)) = line.split_once(':') {
                 let key = k.trim();
                 let val = v.trim();
-                if key.eq_ignore_ascii_case("Content-Length") {
-                    content_length = val.parse().ok();
+                if key.eq_ignore_ascii_case("Transfer-Encoding") {
+                    return Attempt::Done(Err("invalid_response".into()));
+                } else if key.eq_ignore_ascii_case("Content-Length") {
+                    if content_length.is_some()
+                        || val.is_empty()
+                        || !val.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        return Attempt::Done(Err("invalid_response".into()));
+                    }
+                    let Ok(parsed) = val.parse() else {
+                        return Attempt::Done(Err("invalid_response".into()));
+                    };
+                    content_length = Some(parsed);
                 } else if key.eq_ignore_ascii_case("Connection") {
-                    if val.eq_ignore_ascii_case("close") {
-                        keep_alive = false;
-                    } else if val.eq_ignore_ascii_case("keep-alive") {
-                        keep_alive = true;
+                    for item in val.split(',') {
+                        let item = item.trim();
+                        if item.eq_ignore_ascii_case("close") {
+                            saw_close = true;
+                        } else if item.eq_ignore_ascii_case("keep-alive") {
+                            saw_keep_alive = true;
+                        }
                     }
                 }
             }
+        }
+        if saw_close {
+            keep_alive = false;
+        } else if saw_keep_alive {
+            keep_alive = true;
         }
 
         let Some(len) = content_length else {
@@ -370,6 +407,29 @@ impl EverNookClient {
 enum Attempt<T> {
     Done(Result<T>),
     Stale,
+}
+
+enum LineRead {
+    Eof,
+    Line(String),
+    TooLong,
+    Error(io::Error),
+}
+
+fn read_bounded_line(reader: &mut BufReader<TcpStream>, max_bytes: usize) -> LineRead {
+    let mut line = String::new();
+    let limit = max_bytes.saturating_add(1) as u64;
+    match reader.by_ref().take(limit).read_line(&mut line) {
+        Ok(0) => LineRead::Eof,
+        Ok(n) => {
+            if n > max_bytes || !line.ends_with('\n') {
+                LineRead::TooLong
+            } else {
+                LineRead::Line(line)
+            }
+        }
+        Err(err) => LineRead::Error(err),
+    }
 }
 
 fn is_stale_error(kind: io::ErrorKind) -> bool {

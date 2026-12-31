@@ -217,9 +217,9 @@ fn tools(include_extended: bool, can_write: bool) -> Value {
         ));
         list.push(tool(
             "forget",
-            "Suppress (hide) a non-secret evidence record owned by this caller's entry so it no longer appears in recall (requires capture scope; never purges or touches other entries). 隐藏当前入口自己保存的一条非封存原话，使其不再参与召回（需要 capture 权限；仅限本入口，不执行永久清除）。",
+            "Suppress (hide) a Normal (privacy=0) evidence record owned by this caller's entry so it no longer appears in recall (requires capture scope; never touches Private/Secret records, purges, or other entries). 隐藏当前入口自己保存的一条普通（privacy=0）原话，使其不再参与召回（需要 capture 权限；仅限本入口普通原话，不触碰私密/封存原话，也不执行永久清除）。",
             json!({
-                "evidence_id":{"type":"string","description":"ID of the caller-owned evidence record to hide. 要隐藏的本入口原话 ID。"}
+                "evidence_id":{"type":"string","description":"ID of the caller-owned Normal (privacy=0) evidence record to hide. 要隐藏的本入口普通原话 ID。"}
             }),
             &["evidence_id"],
             false,
