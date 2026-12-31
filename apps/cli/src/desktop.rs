@@ -66,7 +66,12 @@ impl Owner<'_> {
                     Models::probe(&msg)
                 }
             }
-            "review" | "inspect" | "decide" | "revise" | "withdraw" => owner(self.book, op, &msg),
+            "review" | "inspect" | "decide" | "revise" => owner(self.book, op, &msg),
+            "withdraw" => {
+                let res = owner(self.book, op, &msg)?;
+                evernook_memory::invalidate_read_cache(&self.book.identity);
+                Ok(res)
+            }
             "profiles" | "flush" if empty => {
                 Ok(json!({"profiles":self.service.profiles(op=="flush")?}))
             }

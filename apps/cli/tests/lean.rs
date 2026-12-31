@@ -56,7 +56,7 @@ fn installed_reader_only_accepts_stdio_and_discovers_read_only_tools() {
     let lines = String::from_utf8(out.stdout).unwrap();
     let list: Value = serde_json::from_str(lines.lines().nth(1).unwrap()).unwrap();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 6);
     assert!(
         tools
             .iter()

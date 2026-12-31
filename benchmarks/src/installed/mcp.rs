@@ -39,8 +39,16 @@ impl Reader {
             .map(|v| text(&v["name"]))
             .collect::<Result<HashSet<_>>>()?;
         ensure(
-            tools.len() == 4
-                && names == HashSet::from(["recall", "read_fact", "read_topic", "memory_map"])
+            tools.len() == 6
+                && names
+                    == HashSet::from([
+                        "recall",
+                        "read_fact",
+                        "read_topic",
+                        "memory_map",
+                        "read_items",
+                        "entity",
+                    ])
                 && tools
                     .iter()
                     .all(|t| t["annotations"]["readOnlyHint"] == true),
