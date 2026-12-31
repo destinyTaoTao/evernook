@@ -55,7 +55,14 @@ function setupModels() {
     $("model-save").disabled = unavailable || !dirty || (needsConsent && !consent.checked);
     $("model-restore").hidden = !dirty;
     $("model-restore").disabled = unavailable;
-    for (const id of probeButtonIds) $(id).disabled = unavailable || mode.value === "off";
+    const off = mode.value === "off";
+    $("model-probe").disabled = unavailable || off || (mode.value === "remote" && !consent.checked);
+    $("model-local-probe").disabled = unavailable || off || mode.value !== "remote" || !localEnabled.checked;
+    for (const task of tasks) {
+      const m = routeMode(task);
+      $("route-" + task + "-probe").disabled = unavailable || off ||
+        (m !== "local" && m !== "remote") || (m === "remote" && !consent.checked);
+    }
     const canOrganize = saved && saved.mode !== "off" &&
       (saved.micro || saved.dream || Boolean(saved.routes?.micro || saved.routes?.dream));
     $("organize").disabled = unavailable || running || dirty || !canOrganize;
@@ -88,7 +95,7 @@ function setupModels() {
         $("route-" + task + "-mode").disabled = off || !(task === "micro" ? micro.checked : dream.checked);
       }
     }
-    $("model-authorization").hidden = !anyRemote || !dirty;
+    $("model-authorization").hidden = !anyRemote;
     $("schedule").hidden = at.disabled = !dream.checked;
     $("model-hint").textContent = dirty ? "设置尚未保存" : anyRemote ? "已授权上述远端任务" : "";
     sync();
@@ -270,6 +277,7 @@ function setupModels() {
 
   function probeDraft(prefix, remote, statusId) {
     return run(async () => {
+      if (remote && !consent.checked) throw "remote_consent_required";
       const base_url = $(prefix + "-url").value.trim();
       const model = $(prefix + "-name").value.trim();
       const key_env = $(prefix + "-env").value.trim();
@@ -277,6 +285,7 @@ function setupModels() {
       const secs = parseTimeout($(prefix + "-timeout").value);
       checkEndpoint(base_url, model, key_env, remote, false);
       const payload = {op:"model_probe", base_url, remote};
+      if (remote) payload.consent = true;
       if (model) payload.model = model;
       if (key_env) payload.key_env = key_env;
       if (proto !== "openai") payload.protocol = proto;
@@ -318,8 +327,10 @@ function setupModels() {
   }
 
   $("model-form").oninput = event => {
-    if (event.target !== consent) consent.checked = false;
-    dirty = true;
+    if (event.target !== consent) {
+      consent.checked = false;
+      dirty = true;
+    }
     feedback("model-status", "");
     clearProbes();
     fields();

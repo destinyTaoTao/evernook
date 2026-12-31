@@ -5,12 +5,22 @@ const bodies = document.querySelectorAll("main section");
 const tabs = document.querySelectorAll("[data-tab]");
 const encoder = new TextEncoder();
 const hosts = {
-  codex: ["Codex", "config.toml", "将 hooks.json 合入专用配置后，在 /hooks 核对并信任。"],
-  claude: ["Claude Code", ".mcp.json", "用 --settings 加载 settings.json 中的钩子。"],
-  opencode: ["OpenCode", "opencode.json", "完整问答需要由宿主调用 agent-submit 提交。"],
-  dsh: ["dsh", "dsh.json", "在下方单独选择一份完整日志，才会开始采集。"],
-  generic: ["通用 MCP", "mcp.json", "完整问答需要由宿主调用 agent-submit 提交。"]
+  codex: ["Codex", "config.toml", "将 hooks.json 合入专用配置后，在 /hooks 核对并信任。", true],
+  claude: ["Claude Code", ".mcp.json", "用 --settings 加载 settings.json 中的钩子。", true],
+  opencode: ["OpenCode", "opencode.json", "完整问答需要由宿主调用 agent-submit 提交。", true],
+  dsh: ["dsh", "dsh.json", "在下方单独选择一份完整日志，才会开始采集。", true],
+  generic: ["通用 MCP", "mcp.json", "完整问答需要由宿主调用 agent-submit 提交。", true],
+  cursor: ["Cursor", "mcp.json", "该宿主当前仅支持只读 MCP。", false],
+  windsurf: ["Windsurf", "mcp_config.json", "该宿主当前仅支持只读 MCP。", false],
+  vscode: ["VS Code / GitHub Copilot", "mcp.json", "该宿主当前仅支持只读 MCP。", false],
+  cline: ["Cline", "cline_mcp_settings.json", "该宿主当前仅支持只读 MCP。", false],
+  roo: ["Roo Code", "mcp.json", "该宿主当前仅支持只读 MCP。", false],
+  "claude-desktop": ["Claude Desktop", "claude_desktop_config.json", "该宿主当前仅支持只读 MCP。", false],
+  zed: ["Zed", "settings.json", "该宿主当前仅支持只读 MCP。", false],
+  openclaw: ["OpenClaw", "openclaw.json", "该宿主当前仅支持只读 MCP。", false],
+  "gemini-cli": ["Gemini CLI", "settings.json", "该宿主当前仅支持只读 MCP。", false]
 };
+let hostsSynced = false;
 const errors = {
   port_busy: "本机端口 18765 已占用。请先退出旧版忆栖或占用该端口的服务。",
   missing_core: "缺少忆栖内核，请重新安装完整应用。记忆目录不会被覆盖。",
@@ -145,7 +155,10 @@ function sync() {
   $("save").disabled = !online || busy || !$("text").value.trim() || byteLength() > 4096;
   const current = profiles.find(item => item.entry === selected);
   const fixed = current && current.capture !== "off";
-  for (const input of $("pair").elements.capture) input.disabled = busy || !!fixed || !checked;
+  const supportsCapture = Boolean(hosts[selected]?.[3]);
+  for (const input of $("pair").elements.capture) {
+    input.disabled = busy || !!fixed || !checked || (!supportsCapture && input.value !== "off");
+  }
   $("generate").disabled = !online || busy || !checked || !!current?.error || (selected === "dsh" && follower.running());
   follower.sync();
   $("profile-folder").disabled = busy || !online;
@@ -419,13 +432,17 @@ function setupCapture() {
 }
 
 function permission() {
-  $("permission").textContent = {
-    off: "助手只能读取允许召回的普通记忆，不会自动保存对话。",
-    normal: "加载采集配置后，完整问答可被其他已授权助手召回。请只在专用会话启用。",
-    private: "加载采集配置后，问答仅供本机授权查看。助手的只读工具仍只能查询普通记忆。"
-  }[capture()];
-  if (selected === "dsh" && capture() !== "off") {
-    $("permission").textContent = "生成配置仅授权采集" + captureLabels[capture()] + "，需要另行选择日志才会写入。";
+  if (!hosts[selected]?.[3]) {
+    $("permission").textContent = "该宿主当前仅支持只读 MCP，助手只能读取允许召回的普通记忆，不会自动保存对话。";
+  } else {
+    $("permission").textContent = {
+      off: "助手只能读取允许召回的普通记忆，不会自动保存对话。",
+      normal: "加载采集配置后，完整问答可被其他已授权助手召回。请只在专用会话启用。",
+      private: "加载采集配置后，问答仅供本机授权查看。助手的只读工具仍只能查询普通记忆。"
+    }[capture()];
+    if (selected === "dsh" && capture() !== "off") {
+      $("permission").textContent = "生成配置仅授权采集" + captureLabels[capture()] + "，需要另行选择日志才会写入。";
+    }
   }
   const existing = profiles.find(item => item.entry === selected);
   $("generate").textContent = existing && existing.capture === capture() ? "核对配置" : "生成配置";
@@ -453,14 +470,15 @@ function showActivity(row) {
 function selectHost(host) {
   $("capture-consent").checked = false;
   feedback("capture-status", "");
-  selected = host;
-  for (const button of $("host-list").children) button.setAttribute("aria-pressed", String(button.value === host));
-  const row = profiles.find(item => item.entry === host);
+  selected = hosts[host] ? host : "codex";
+  for (const button of $("host-list").children) button.setAttribute("aria-pressed", String(button.value === selected));
+  const info = hosts[selected];
+  const row = profiles.find(item => item.entry === selected);
   const badge = $("agent-badge");
   const metrics = $("agent-metrics");
-  $("agent-heading").textContent = hosts[host][0];
-  $("agent-file").textContent = hosts[host][1];
-  $("pair").elements.capture.value = row?.capture || "off";
+  $("agent-heading").textContent = info[0];
+  $("agent-file").textContent = info[1];
+  $("pair").elements.capture.value = info[3] ? (row?.capture || "off") : "off";
   $("profile-folder").hidden = !row;
   showActivity(checked && row && rowHealthy(row) ? row : null);
 
@@ -486,17 +504,51 @@ function selectHost(host) {
     $("metric-recall").textContent = "正常";
     $("metric-capture").textContent = captureLabels[row.capture] || row.capture;
     $("metric-queue").textContent = row.capture === "off" ? "未开启" : "待答 " + row.pending + " · 待发 " + row.ready;
-    $("agent-summary").textContent = "请将 " + hosts[host][1] + " 合入宿主专用配置。" +
-      (row.capture === "off" ? "" : hosts[host][2]);
+    $("agent-summary").textContent = "请将 " + info[1] + " 合入宿主专用配置。" +
+      (row.capture === "off" ? "" : info[2]);
   }
   syncHostDots();
   permission();
   sync();
 }
 
+function renderHostList() {
+  const buttons = Object.entries(hosts).map(([host, description]) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.value = host;
+    const dot = document.createElement("i");
+    dot.className = "host-dot";
+    dot.setAttribute("aria-hidden", "true");
+    button.append(dot, document.createTextNode(description[0]));
+    button.onclick = () => { feedback("agent-status", ""); selectHost(host); };
+    return button;
+  });
+  $("host-list").replaceChildren(...buttons);
+  syncHostDots();
+}
+
+async function syncHostCatalog() {
+  if (hostsSynced) return;
+  try {
+    const reply = await invoke({ op: "hosts" });
+    if (Array.isArray(reply?.hosts) && reply.hosts.length) {
+      for (const item of reply.hosts) {
+        if (!item?.id || !item?.name || !item?.file) continue;
+        const writable = Array.isArray(item.capture) && item.capture.length > 0;
+        const existingHint = hosts[item.id]?.[2];
+        hosts[item.id] = [item.name, item.file, existingHint || item.hint || "", writable];
+      }
+      hostsSynced = true;
+      renderHostList();
+    }
+  } catch { /* Keep the built-in 14-host catalog when the pipe omits hosts. */ }
+}
+
 async function inspect(flush, checkFollower = true) {
   checked = false;
   selectHost(selected);
+  await syncHostCatalog();
   const result = await invoke({ op: flush ? "flush" : "profiles" });
   profiles = result.profiles;
   checked = true;
@@ -511,17 +563,7 @@ async function inspect(flush, checkFollower = true) {
   }
 }
 
-for (const [host, description] of Object.entries(hosts)) {
-  const button = document.createElement("button");
-  button.type = "button";
-  button.value = host;
-  const dot = document.createElement("i");
-  dot.className = "host-dot";
-  dot.setAttribute("aria-hidden", "true");
-  button.append(dot, document.createTextNode(description[0]));
-  button.onclick = () => { feedback("agent-status", ""); selectHost(host); };
-  $("host-list").append(button);
-}
+renderHostList();
 $("pair").onchange = permission;
 $("pair").onsubmit = event => {
   event.preventDefault();
