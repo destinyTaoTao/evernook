@@ -831,6 +831,7 @@ export function apply(ctx) {
       || args.previous !== true || args.include_quotes !== state.history.quotes
       || args.previous_for !== state.history.previousFor)) return denied;
     // Include Python's strip() whitespace so blank queries cannot list a topic's contents.
+    if (name === recall && state.current && args?.as_of != null) return denied;
     if (name === recall && (typeof args?.query !== "string"
       || !/[^\s\p{White_Space}\u001c-\u001f]/u.test(args.query) || state.empty.has(queryId(args)))) return denied;
     // Permission probes carry no execution token.
@@ -901,7 +902,8 @@ export function apply(ctx) {
         if (body) state.emptyReply = { callId, body };
       }
     }
-    if (state.current && name === recall && args.topic == null && !state.batch && !state.pending.size
+    if (state.current && name === recall && args.topic == null && args.as_of == null && receipt.as_of == null
+      && (args.detail ?? "full") === "full" && (receipt.detail ?? "full") === "full" && !state.batch && !state.pending.size
       && matchesCurrent(state.current.parts, receipt)) {
       state.stopped = true;
       const body = plainText(result);

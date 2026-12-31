@@ -424,12 +424,6 @@ impl<'a> Session<'a> {
             }
             Err(error) => return Err(error),
         };
-        if name == "recall" && matches!(args["detail"].as_str(), Some("index" | "summary")) {
-            return Ok(tool_result(
-                serde_json::to_string_pretty(&bundle)?,
-                Some(bundle),
-            ));
-        }
         self.present(name, args, budget, bundle)
     }
 

@@ -230,6 +230,82 @@ fn scope_and_empty_receipts_never_echo_the_invalid_topic_or_broaden_access() {
 }
 
 #[test]
+fn disclosure_and_historical_receipts_keep_scope_and_never_assert_a_current_item() {
+    let tmp = tempfile::tempdir().unwrap();
+    let book = evernook_storage::Ledger::create(tmp.path().join("fixture")).unwrap();
+    let token = book.pair("reader", &["recall"]).unwrap();
+    let server = crate::serve(&book, 0, |_, _, args| {
+        let mut row = json!({"kind":"fact", "id":"visible-id", "text":"入口在南门",
+            "sources":[{"id":"e1"}], "fact_key":"fact:11111111111111111111111111111111"});
+        if args["detail"] == "index" {
+            row.as_object_mut().unwrap().remove("text");
+            row["abstract"] = json!("南门索引");
+        }
+        let mut bundle = json!({"memories":[row], "truncated":false});
+        for field in ["detail", "as_of"] {
+            if args[field].is_string() {
+                bundle[field] = args[field].clone();
+            }
+        }
+        if args["query"] == "none" {
+            bundle["memories"] = json!([]);
+        }
+        if args["query"] == "long" {
+            bundle["memories"][0]["text"] = json!("长".repeat(256));
+        }
+        Ok(bundle)
+    })
+    .unwrap();
+    let client = Client::new(server.port(), &token).unwrap();
+    let at = "2025-01-01T00:00:00Z";
+    let frames = exchange(
+        &client,
+        vec![
+            call("recall", json!({"query":"入口","as_of":at})),
+            call(
+                "recall",
+                json!({"query":"入口","as_of":at,"format":"markdown"}),
+            ),
+            call(
+                "recall",
+                json!({"query":"入口","detail":"index","format":"markdown"}),
+            ),
+            call("recall", json!({"query":"入口","detail":"summary"})),
+            call("recall", json!({"query":"none","detail":"index"})),
+            call(
+                "recall",
+                json!({"query":"long","detail":"summary","format":"markdown","budget":512}),
+            ),
+        ],
+    );
+    let receipts: Vec<_> = frames
+        .iter()
+        .map(|frame| &frame["result"]["structuredContent"])
+        .collect();
+    for receipt in &receipts {
+        assert!(!receipt.is_null());
+        assert!(receipt.get("current_item").is_none());
+        assert!(receipt.get("previous_check").is_none());
+    }
+    for receipt in &receipts[..2] {
+        assert_eq!(receipt["as_of"], at);
+    }
+    assert!(receipts[1]["markdown"].as_str().unwrap().contains(at));
+    let markdown = receipts[2]["markdown"].as_str().unwrap();
+    assert!(markdown.contains("visible-id") && markdown.contains("南门索引"));
+    assert!(!markdown.contains("入口在南门"));
+    assert_eq!(
+        receipts[2]["fact_keys"],
+        json!(["fact:11111111111111111111111111111111"])
+    );
+    assert_eq!(receipts[3]["memories"][0]["id"], "visible-id");
+    assert_eq!(receipts[4]["exhausted"], true);
+    assert_eq!(receipts[4]["empty_reason"], "no_visible_results");
+    assert_eq!(receipts[5]["truncated"], true);
+    assert!(receipts[5].get("fact_keys").is_none());
+}
+
+#[test]
 fn location_filter_limits_visible_keys_without_discarding_pinned_or_shared_sources() {
     let tmp = tempfile::tempdir().unwrap();
     let ledger = evernook_storage::Ledger::create(tmp.path().join("fixture")).unwrap();

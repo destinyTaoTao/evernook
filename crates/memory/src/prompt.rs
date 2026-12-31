@@ -36,7 +36,14 @@ fn string<'a>(row: &'a Value, name: &str) -> &'a str {
 }
 
 pub fn compact_context(bundle: &Value) -> Value {
+    // Disclosure cards already have a bounded schema. Preserve their IDs and abstracts.
+    if matches!(bundle["detail"].as_str(), Some("index" | "summary")) {
+        return bundle.clone();
+    }
     let mut result = json!({});
+    if bundle["as_of"].is_string() {
+        result["as_of"] = bundle["as_of"].clone();
+    }
     let mut labels = HashMap::new();
     let mut source = |row: &Value| {
         let n = labels.len() + 1;
@@ -295,11 +302,29 @@ pub fn render_recall_markdown(
     keys: Option<&mut Vec<String>>,
 ) -> (String, bool) {
     let compact = compact_context(bundle);
-    let mut markdown = Markdown::new("记忆召回", bundle, budget, keys);
+    let title = match bundle["as_of"].as_str() {
+        Some(at) => format!("记忆召回 · 历史视图（{at}）"),
+        None => "记忆召回".to_owned(),
+    };
+    let mut markdown = Markdown::new(&title, bundle, budget, keys);
     let mut matched = false;
     for &layer in LAYERS {
         for row in items(&compact[layer]) {
             matched = true;
+            if let Some(detail @ ("index" | "summary")) = compact["detail"].as_str() {
+                let text = if detail == "index" {
+                    "abstract"
+                } else {
+                    "text"
+                };
+                let prefix = format!("{detail} · {layer} · {}", string(row, "id"));
+                markdown.append(
+                    &memory_line(row, &prefix, string(row, text)),
+                    fact_key(row),
+                    false,
+                );
+                continue;
+            }
             let prefix = if layer == "evidence" {
                 let mut text = format!("原话 {} · {}", string(row, "source"), string(row, "role"));
                 if row["excerpt"] == true {

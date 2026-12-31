@@ -191,6 +191,8 @@ for (const [question, receipt, args, expected] of [
   ["查询我给楠木讲堂选的背景颜色，现在用哪个？", {
     current_item: { kind: "user", text: "楠木讲堂的背景颜色用天蓝。" } }, {}, []],
   [now, { ...present, truncated: true }, {}, [recall]],
+  [now, { ...present, as_of: "2025-01-01T00:00:00Z" }, {}, [recall]],
+  [now, present, { detail: "summary" }, [recall]],
   [now, present, { topic: "预约" }, [recall]],
   [now, { ...present, fact_keys: [key, wrong] }, {}, [recall]],
   [now, { current_item: ticket }, {}, [recall]],
@@ -209,6 +211,7 @@ for (const [question, receipt, args, expected] of [
 ]) {
   a.start(14);
   a.claim(14, user(question));
+  if (question === now) blocked(recall, a.agent, { query: "检票入口", as_of: "2025-01-01T00:00:00Z" });
   issue(recall, { query: "检票入口", ...args })(receipt);
   assert.deepEqual(a.visible(), expected, question);
   if (!expected.includes(fact)) blocked(fact, a.agent, { slot: key, previous: true });

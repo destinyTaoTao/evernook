@@ -257,6 +257,66 @@ fn authenticated_service_restricts_rpc_and_recovers_after_an_interrupted_session
 }
 
 #[test]
+fn local_recall_scopes_sparse_and_deep_originals_to_visible_topic_references() {
+    let d = TempDir::new().unwrap();
+    let path = d.path().join("topic-ledger");
+    let root = path.to_str().unwrap();
+    run(&["init", root], "");
+    let note = |topic: &str, text: &str, privacy: &str| {
+        run(
+            &["note", root, "--topic", topic, "--privacy", privacy],
+            text,
+        )["id"]
+            .clone()
+    };
+    let recall = |options: &[&str]| {
+        let mut args = vec!["recall", "TP-408", "--data-dir", root];
+        args.extend_from_slice(options);
+        run(&args, "")
+    };
+    let work = note("工作项目", "项目编号 TP-408", "normal");
+    let home = note("日常生活", "取件编号 TP-408", "normal");
+    let private = note("工作项目", "内部编号 TP-408", "private");
+    let expired = evernook_storage::Ledger::open(&path).unwrap().write(|db| {
+        let text = "已过期的工单 TP-408";
+        let (id, _) = evernook_storage::capture_local(db, "@notes", &json!({
+            "session":"topic","source":"expired","role":"user","text":text
+        }))?;
+        evernook_memory::propose(db, &json!({
+            "kind":"episode", "slot":"old", "topic":"工作项目", "text":text, "materialize":true,
+            "valid_at":"2021-01-01T00:00:00Z", "expires_at":"2022-01-01T00:00:00Z",
+            "refs":[{"id":id, "start":0, "end":text.chars().count(), "quote":text}]
+        }))?;
+        Ok(id)
+    }).unwrap();
+
+    let sparse = recall(&["--topic", "工作项目"]);
+    assert_eq!(sparse["memories"].as_array().unwrap().len(), 1);
+    assert_eq!(sparse["evidence"].as_array().unwrap().len(), 1);
+    assert_eq!(sparse["evidence"][0]["id"], work);
+    let missing = recall(&["--topic", "个人兴趣", "--deep"]);
+    assert_eq!(missing["memories"], json!([]));
+    assert_eq!(missing["evidence"], json!([]));
+
+    let second = note("工作项目", "第二份报告 TP-408", "normal");
+    let deep = recall(&["--topic", "工作项目", "--deep", "--private"]);
+    let evidence = deep["evidence"].as_array().unwrap();
+    assert_eq!(evidence.len(), 3);
+    for expected in [work, second, private] {
+        assert!(evidence.iter().any(|row| row["id"] == expected));
+    }
+    assert!(!deep.to_string().contains(&expired));
+    let all = recall(&["--deep"]);
+    assert!(
+        all["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == home)
+    );
+}
+
+#[test]
 fn modernized_cli_supports_env_data_dir_inline_args_recall_facts_doctor_and_models_test() {
     let d = TempDir::new().unwrap();
     let data = d.path().join("modern-ledger");

@@ -372,26 +372,36 @@ pub fn recall_local(
         }
 
         if (deep || memories_out.len() < 2) && !fts_expr.is_empty() {
-            let mut stmt = db.prepare(
-                "SELECT e.id, e.role, e.occurred, e.privacy, e.body
+            // Match the topic against current visible citations before ranking,
+            // including sources whose memory summary did not match the query.
+            let sql = format!(
+                "{proj} SELECT e.id, e.role, e.occurred, e.privacy, e.body
                  FROM original_search s
                  JOIN evidence e ON e.rowid = s.rowid
-                 WHERE original_search MATCH ?1
-                   AND e.hidden = 0 AND e.privacy <= ?2
+                 WHERE original_search MATCH ?4
+                   AND e.hidden = 0 AND e.privacy <= ?1
                    AND NOT EXISTS (SELECT 1 FROM approval_intents a WHERE a.evidence = e.id)
+                   AND (?5 IS NULL OR e.id IN (
+                       SELECT r.evidence FROM visible v JOIN refs r ON r.memory = v.id
+                       WHERE v.topic = ?5
+                   ))
                  ORDER BY s.rank, e.recorded DESC
-                 LIMIT 12",
-            )?;
+                 LIMIT 12"
+            );
+            let mut stmt = db.prepare(&sql)?;
             evidence_out = stmt
-                .query_map(rusqlite::params![&fts_expr, tier], |r| {
-                    Ok(json!({
-                        "id": r.get::<_, String>(0)?,
-                        "role": r.get::<_, String>(1)?,
-                        "occurred_at": r.get::<_, String>(2)?,
-                        "privacy": r.get::<_, i64>(3)?,
-                        "text": r.get::<_, String>(4)?,
-                    }))
-                })?
+                .query_map(
+                    rusqlite::params![tier, &at, None::<&str>, &fts_expr, topic],
+                    |r| {
+                        Ok(json!({
+                            "id": r.get::<_, String>(0)?,
+                            "role": r.get::<_, String>(1)?,
+                            "occurred_at": r.get::<_, String>(2)?,
+                            "privacy": r.get::<_, i64>(3)?,
+                            "text": r.get::<_, String>(4)?,
+                        }))
+                    },
+                )?
                 .collect::<rusqlite::Result<_>>()?;
         }
 

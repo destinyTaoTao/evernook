@@ -210,7 +210,9 @@ impl Session<'_> {
             _ => {}
         }
         let query = args["query"].as_str().unwrap_or_default();
-        let general = self.compact && args["topic"].is_null();
+        let slim = matches!(args["detail"].as_str(), Some("index" | "summary"));
+        let historical = args["as_of"].is_string() || bundle["as_of"].is_string();
+        let general = self.compact && args["topic"].is_null() && !historical && !slim;
         if general {
             focus_place(&mut bundle, query);
         }
@@ -219,13 +221,13 @@ impl Session<'_> {
             let (rendered, truncated) =
                 render_recall_markdown(&bundle, budget, self.matched.then_some(&mut keys));
             let mut result = json!({"markdown":rendered});
-            if self.matched && truncated {
+            if truncated {
                 result["truncated"] = json!(true);
             }
             (result, Some(rendered))
         } else {
             (
-                if self.compact {
+                if self.compact && !slim {
                     compact_context(&bundle)
                 } else {
                     bundle.clone()
@@ -233,6 +235,11 @@ impl Session<'_> {
                 None,
             )
         };
+        for field in ["as_of", "detail"] {
+            if bundle[field].is_string() {
+                reply[field] = bundle[field].clone();
+            }
+        }
         if LAYERS
             .iter()
             .all(|k| bundle[*k].as_array().is_none_or(Vec::is_empty))
