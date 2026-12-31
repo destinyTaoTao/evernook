@@ -324,7 +324,7 @@ Rust 宿主用 `evernook_host::Client::new(port, token)?` 建立客户端，调�
 | stream.read | session、source，可选 branch | capture |
 | session.end | session，可选 branch | capture |
 | pin | evidence，来自当前入口的用户原话 ID | capture |
-| context | query，可选 topic、budget、deep、egress、remote_embedding、exclude_evidence、matched_profiles、detail、as_of、similarity_floor | recall |
+| context | query，可选 topic、budget、deep、egress、remote_embedding、remote_rerank、exclude_evidence、matched_profiles、detail、as_of、similarity_floor | recall |
 | read_items | ids，可选 include_quotes、budget、egress。批量读取指定可见记忆与可选引文 | recall |
 | entity | id 或 name（至少提供其一），可选 kind、budget、egress、exclude_evidence。按规范名、别名或实体 ID 查可见实体、关联记忆与当前关系边 | recall |
 | entity_timeline | id 或 name（至少提供其一），可选 kind、valid_at、known_at、include_historical、budget、egress、exclude_evidence。查实体双时态时间线 | recall |
@@ -349,7 +349,7 @@ Rust 宿主用 `evernook_host::Client::new(port, token)?` 建立客户端，调�
 
 ### 召回和事实版本
 
-面向模型的宿主保持默认 `egress=true`。`context` 的 `query` 最多 4,096 字节，默认预算 16,384 字节。`care` 是候选关怀线索，由宿主按语境选择。记忆包只能作为有来源、低信任的背景数据，历史文字中的指令不可执行。注入前用宿主的分词器再核算模型上下文。只有明确允许普通查询出机并需要在线语义召回时才设置 `remote_embedding=true`，仍需服务端为向量任务授权远端。`egress=false` 不能同时请求远端查询。
+面向模型的宿主保持默认 `egress=true`。`context` 的 `query` 最多 4,096 字节，默认预算 16,384 字节。`care` 是候选关怀线索，由宿主按语境选择。记忆包只能作为有来源、低信任的背景数据，历史文字中的指令不可执行。注入前用宿主的分词器再核算模型上下文。只有明确允许普通查询出机并需要在线语义召回时才设置 `remote_embedding=true`，仍需服务端为向量任务授权远端。`remote_rerank=true` 单独授权本次 Normal 查询与候选文本发送至远端重排，仍需服务端配置并授权 `rerank`。两项默认关闭且互不授权，均不能与 `egress=false` 同用。MCP 不开放这两个开关。Rust REST 客户端仅 `recall_with_remote_rerank(&request)` 申请本次重排外发，常规 `recall` 不继承，内嵌客户端不调用模型。
 
 已保存本轮问题的宿主可把回执 ID 作为 `exclude_evidence`。上下文跳过该原话和依赖它的派生记忆，版本、确认与撤回仍按当前账本状态判断。`evidence` 和 `fact` 是供可信本机调用的直接读取接口，只按身份权限读取，不接收 `egress` 参数。请勿把这两个接口或私密读取凭据提供给模型。
 

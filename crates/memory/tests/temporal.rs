@@ -205,6 +205,42 @@ fn temporal_query_router_boosts_explicit_and_relative_windows_against_ledger_cal
 }
 
 #[test]
+fn matched_host_recalls_calendar_windows_without_widening_direct_lookups() {
+    let f = Book::create();
+    let (_, march) = publish_at(
+        &f,
+        "episode",
+        "sprint.mar",
+        "归档检索基准压测日志。",
+        "2026-03-10T11:00:00+08:00",
+        "2026-03-10T11:00:00+08:00",
+        0,
+        json!({}),
+    );
+    let recall = |query: &str, anchor: &str| {
+        f.recall(
+            "context",
+            json!({"query":query,"matched_profiles":true,"egress":true,
+                   "budget":16384,"as_of":anchor}),
+        )
+        .unwrap()
+    };
+    let april = "2026-04-14T16:30:00Z";
+    for query in ["what happened in March?", "上个月做了什么？"] {
+        assert_eq!(
+            memory_ids(&recall(query, april)),
+            [march.as_str()],
+            "{query}"
+        );
+    }
+    for query in ["上个月的 JM-808", "上个月的项目现在用哪个库？"] {
+        assert!(memory_ids(&recall(query, april)).is_empty(), "{query}");
+    }
+    let agenda = recall("今天需要催办哪些事情？", "2026-03-10T11:00:00+08:00");
+    assert!(memory_ids(&agenda).is_empty());
+}
+
+#[test]
 fn as_of_resolves_point_in_time_facts_across_change_correct_expiry_and_topic_modes() {
     let f = Book::create();
 

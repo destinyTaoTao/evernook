@@ -249,6 +249,29 @@ fn loopback_rest_client_covers_all_typed_endpoints_and_keep_alive() -> Result<()
 }
 
 #[test]
+fn remote_rerank_requires_a_single_explicit_sdk_call() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let engine = EmbeddedEngine::create(tmp.path().join("sdk-rerank"))?;
+    let token = engine.pair("reader", &["recall"])?;
+    let server = serve(engine.ledger(), 0, |_, op, args| {
+        assert_eq!(op, "context");
+        Ok(json!({"retrieval": if args["remote_rerank"] == true {"opt_in"} else {"local"}}))
+    })?;
+    let client = EverNookClient::new(server.port(), &token)?;
+    let mut req = RecallRequest::new("synthetic");
+    req.remote_embedding = Some(true);
+    assert_eq!(client.recall(&req)?.retrieval, "local");
+    assert_eq!(client.recall_with_remote_rerank(&req)?.retrieval, "opt_in");
+    assert_eq!(client.recall(&req)?.retrieval, "local");
+    req.egress = Some(false);
+    assert_eq!(
+        client.recall_with_remote_rerank(&req).unwrap_err().0,
+        "invalid_remote_rerank"
+    );
+    Ok(())
+}
+
+#[test]
 fn catalog_resumes_pruned_feed_without_skipping_concurrent_changes() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let engine = EmbeddedEngine::create(tmp.path().join("sdk-rescan"))?;

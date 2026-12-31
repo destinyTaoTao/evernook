@@ -284,12 +284,8 @@ impl<'a> Request<'a> {
             scope.ceiling,
             scope.exclude,
         )?;
-        let route = temporal::route_query(
-            self.query,
-            &codes,
-            anchor,
-            self.matched || originals::is_situated_cue(self.query),
-        );
+        let situated = originals::is_situated_cue(self.query);
+        let route = temporal::route_query(self.query, &codes, anchor, situated);
         let exact = route.exact;
         let matching = search::lexical(scope, &expression, &codes)?;
         let skipped = self.preface(scope, &mut packet, &expression, exact)?;
@@ -308,13 +304,21 @@ impl<'a> Request<'a> {
             None
         };
         let floor = self.similarity_floor.unwrap_or(DEFAULT_SIMILARITY_FLOOR);
-        let graph_hits = if self.matched {
-            // Directed lookup mode relies on strict lexical/object filters.
-            Vec::new()
+        // Installed hosts match profiles on every request. Only direct lookups
+        // need protection from unrelated neighbours or same-window memories.
+        let directed = self.matched
+            && (exact
+                || situated
+                || re!(r"(?i)当前|现在|目前|现用|现行|最新|\b(?:current(?:ly)?|latest|now)\b")
+                    .is_match(self.query));
+        let (graph_hits, temporal_hits) = if directed {
+            (Vec::new(), Vec::new())
         } else {
-            search::graph(scope, self.query)?
+            (
+                search::graph(scope, self.query)?,
+                search::temporal(scope, self.query, route.temporal.as_ref())?,
+            )
         };
-        let temporal_hits = search::temporal(scope, self.query, route.temporal.as_ref())?;
         let fused = search::fuse_scored(
             scope,
             &matching.exact,

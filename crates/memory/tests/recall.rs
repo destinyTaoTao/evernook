@@ -511,6 +511,53 @@ fn second_pass_keeps_the_exact_source_intact_when_it_fits() {
 }
 
 #[test]
+fn matched_host_expands_graph_without_widening_direct_lookups() {
+    let f = Fixture::create();
+    let project = f.adopt(
+        "fact",
+        "aurora_db",
+        "Project Aurora depends on RiverDB.",
+        json!({}),
+    );
+    let port = f.adopt(
+        "fact",
+        "river_port",
+        "RiverDB binds to PortConfig JM-808.",
+        json!({}),
+    );
+    let calibration = f.adopt(
+        "episode",
+        "port_calib",
+        "PortConfig JM-808 requires quarterly calibration.",
+        json!({}),
+    );
+    let memories = |query: &str| {
+        f.recall(
+            "context",
+            json!({"query":query,"matched_profiles":true,"egress":true,"budget":16384}),
+        )
+        .unwrap()["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let expanded = memories("Project Aurora");
+    assert_eq!(expanded.first(), Some(&project));
+    assert!(expanded.contains(&port) && expanded.contains(&calibration));
+
+    let by_code = memories("JM-808");
+    assert!(by_code.contains(&port) && !by_code.contains(&project));
+    for query in [
+        "Project Aurora 现在用哪个库？",
+        "current Project Aurora database",
+    ] {
+        assert_eq!(memories(query), vec![project.clone()], "{query}");
+    }
+}
+
+#[test]
 fn directed_profiles_backfill_adjacent_and_bounded_ordered_han_pairs() {
     let f = Fixture::create();
     let direct = f.adopt("user", "brush", "清洗刷具宜换温水", json!({}));

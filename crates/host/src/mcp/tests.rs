@@ -211,6 +211,10 @@ fn scope_and_empty_receipts_never_echo_the_invalid_topic_or_broaden_access() {
                 json!({"query":"scope-fixture","topic":"hidden-fixture","format":"markdown","budget":512}),
             ),
             call("recall", json!({"query":"scope-fixture","topic":42})),
+            call(
+                "recall",
+                json!({"query":"scope-fixture","remote_rerank":true}),
+            ),
         ],
     );
     let empty = &results[0]["result"]["structuredContent"];
@@ -227,6 +231,7 @@ fn scope_and_empty_receipts_never_echo_the_invalid_topic_or_broaden_access() {
     assert!(!results[2].to_string().contains("-fixture"));
     assert!(invalid.to_string().len() <= 512);
     assert_eq!(results[3]["result"]["isError"], true);
+    assert_eq!(results[4]["result"]["isError"], true);
 }
 
 #[test]

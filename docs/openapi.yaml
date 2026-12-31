@@ -96,6 +96,10 @@ paths:
                 remote_embedding:
                   type: boolean
                   default: false
+                remote_rerank:
+                  type: boolean
+                  default: false
+                  description: Authorize remote reranking for this Normal egress request only. Requires a server-side rerank grant.
                 exclude_evidence:
                   type: [string, "null"]
                 matched_profiles:

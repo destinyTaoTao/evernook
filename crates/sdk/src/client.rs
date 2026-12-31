@@ -64,6 +64,18 @@ impl EverNookClient {
         self.post("/v1/recall", req)
     }
 
+    /// Opt this request into remote reranking of the Normal egress view.
+    /// A server-side route and grant are still required. Ordinary recall and
+    /// remote embedding consent never imply reranking consent.
+    pub fn recall_with_remote_rerank(&self, req: &RecallRequest) -> Result<RecallResponse> {
+        if req.egress == Some(false) {
+            return Err("invalid_remote_rerank".into());
+        }
+        let mut args = serde_json::to_value(req)?;
+        args["remote_rerank"] = Value::Bool(true);
+        self.post("/v1/recall", &args)
+    }
+
     pub fn map(&self, budget: Option<usize>) -> Result<MemoryMapResponse> {
         let mut qs = QueryBuilder::new();
         if let Some(b) = budget {
