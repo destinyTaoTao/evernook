@@ -135,12 +135,21 @@ impl Ledger {
             for dirent in fs::read_dir(&self.root)?{
                 let dirent=dirent?;
                 let filename=dirent.file_name();
-                if let Some(hash)=filename.to_str().and_then(|s|s.strip_prefix("ann-")).and_then(|s|s.strip_suffix(".usearch"))
-                && hash.len()==64 && hash.bytes().all(|b|b.is_ascii_hexdigit() && !b.is_ascii_uppercase()){
+                let Some(name)=filename.to_str() else { continue; };
+                let is_ann_index = name.strip_prefix("ann-")
+                    .and_then(|s| s.strip_suffix(".usearch"))
+                    .is_some_and(|hash| hash.len()==64 && hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+                let is_ann_temp = name.starts_with(".ann-") && name.ends_with(".tmp")
+                    && dirent.file_type()?.is_file();
+                if is_ann_index || is_ann_temp {
                     fs::remove_file(dirent.path())?;
                 }
             }
             Ok(())
-        })
+        })?;
+        // Flush and truncate WAL outside the write txn so pooled services that
+        // hold SQLite handles open do not retain purged plaintext or FTS tokens
+        // in `evernook.sqlite3-wal` or stale uncheckpointed main-DB pages.
+        self.checkpoint_truncate()
     }
 }

@@ -42,6 +42,17 @@ impl fmt::Debug for Ledger {
     }
 }
 
+/// Read-only ledger metadata returned by [`Ledger::inspect_readonly`] without
+/// running schema migrations or opening the database for writing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LedgerSummary {
+    pub identity: String,
+    pub schema_version: i64,
+    pub evidence: i64,
+    pub active_memories: i64,
+    pub clients: i64,
+}
+
 #[derive(Clone, Debug)]
 pub struct Principal {
     pub entry: String,
@@ -166,6 +177,44 @@ impl Ledger {
         })
     }
 
+    /// Inspect an existing ledger in strict SQLite read-only mode without
+    /// modifying the file or running schema migrations.
+    pub fn inspect_readonly(root: impl AsRef<Path>) -> Result<LedgerSummary> {
+        let root = external(root.as_ref())?;
+        if !root.join(DATABASE).is_file() {
+            return Err("unsupported_layout".into());
+        }
+        check_paths(&root)?;
+        let path = root.join(DATABASE);
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA query_only=ON;")?;
+        let schema_version = migrations::schema_version(&conn)?;
+        let identity = identity(&conn).map_err(|_| Error::from("unsupported_layout"))?;
+        let evidence: i64 =
+            conn.query_row("SELECT count(*) FROM evidence WHERE hidden=0", [], |r| {
+                r.get(0)
+            })?;
+        let active_memories: i64 = conn.query_row(
+            "SELECT count(*) FROM memories WHERE state='active'",
+            [],
+            |r| r.get(0),
+        )?;
+        let clients: i64 = conn.query_row("SELECT count(*) FROM clients", [], |r| r.get(0))?;
+        Ok(LedgerSummary {
+            identity,
+            schema_version,
+            evidence,
+            active_memories,
+            clients,
+        })
+    }
+
     /// Open an existing ledger and enable its bounded SQLite connection pool.
     pub fn open_pooled(root: impl AsRef<Path>, max_readers: usize) -> Result<Self> {
         let ledger = Self::open(root)?;
@@ -218,6 +267,24 @@ impl Ledger {
     /// privacy ceiling.
     pub fn prune_catalog_changes(&self, keep_last: i64) -> Result<usize> {
         self.write(|db| migrations::prune_catalog_changes(db, keep_last))
+    }
+
+    /// Execute `PRAGMA wal_checkpoint(TRUNCATE)` outside any transaction so
+    /// pre-purge WAL frames and overwritten main-DB pages are flushed/zeroed
+    /// immediately even when pooled connections stay open.
+    pub(crate) fn checkpoint_truncate(&self) -> Result<()> {
+        if let Some(pool) = self.pool.get() {
+            let file_key = check_paths(&self.root)?;
+            match pool.checkpoint_truncate(file_key, &self.identity) {
+                Ok(()) => return Ok(()),
+                Err(PoolError::Closed(())) => {}
+                Err(PoolError::Error(e)) => return Err(e),
+            }
+        }
+        let db = connect(&self.root)?;
+        verify_identity(&db, &self.identity)?;
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
     }
 
     fn unpooled_transaction<T>(

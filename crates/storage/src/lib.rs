@@ -4,7 +4,9 @@ mod domain;
 pub mod lexical;
 pub mod migrations;
 pub use domain::*;
-pub use migrations::{CURRENT_SCHEMA_VERSION, MIN_SCHEMA_VERSION, prune_catalog_changes};
+pub use migrations::{
+    CURRENT_SCHEMA_VERSION, MIN_SCHEMA_VERSION, catalog_prune_floor, prune_catalog_changes,
+};
 
 mod ledger;
 mod paths;

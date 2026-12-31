@@ -260,6 +260,33 @@ impl ConnectionPool {
         result.map_err(PoolError::Error)
     }
 
+    pub(crate) fn checkpoint_truncate(
+        &self,
+        file_key: FileKey,
+        expected_identity: &str,
+    ) -> std::result::Result<(), PoolError<()>> {
+        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return Err(PoolError::Closed(()));
+        }
+        let pc = match guard.conn.take() {
+            Some(pc) if pc.file_key == file_key && pc.conn.is_autocommit() => pc,
+            stale => {
+                drop(stale);
+                open_pooled_writer(&self.root, file_key).map_err(PoolError::Error)?
+            }
+        };
+        let result = (|| -> Result<()> {
+            verify_identity(&pc.conn, expected_identity)?;
+            pc.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+            Ok(())
+        })();
+        if pc.conn.is_autocommit() {
+            guard.conn = Some(pc);
+        }
+        result.map_err(PoolError::Error)
+    }
+
     pub(crate) fn data_version(
         &self,
         file_key: FileKey,

@@ -473,4 +473,92 @@ fn modernized_cli_supports_env_data_dir_inline_args_recall_facts_doctor_and_mode
             .unwrap()
             .contains("MN-808")
     );
+
+    // Fullwidth NFKC+casefold query resolves the same entity.
+    let ent_nfkc = run_with_env(&["entity", "ｍｎ－８０８"], "");
+    assert!(ent_nfkc.status.success());
+    let ent_nfkc_val: Value = serde_json::from_slice(&ent_nfkc.stdout).unwrap();
+    assert!(!ent_nfkc_val["entities"].as_array().unwrap().is_empty());
+
+    // Hiding the backing evidence hides the entity and its aliases from `evernook entity`.
+    let hidden_ev_id: String = book
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT id FROM evidence WHERE body LIKE '%MN-808%' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    book.hide(&hidden_ev_id, false).unwrap();
+
+    let ent_after_hide = run_with_env(&["entity", "MN-808"], "");
+    assert!(ent_after_hide.status.success());
+    let ent_after_val: Value = serde_json::from_slice(&ent_after_hide.stdout).unwrap();
+    assert!(
+        ent_after_val["entities"].as_array().unwrap().is_empty(),
+        "hidden entity must not be returned by `evernook entity`: {ent_after_val}"
+    );
+
+    // `doctor` on a missing directory with `--models` must report fail cleanly, not abort.
+    let missing = d.path().join("no-such-ledger");
+    let fake_models = d.path().join("models.json");
+    std::fs::write(&fake_models, "{}").unwrap();
+    let doc_missing = start(&[
+        "doctor",
+        "--data-dir",
+        missing.to_str().unwrap(),
+        "--models",
+        fake_models.to_str().unwrap(),
+        "--json",
+    ])
+    .output()
+    .unwrap();
+    assert!(
+        doc_missing.status.success(),
+        "doctor should render JSON diagnostics rather than abort: {}",
+        String::from_utf8_lossy(&doc_missing.stderr)
+    );
+    let doc_missing_val: Value = serde_json::from_slice(&doc_missing.stdout).unwrap();
+    assert_eq!(doc_missing_val["ok"], false);
+    assert!(
+        doc_missing_val["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "models_config" && c["status"] == "fail")
+    );
+
+    // `doctor` on an unmigrated v1 ledger must NOT mutate user_version (read-only).
+    let v1_root = d.path().join("v1-readonly-doctor");
+    let v1_book = evernook_storage::Ledger::create(&v1_root).unwrap();
+    v1_book
+        .write(|db| {
+            db.pragma_update(None, "user_version", 1i64)?;
+            Ok(())
+        })
+        .unwrap();
+    drop(v1_book);
+    let doc_v1 = start(&["doctor", "--data-dir", v1_root.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        doc_v1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&doc_v1.stderr)
+    );
+    let doc_v1_val: Value = serde_json::from_slice(&doc_v1.stdout).unwrap();
+    let schema_check = doc_v1_val["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "schema")
+        .unwrap();
+    assert_eq!(schema_check["status"], "warn");
+    assert_eq!(schema_check["data"]["user_version"], 1);
+    let still_v1 = evernook_storage::Ledger::inspect_readonly(&v1_root).unwrap();
+    assert_eq!(
+        still_v1.schema_version, 1,
+        "doctor must remain read-only and never auto-migrate v1 -> v4"
+    );
 }

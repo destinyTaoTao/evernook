@@ -4,8 +4,8 @@
 use evernook_host::profiles;
 use evernook_memory::{self as memory, owner, render_fact_markdown, render_recall_markdown};
 use evernook_storage::{
-    CURRENT_SCHEMA_VERSION, DATABASE, Error, Ledger, Result, bounded_text, migrations, now,
-    verify_private_directory, verify_private_file,
+    CURRENT_SCHEMA_VERSION, DATABASE, Ledger, Result, bounded_text, now, verify_private_directory,
+    verify_private_file,
 };
 use serde_json::{Value, json};
 use std::{
@@ -526,10 +526,12 @@ pub fn doctor(root: &Path, port: Option<u16>, models_config: Option<&Path>) -> R
         checks.push(entry);
     };
 
-    // 1. Directory & database private permissions.
+    // 1. Directory & database private permissions + read-only schema inspection
+    // (never triggers a one-way v1-v3 -> v4 schema migration during diagnostics).
     let dir_exists = root.try_exists().unwrap_or(false);
     let db_path = root.join(DATABASE);
     let mut opened: Option<Ledger> = None;
+    let mut summary: Option<evernook_storage::LedgerSummary> = None;
     if !dir_exists {
         push(
             "ledger_permissions",
@@ -548,12 +550,25 @@ pub fn doctor(root: &Path, port: Option<u16>, models_config: Option<&Path>) -> R
                     "private directory and database ACL verified".into(),
                     None,
                 );
-                match Ledger::open(root) {
-                    Ok(book) => opened = Some(book),
+                match Ledger::inspect_readonly(root) {
+                    Ok(info) => {
+                        if info.schema_version == CURRENT_SCHEMA_VERSION {
+                            match Ledger::open(root) {
+                                Ok(book) => opened = Some(book),
+                                Err(e) => push(
+                                    "ledger_open",
+                                    "fail",
+                                    format!("failed to open ledger: {e}"),
+                                    None,
+                                ),
+                            }
+                        }
+                        summary = Some(info);
+                    }
                     Err(e) => push(
                         "ledger_open",
                         "fail",
-                        format!("failed to open ledger: {e}"),
+                        format!("failed to inspect ledger: {e}"),
                         None,
                     ),
                 }
@@ -574,45 +589,33 @@ pub fn doctor(root: &Path, port: Option<u16>, models_config: Option<&Path>) -> R
     }
 
     // 2. Schema version & integrity metadata.
-    if let Some(book) = &opened {
-        match book.read(|db| {
-            let ver = migrations::schema_version(db)?;
-            let evidence_count: i64 =
-                db.query_row("SELECT count(*) FROM evidence WHERE hidden=0", [], |r| {
-                    r.get(0)
-                })?;
-            let memory_count: i64 = db.query_row(
-                "SELECT count(*) FROM memories WHERE state='active'",
-                [],
-                |r| r.get(0),
-            )?;
-            let client_count: i64 =
-                db.query_row("SELECT count(*) FROM clients", [], |r| r.get(0))?;
-            Ok((ver, evidence_count, memory_count, client_count))
-        }) {
-            Ok((ver, evidence, memories, clients)) => {
-                let status = if ver == CURRENT_SCHEMA_VERSION {
-                    "ok"
-                } else {
-                    "warn"
-                };
-                push(
-                    "schema",
-                    status,
-                    format!(
-                        "user_version={ver} (current={CURRENT_SCHEMA_VERSION}), evidence={evidence}, active_memories={memories}, clients={clients}"
-                    ),
-                    Some(json!({
-                        "user_version": ver,
-                        "current_version": CURRENT_SCHEMA_VERSION,
-                        "evidence": evidence,
-                        "active_memories": memories,
-                        "clients": clients,
-                    })),
-                );
-            }
-            Err(e) => push("schema", "fail", format!("schema query failed: {e}"), None),
-        }
+    if let Some(info) = &summary {
+        let ver = info.schema_version;
+        let status = if ver == CURRENT_SCHEMA_VERSION {
+            "ok"
+        } else {
+            "warn"
+        };
+        let suffix = if ver < CURRENT_SCHEMA_VERSION {
+            "; read-only check did not migrate"
+        } else {
+            ""
+        };
+        push(
+            "schema",
+            status,
+            format!(
+                "user_version={ver} (current={CURRENT_SCHEMA_VERSION}{suffix}), evidence={}, active_memories={}, clients={}",
+                info.evidence, info.active_memories, info.clients
+            ),
+            Some(json!({
+                "user_version": ver,
+                "current_version": CURRENT_SCHEMA_VERSION,
+                "evidence": info.evidence,
+                "active_memories": info.active_memories,
+                "clients": info.clients,
+            })),
+        );
     }
 
     // 3. Service loopback reachability.
@@ -680,24 +683,36 @@ pub fn doctor(root: &Path, port: Option<u16>, models_config: Option<&Path>) -> R
     let desktop_models = root.join("desktop-models.json");
     if let Some(cfg) = models_config {
         match fs::metadata(cfg) {
-            Ok(m) if m.is_file() => match evernook_models::Models::new(
-                opened
-                    .as_ref()
-                    .ok_or_else(|| Error::from("unsupported_layout"))?,
-                Some(cfg),
-            ) {
-                Ok(_) => push(
-                    "models_config",
-                    "ok",
-                    format!("validated models config {}", cfg.display()),
-                    None,
-                ),
-                Err(e) => push(
-                    "models_config",
-                    "fail",
-                    format!("invalid models config {}: {e}", cfg.display()),
-                    None,
-                ),
+            Ok(m) if m.is_file() => match opened.as_ref() {
+                Some(book) => match evernook_models::Models::new(book, Some(cfg)) {
+                    Ok(_) => push(
+                        "models_config",
+                        "ok",
+                        format!("validated models config {}", cfg.display()),
+                        None,
+                    ),
+                    Err(e) => push(
+                        "models_config",
+                        "fail",
+                        format!("invalid models config {}: {e}", cfg.display()),
+                        None,
+                    ),
+                },
+                None => {
+                    let status = if summary.is_some() { "warn" } else { "fail" };
+                    let detail = if summary.is_some() {
+                        format!(
+                            "skipped models config validation until ledger schema is upgraded ({})",
+                            cfg.display()
+                        )
+                    } else {
+                        format!(
+                            "cannot validate models config {} without a readable ledger",
+                            cfg.display()
+                        )
+                    };
+                    push("models_config", status, detail, None);
+                }
             },
             _ => push(
                 "models_config",
@@ -900,37 +915,38 @@ pub fn entity_local(
     let tier = i64::from(private);
     let at = now();
     let trimmed = name.trim();
+    let norm_query = evernook_storage::lexical::normalize(trimmed);
+    let source_table = if timeline { "classified" } else { "visible" };
     book.read(|db| {
         let proj = memory::projection(db)?;
-        let entities: Vec<(String, String, String, i64)> = db
-            .prepare(
-                "SELECT DISTINCT e.id, e.canonical, e.kind, e.privacy
+        // Only admit entities backed by at least one currently visible (or
+        // classified when `--timeline`) mention or edge, and resolve aliases
+        // strictly via `{source_table}` with NFKC+casefold parity.
+        let candidates: Vec<(String, String, String, i64)> = db
+            .prepare(&format!(
+                "{proj}
+                 SELECT DISTINCT e.id, e.canonical, e.kind, e.privacy
                  FROM entities e
-                 WHERE e.privacy <= ?1 AND (?2 IS NULL OR e.kind = ?2)
-                   AND (lower(e.canonical) = lower(?3)
-                        OR e.id = ?3
-                        OR EXISTS (
-                            SELECT 1 FROM entity_aliases a
-                            WHERE a.entity = e.id AND lower(a.alias) = lower(?3)
-                        ))
-                 ORDER BY e.privacy ASC, e.kind ASC, e.id ASC
-                 LIMIT 16",
-            )?
-            .query_map(rusqlite::params![tier, kind, trimmed], |r| {
+                 WHERE e.privacy <= ?1 AND (?4 IS NULL OR e.kind = ?4)
+                   AND (
+                       EXISTS (
+                           SELECT 1 FROM entity_mentions em
+                           JOIN {source_table} m ON m.id = em.memory
+                           WHERE em.entity = e.id AND m.privacy <= ?1
+                       )
+                       OR EXISTS (
+                           SELECT 1 FROM entity_edges ee
+                           JOIN {source_table} m ON m.id = ee.memory
+                           WHERE (ee.src = e.id OR ee.dst = e.id)
+                             AND ee.privacy <= ?1 AND m.privacy <= ?1
+                       )
+                   )
+                 ORDER BY e.privacy ASC, e.kind ASC, e.id ASC"
+            ))?
+            .query_map(rusqlite::params![tier, &at, None::<&str>, kind], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?
             .collect::<rusqlite::Result<_>>()?;
-        if entities.is_empty() {
-            return Ok(json!({
-                "query": trimmed,
-                "entities": [],
-                "memories": [],
-                "edges": [],
-            }));
-        }
-        let ids: Vec<String> = entities.iter().map(|e| e.0.clone()).collect();
-        let encoded_ids = serde_json::to_string(&ids)?;
-        let source_table = if timeline { "classified" } else { "visible" };
 
         let mut alias_stmt = db.prepare(&format!(
             "{proj}
@@ -939,21 +955,49 @@ pub fn entity_local(
              WHERE m.privacy <= ?1 AND a.entity = ?4
              ORDER BY a.alias LIMIT 32"
         ))?;
-        let mut ent_json = Vec::with_capacity(entities.len());
-        for (eid, canonical, ekind, epriv) in &entities {
+
+        let mut entities: Vec<(String, String, String, i64, Vec<String>)> = Vec::new();
+        for (eid, canonical, ekind, epriv) in candidates {
             let aliases: Vec<String> = alias_stmt
-                .query_map(rusqlite::params![tier, &at, None::<&str>, eid], |r| {
+                .query_map(rusqlite::params![tier, &at, None::<&str>, &eid], |r| {
                     r.get(0)
                 })?
                 .collect::<rusqlite::Result<_>>()?;
-            ent_json.push(json!({
-                "id": eid,
-                "canonical": canonical,
-                "kind": ekind,
-                "privacy": epriv,
-                "aliases": aliases,
+            let matched = eid == trimmed
+                || evernook_storage::lexical::normalize(&canonical) == norm_query
+                || aliases
+                    .iter()
+                    .any(|a| evernook_storage::lexical::normalize(a) == norm_query);
+            if matched {
+                entities.push((eid, canonical, ekind, epriv, aliases));
+                if entities.len() >= 16 {
+                    break;
+                }
+            }
+        }
+        if entities.is_empty() {
+            return Ok(json!({
+                "query": trimmed,
+                "timeline": timeline,
+                "entities": [],
+                "memories": [],
+                "edges": [],
             }));
         }
+        let ids: Vec<String> = entities.iter().map(|e| e.0.clone()).collect();
+        let encoded_ids = serde_json::to_string(&ids)?;
+        let ent_json: Vec<Value> = entities
+            .iter()
+            .map(|(eid, canonical, ekind, epriv, aliases)| {
+                json!({
+                    "id": eid,
+                    "canonical": canonical,
+                    "kind": ekind,
+                    "privacy": epriv,
+                    "aliases": aliases,
+                })
+            })
+            .collect();
 
         let memories: Vec<Value> = db
             .prepare(&format!(

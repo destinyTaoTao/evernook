@@ -195,10 +195,11 @@ fn migrate_v3_to_v4(db: &Connection) -> Result<()> {
     drop(ev_rows);
     drop(ins_ev);
 
-    // Repopulate active non-empty memories (matching `record::index` semantics;
-    // archived memories are deleted from `memory_search` on merge).
-    let mut mem_rows =
-        db.prepare("SELECT seq, body FROM memories WHERE state = 'active' AND length(body) > 0")?;
+    // Repopulate active non-empty non-secret memories (matching `record::index`
+    // semantics; archived memories are deleted from `memory_search` on merge).
+    let mut mem_rows = db.prepare(
+        "SELECT seq, body FROM memories WHERE state = 'active' AND privacy < 2 AND length(body) > 0",
+    )?;
     let mut ins_mem = db.prepare("INSERT INTO memory_search(rowid, terms) VALUES (?1, ?2)")?;
     let mut mcursor = mem_rows.query([])?;
     while let Some(row) = mcursor.next()? {
@@ -289,11 +290,32 @@ pub(crate) fn ensure_current(db: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+/// Return the highest `catalog_changes.seq` pruned for `ceiling` (0 if none).
+/// Sync cursors with `seq < floor` have missed pruned events and must fail with
+/// `invalid_cursor` to trigger a full catalog resync.
+pub fn catalog_prune_floor(conn: &Connection, ceiling: i64) -> Result<i64> {
+    if !conn.table_exists(None, "catalog_prune_floor")? {
+        return Ok(0);
+    }
+    let floor: Option<i64> = conn
+        .prepare_cached("SELECT floor FROM catalog_prune_floor WHERE ceiling = ?1")?
+        .query_row([ceiling], |r| r.get(0))
+        .optional()?;
+    Ok(floor.unwrap_or(0))
+}
+
 /// Prune older rows from `catalog_changes` per privacy ceiling while always
 /// retaining at least the latest `seq` row (watermark) for each ceiling so
-/// `max(seq)` and sync cursors never regress.
+/// `max(seq)` never regresses, and recording the highest deleted `seq` in
+/// `catalog_prune_floor` so lagging sync cursors receive `invalid_cursor`.
 pub fn prune_catalog_changes(conn: &Connection, keep_last: i64) -> Result<usize> {
     let keep = keep_last.max(1);
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS catalog_prune_floor(
+            ceiling INTEGER PRIMARY KEY,
+            floor INTEGER NOT NULL
+        );",
+    )?;
     let ceilings: Vec<i64> = {
         let mut stmt = conn.prepare_cached("SELECT DISTINCT ceiling FROM catalog_changes")?;
         let rows = stmt.query_map([], |r| r.get(0))?;
@@ -303,14 +325,29 @@ pub fn prune_catalog_changes(conn: &Connection, keep_last: i64) -> Result<usize>
     let mut cutoff_stmt = conn.prepare_cached(
         "SELECT seq FROM catalog_changes WHERE ceiling = ?1 ORDER BY seq DESC LIMIT 1 OFFSET ?2",
     )?;
+    let mut max_deleted_stmt = conn
+        .prepare_cached("SELECT max(seq) FROM catalog_changes WHERE ceiling = ?1 AND seq < ?2")?;
     let mut delete_stmt =
         conn.prepare_cached("DELETE FROM catalog_changes WHERE ceiling = ?1 AND seq < ?2")?;
+    let mut floor_stmt = conn.prepare_cached(
+        "INSERT INTO catalog_prune_floor(ceiling, floor) VALUES (?1, ?2)
+         ON CONFLICT(ceiling) DO UPDATE SET floor = max(floor, excluded.floor)",
+    )?;
     for ceiling in ceilings {
         let cutoff: Option<i64> = cutoff_stmt
             .query_row(params![ceiling, keep - 1], |r| r.get(0))
             .optional()?;
         if let Some(min_keep_seq) = cutoff {
-            deleted += delete_stmt.execute(params![ceiling, min_keep_seq])?;
+            let max_deleted: Option<i64> = max_deleted_stmt
+                .query_row(params![ceiling, min_keep_seq], |r| r.get(0))
+                .optional()?
+                .flatten();
+            let removed = delete_stmt.execute(params![ceiling, min_keep_seq])?;
+            if removed > 0 {
+                let new_floor = max_deleted.unwrap_or_else(|| min_keep_seq.saturating_sub(1));
+                floor_stmt.execute(params![ceiling, new_floor])?;
+                deleted += removed;
+            }
         }
     }
     Ok(deleted)

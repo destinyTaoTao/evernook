@@ -55,6 +55,14 @@ impl Owner<'_> {
                 if empty {
                     Ok(json!({"routes": self.models.probe_all()?}))
                 } else {
+                    let remote = msg.get("remote").and_then(Value::as_bool).unwrap_or(false);
+                    let consent = msg
+                        .as_object_mut()
+                        .and_then(|m| m.remove("consent"))
+                        .and_then(|v| v.as_bool());
+                    if remote && consent != Some(true) {
+                        return Err("remote_consent_required".into());
+                    }
                     Models::probe(&msg)
                 }
             }

@@ -625,14 +625,35 @@ fn prune_catalog_changes_preserves_watermark_and_monotonic_cursors() -> Result<(
     assert_eq!(ledger.prune_catalog_changes(4)?, 17);
     assert_eq!(stats(0)?, (4, 7, 10));
     assert_eq!(stats(1)?, (4, 12, 15));
+    assert_eq!(
+        ledger.read(|db| migrations::catalog_prune_floor(db, 0))?,
+        6,
+        "ceiling 0 prune floor must record highest deleted seq"
+    );
+    assert_eq!(
+        ledger.read(|db| migrations::catalog_prune_floor(db, 1))?,
+        11,
+        "ceiling 1 prune floor must record highest deleted seq"
+    );
 
     // Even with keep_last <= 0, the latest watermark row per ceiling is NEVER removed.
     assert_eq!(ledger.prune_catalog_changes(0)?, 6);
     assert_eq!(stats(0)?, (1, 10, 10));
     assert_eq!(stats(1)?, (1, 15, 15));
+    assert_eq!(ledger.read(|db| migrations::catalog_prune_floor(db, 0))?, 9);
+    assert_eq!(
+        ledger.read(|db| migrations::catalog_prune_floor(db, 1))?,
+        14
+    );
     assert_eq!(ledger.prune_catalog_changes(-5)?, 0);
     assert_eq!(stats(0)?, (1, 10, 10));
     assert_eq!(stats(1)?, (1, 15, 15));
+    // No-op prune must not advance the floor.
+    assert_eq!(ledger.read(|db| migrations::catalog_prune_floor(db, 0))?, 9);
+    assert_eq!(
+        ledger.read(|db| migrations::catalog_prune_floor(db, 1))?,
+        14
+    );
 
     // Subsequent writes strictly advance beyond the preserved watermark (never regress).
     ledger.capture(
@@ -891,5 +912,95 @@ fn purge_and_hide_scrub_contentless_fts_shadow_data_immediately() -> Result<()> 
         )?)
     })?;
     assert_eq!(kept_matches, 1);
+    Ok(())
+}
+
+#[test]
+fn pooled_purge_truncates_wal_scrubs_disk_bytes_and_removes_ann_temp_files() -> Result<()> {
+    let temp = TempDir::new()?;
+    let root = temp.path().join("pooled-purge-wal");
+    let created = Ledger::create(&root)?;
+    let token = created.pair("entry", &["capture"])?;
+    let pooled = Ledger::open_pooled(&root, 4)?;
+    let secret_marker = "PURGEWALMARKER779";
+    let purged_char = "龙";
+    let kept_marker = "KEPTWALMARKER551";
+
+    let ev_purge = pooled.capture(
+        &token,
+        &serde_json::json!({
+            "session": "s",
+            "source": "u1",
+            "role": "user",
+            "text": format!("敏感原文 {secret_marker} {purged_char}")
+        }),
+    )?["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    pooled.capture(
+        &token,
+        &serde_json::json!({
+            "session": "s",
+            "source": "u2",
+            "role": "user",
+            "text": format!("保留原文 {kept_marker} 竹")
+        }),
+    )?;
+    // Warm up a pooled reader connection so both reader and writer handles stay open.
+    let before_count: i64 =
+        pooled.read(|db| Ok(db.query_row("SELECT count(*) FROM evidence", [], |r| r.get(0))?))?;
+    assert_eq!(before_count, 2);
+
+    // Simulate a crash-orphaned vector temp file alongside an index file.
+    let orphan_tmp = root.join(".ann-deadbeef.tmp");
+    let ann_index = root.join(format!("ann-{}.usearch", "a".repeat(64)));
+    let keep_other = root.join("other-note.tmp");
+    std::fs::write(&orphan_tmp, b"orphaned quantized vector bytes")?;
+    std::fs::write(&ann_index, b"old index bytes")?;
+    std::fs::write(&keep_other, b"unrelated file")?;
+
+    // Purge while pooled connections remain open.
+    pooled.hide(&ev_purge, true)?;
+
+    assert!(!orphan_tmp.exists(), "purge must unlink .ann-*.tmp orphans");
+    assert!(!ann_index.exists(), "purge must unlink ann-*.usearch files");
+    assert!(keep_other.exists(), "purge must not remove unrelated files");
+
+    let db_bytes = std::fs::read(root.join(DATABASE))?;
+    let wal_path = root.join("evernook.sqlite3-wal");
+    let wal_bytes = if wal_path.exists() {
+        std::fs::read(&wal_path)?
+    } else {
+        Vec::new()
+    };
+    let contains = |haystack: &[u8], needle: &[u8]| -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    };
+    let purged_hex: Vec<u8> = purged_char
+        .as_bytes()
+        .iter()
+        .flat_map(|b| format!("{b:02x}").into_bytes())
+        .skip(2)
+        .collect();
+
+    assert_eq!(
+        wal_bytes.len(),
+        0,
+        "pooled purge must checkpoint and truncate -wal to 0 bytes"
+    );
+    assert!(
+        !contains(&db_bytes, secret_marker.as_bytes()),
+        "purged plaintext marker leaked in main SQLite DB file"
+    );
+    assert!(
+        !contains(&db_bytes, &purged_hex),
+        "purged FTS hex-gram leaked in main SQLite DB file"
+    );
+    assert!(
+        contains(&db_bytes, kept_marker.as_bytes()),
+        "kept marker must remain in main SQLite DB file"
+    );
+    pooled.close_pool();
     Ok(())
 }

@@ -332,6 +332,16 @@ fn private_pipe_rejects_malformed_and_oversized_frames_and_releases_both_ports()
     ] {
         assert!(app.send(msg)["error"].is_string());
     }
+    // Remote ad-hoc `model_probe` must require explicit `consent: true`.
+    assert_eq!(
+        app.send(json!({
+            "op": "model_probe",
+            "base_url": "https://api.example.invalid/v1",
+            "remote": true,
+            "key_env": "EVERNOOK_TEST_KEY"
+        }))["error"],
+        "remote_consent_required"
+    );
     assert_eq!(app.send(json!({"op":"profiles"}))["profiles"], json!([]));
     let note = json!({"op":"note","id":"one","text":"普通手记","privacy":"normal"});
     assert_eq!(app.send(note.clone())["created"], true);

@@ -228,6 +228,8 @@ enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remote: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        consent: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         key_env: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         protocol: Option<String>,
