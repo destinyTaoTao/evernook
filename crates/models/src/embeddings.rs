@@ -31,7 +31,29 @@ fn valid(values: &[f32]) -> bool {
         && values.iter().any(|&x| x != 0.)
 }
 
+/// Scale a non-zero finite vector to unit length in place.
+/// Cosine ranking is scale invariant; unit length keeps F16 in range and
+/// matches USearch's I8 [-1, 1] quantization range.
+pub fn normalize_in_place(values: &mut [f32]) -> Result<()> {
+    if !valid(values) {
+        return Err(INVALID.into());
+    }
+    let norm = values
+        .iter()
+        .map(|&x| f64::from(x) * f64::from(x))
+        .sum::<f64>()
+        .sqrt();
+    if !norm.is_finite() || norm == 0.0 {
+        return Err(INVALID.into());
+    }
+    for x in values.iter_mut() {
+        *x = (f64::from(*x) / norm) as f32;
+    }
+    Ok(())
+}
+
 /// The 0.5 cache used little-endian float32 independently of platform.
+#[cfg(test)]
 pub fn decode(bytes: &[u8]) -> Result<Vec<f32>> {
     let (chunks, tail) = bytes.as_chunks::<4>();
     if chunks.len() > MAX_DIMS || !tail.is_empty() {
@@ -46,6 +68,19 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<f32>> {
         return Err(INVALID.into());
     }
     Ok(values)
+}
+
+/// Decode little-endian float32 bytes into a reusable buffer and normalize to
+/// unit length in place, avoiding per-row allocations during batched loads.
+pub fn decode_normalized_into(bytes: &[u8], out: &mut Vec<f32>) -> Result<()> {
+    let (chunks, tail) = bytes.as_chunks::<4>();
+    if chunks.is_empty() || chunks.len() > MAX_DIMS || !tail.is_empty() {
+        return Err(INVALID.into());
+    }
+    out.clear();
+    out.reserve(chunks.len());
+    out.extend(chunks.iter().copied().map(f32::from_le_bytes));
+    normalize_in_place(out)
 }
 
 fn parse(response: &Value, count: usize) -> Result<Vec<Vec<f32>>> {
@@ -133,5 +168,28 @@ mod tests {
         );
         assert!(decode(&[1, 2, 3]).is_err());
         assert!(decode(&f32::NAN.to_le_bytes()).is_err());
+    }
+
+    #[test]
+    fn decode_normalized_reuses_buffer_and_handles_extreme_magnitudes() {
+        let mut buf = Vec::new();
+        let huge = [1e12_f32, 1e12_f32]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>();
+        decode_normalized_into(&huge, &mut buf).unwrap();
+        assert_eq!(buf.len(), 2);
+        assert!((buf[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+
+        let tiny = [1e-30_f32, 0.0_f32]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>();
+        decode_normalized_into(&tiny, &mut buf).unwrap();
+        assert_eq!(buf, vec![1.0, 0.0]);
+
+        assert!(decode_normalized_into(&[], &mut buf).is_err());
+        assert!(decode_normalized_into(&[0u8; 8], &mut buf).is_err());
+        assert!(decode_normalized_into(&f32::INFINITY.to_le_bytes(), &mut buf).is_err());
     }
 }
