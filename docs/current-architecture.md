@@ -272,17 +272,17 @@ Stage 3 在不引入独立图数据库、不放松隐私边界的前提下，补
 4. **沉淀前向检索、确定性去重、梦境反思与精简提示（`crates/models/src/jobs/{reconcile,reflect}.rs`、`prompt.rs`）**：微沉淀与每日梦境在选材阶段通过语义向量 + 实体图谱前向拉取历史相关事实与情景；发布前以规范化正文 + 余弦相似度 ≥ 0.95 执行确定性去重；可选 `reflect: true` 在每日梦境中检测冲突并生成待审 `dispute` 提案（永不自动覆盖或自动采纳）；支持 `prompt_profile: "compact"` 压缩规则提示词体积。
 5. **Rust SDK、扩展 REST/MCP、桌面与观察台 UI（`crates/sdk`、`crates/host`、`apps/{cli,desktop}`）**：新增 `evernook-sdk`（远程 `EverNookClient` 与内嵌 `EmbeddedEngine`）及 [integrations/sdk/README.md](../integrations/sdk/README.md) 的 `curl` / TypeScript / Python 示例；REST 新增 `POST /v1/items`、`GET /v1/entities/{entity}`、`GET /v1/entities/{entity}/timeline` 并同步更新 [openapi.yaml](openapi.yaml)；MCP 新增 `read_items`、`entity` 工具及 `recall` 的 `detail` / `as_of` 参数；桌面“整理与模型”支持多协议按任务×隐私混合路由、连通探测与 `prompt_profile` / `reflect` 配置；观察台新增实体探索视图；CLI 新增 `evernook entity`、`evernook graph rebuild`、`evernook models list`；Maneki 验收测试夹具迁移至纯 Rust 环回服务，移除 Node 夹具脚本。
 
-### Stage 3 本机实测与验收边界（Windows x64，Release）
+### 0.7.0 加固后本机实测与验收边界（Windows x64，Release）
 
 以下全部为合成数据上的本机实测，不替代真实多日使用、线上大模型回答质量或并发写压力测试。
 
-| 指标 | 目标 / 预算 | Stage 3 实测 | 测量条件与边界 |
+| 指标 | 目标 / 预算 | 0.7.0 实测 | 测量条件与边界 |
 | --- | --- | --- | --- |
-| 核心服务工作集（WS） | ≤ 20 MiB | **15.21 MiB**（私有提交 **6.71 MiB**） | `evernook-bench --enforce`，5 个并行 MCP，三次采样全部 `in_budget=true` |
-| 单个独立 MCP 工作集 | ≤ 8 MiB | **5.83–5.84 MiB**（私有提交 **1.04–1.07 MiB**） | 同上，独立 `evernook-mcp.exe`（1.51 MiB） |
-| 6 进程总工作集 | ≤ 60 MiB | **44.38–44.39 MiB**（私有提交合计 **11.97 MiB**） | 1 核心 + 5 MCP；不含桌面 WebView2 与外部宿主 |
-| `evernook-bench` 50 次召回 | — | p50 **1.55 ms** / p95 **1.73 ms** | 小库回环加密 RPC；服务监听 130 ms |
-| `scale-v1` 10k 原话 + 2k 情景召回 | p95 ≤ 200 ms | p50 **3.22 ms** / p95 **5.46 ms** / max **5.81 ms** | `evernook-scale`，4 类中文查询 100 次核验全过，纯词法回环加密 RPC |
+| 核心服务工作集（WS） | ≤ 20 MiB | **16.16 MiB**（私有提交 **6.89 MiB**） | `evernook-bench --enforce`，5 个并行 MCP，三次采样全部 `in_budget=true` |
+| 单个独立 MCP 工作集 | ≤ 8 MiB | **5.91–5.92 MiB**（私有提交 **1.05–1.09 MiB**） | 同上，独立 `evernook-mcp.exe`（1.85 MiB） |
+| 6 进程总工作集 | ≤ 60 MiB | **45.72 MiB**（私有提交合计 **12.21 MiB**） | 1 核心 + 5 MCP；不含桌面 WebView2 与外部宿主 |
+| `evernook-bench` 50 次召回 | — | p50 **2.98 ms** / p95 **5.38 ms** | 小库回环加密 RPC；服务监听 148 ms |
+| `scale-v1` 10k 原话 + 2k 情景召回 | p95 ≤ 200 ms | p50 **5.60 ms** / p95 **9.35 ms** / max **11.40 ms** | `evernook-scale`，4 类中文查询 100 次核验全过，最大 8,188 B，纯词法回环加密 RPC |
 | 10k 记忆实体图谱重建与查询 | — | `rebuild` **875 ms**，`context` **87 ms**，`entity` **5 ms** | Release 合成 10k 记忆测试（204 实体、10,003 提及、75,986 关联）；100 次增量写入 92 ms（0.92 ms/条） |
 | v3 → v4 无正文 FTS5 磁盘体积 | 显著减小 | `scale-v1` **25.92 → 9.17 MiB（-64.6%）**；长文 10k **41.49 → 14.92 MiB（-64.0%）** | SQLite 3.50.4 上 `wal_checkpoint(TRUNCATE)` + `VACUUM` 后对比；FTS 占比减少 83.4%–84.6%，存量旧库原地升级需 `VACUUM` 才缩减文件大小 |
-| Release 二进制体积 | — | `evernook.exe` **6.21 MiB**，`evernook-mcp.exe` **1.51 MiB** | `opt-level="s"`、`lto="thin"`、`codegen-units=1`、`strip=true` |
+| Release 二进制体积 | — | `evernook.exe` **8.32 MiB**，`evernook-mcp.exe` **1.85 MiB** | `opt-level="s"`、`lto="thin"`、`codegen-units=1`、`strip=true`（保留默认 `unwind`） |
