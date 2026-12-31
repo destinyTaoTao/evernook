@@ -1,6 +1,9 @@
-//! The ANN contributes IDs only. Authorization, budgets, exclusions and
-//! visibility are rechecked by the ledger before returning any memory.
+//! The ANN contributes candidate IDs and similarity scores only.
+//! Authorization, budgets, exclusions and visibility are rechecked by the
+//! ledger before returning any memory.
 mod index;
+
+use index::Quantization;
 
 use crate::{
     Models,
@@ -22,7 +25,8 @@ const LOG: &str = "CREATE TABLE IF NOT EXISTS ann_embeddings(
     space TEXT NOT NULL, seq INTEGER NOT NULL REFERENCES memories(seq) ON DELETE CASCADE,
     vector BLOB NOT NULL, PRIMARY KEY(space,seq));
     CREATE TABLE IF NOT EXISTS ann_snapshots(
-    space TEXT PRIMARY KEY, epoch INTEGER NOT NULL, digest BLOB NOT NULL);";
+    space TEXT PRIMARY KEY, epoch INTEGER NOT NULL, digest BLOB NOT NULL,
+    quant TEXT, dims INTEGER, keys BLOB, churn INTEGER NOT NULL DEFAULT 0);";
 const KINDS: &str = "('episode','fact','experience','insight')";
 const LIMIT: usize = 10_000;
 
@@ -31,6 +35,7 @@ pub(crate) struct Vectors {
     last: Mutex<Option<Instant>>,
     building: Mutex<()>,
     cache: index::Cache,
+    quantization: Mutex<Quantization>,
 }
 
 struct Space<'a> {
@@ -156,9 +161,13 @@ fn check_epoch(db: &Connection, expected: i64) -> Result<()> {
 impl Vectors {
     pub fn new(ledger: &Ledger, router: &Router) -> Result<Self> {
         if router.selected("embedding", 0, false).is_some() {
-            ledger.write(|db| Ok(db.execute_batch(LOG)?))?;
+            ledger.write(index::ensure_schema)?;
         }
         Ok(Self::default())
+    }
+
+    fn quantization(&self) -> Result<Quantization> {
+        Ok(*self.quantization.lock().map_err(|_| "ann_unavailable")?)
     }
 
     fn rebuild(
@@ -176,10 +185,15 @@ impl Vectors {
             .try_lock()
             .map_err(|_| "ann_rebuild_in_progress")?;
         let space = Space::new(ledger, provider, privacy);
+        let quant = self.quantization()?;
+        if !ledger.read(index::has_schema)? {
+            ledger.write(index::ensure_schema)?;
+        }
         let (epoch, cached, mut missing) = ledger.read(|db| {
             let (keys, missing) = space.eligible(db)?;
             let epoch = purge_epoch(db)?;
-            let unchanged = missing.is_empty() && self.cache.unchanged(db, &space, epoch, &keys)?;
+            let unchanged =
+                missing.is_empty() && self.cache.unchanged(db, &space, epoch, &keys, quant)?;
             Ok((epoch, unchanged.then_some(keys.len()), missing))
         })?;
         if let Some(count) = cached {
@@ -189,22 +203,26 @@ impl Vectors {
         for batch in missing.chunks(BATCH) {
             space.add_page(ledger, router, epoch, batch)?;
         }
-        self.cache.publish(ledger, &space, epoch)
+        self.cache.sync(ledger, &space, epoch, quant)
     }
 }
 
 impl Models {
     pub(crate) fn rebuild(&self, args: &Value) -> Result<Value> {
-        if args
-            .as_object()
-            .is_none_or(|a| a.keys().any(|k| k != "private"))
-        {
+        if args.as_object().is_none_or(|a| {
+            a.keys()
+                .any(|k| !matches!(k.as_str(), "private" | "quantization"))
+        }) {
             return Err("invalid_arguments".into());
         }
         let private = args
             .get("private")
             .map_or(Some(false), Value::as_bool)
             .ok_or("invalid_arguments")?;
+        if let Some(val) = args.get("quantization") {
+            let name = val.as_str().ok_or("invalid_arguments")?;
+            self.set_vector_quantization(name)?;
+        }
         let router = self.state()?.router.clone();
         let count = self
             .vectors
@@ -253,7 +271,46 @@ impl Models {
         evernook_memory::context(&self.ledger, token, args, &ids)
     }
 
+    /// Select the HNSW storage precision (`"f32"`, `"f16"` or `"i8"`) for
+    /// indexes built from now on. The default is `"f16"`. Published indexes
+    /// with another precision stay searchable and are rebuilt from the cached
+    /// float32 embeddings on the next tick, without any model calls.
+    pub fn set_vector_quantization(&self, name: &str) -> Result<()> {
+        let quant = Quantization::parse(name)?;
+        *self
+            .vectors
+            .quantization
+            .lock()
+            .map_err(|_| "ann_unavailable")? = quant;
+        Ok(())
+    }
+
+    pub fn vector_quantization(&self) -> Result<&'static str> {
+        Ok(self.vectors.quantization()?.name())
+    }
+
+    /// Drop all cached in-memory ANN snapshots. Verified snapshots do not hold
+    /// open OS file handles across calls (so purge can unlink `ann-*.usearch`
+    /// on Windows without invoking this), but callers may use this hook to
+    /// reclaim cached vector memory immediately.
+    pub fn release_vector_files(&self) {
+        self.vectors.cache.clear();
+    }
+
+    /// Candidate memory IDs only, in the same order as [`Self::vector_hits`].
     pub fn vector_ids(&self, token: &str, args: &Value) -> Result<Vec<String>> {
+        Ok(self
+            .vector_hits(token, args)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect())
+    }
+
+    /// Visible `(memory_id, cosine similarity)` candidates, similarity in
+    /// [-1, 1]. Each privacy partition is ranked by descending similarity and
+    /// partitions are concatenated, Normal first: tiers may use different
+    /// embedding models, so scores are only comparable within one partition.
+    pub fn vector_hits(&self, token: &str, args: &Value) -> Result<Vec<(String, f32)>> {
         let ceiling = validate_context(&self.ledger, token, args)?;
         let query = args["query"].as_str().ok_or("invalid_arguments")?;
         if query.trim().is_empty() || credential_signal(query) {
@@ -280,22 +337,22 @@ impl Models {
             };
             self.ledger.read(authorize_tier)?;
             // An unavailable model or a mismatched vector falls back to lexical search.
-            let keys = router
+            let hits = router
                 .embed(provider, &[query], true)
                 .and_then(|vectors| index.search(&vectors[0]))
                 .unwrap_or_default();
+            let keys = hits.iter().map(|hit| hit.0).collect::<Vec<_>>();
             let ids = self.ledger.read(|db| {
                 authorize_tier(db)?;
                 if keys.is_empty() {
                     return Ok(Vec::new());
                 }
                 let sql = format!(
-                    "{} SELECT v.id FROM json_each(?4) k JOIN visible v ON v.seq=k.value
+                    "{} SELECT v.id,k.key FROM json_each(?4) k JOIN visible v ON v.seq=k.value
                     WHERE v.privacy=?5 AND v.kind IN {KINDS} ORDER BY k.key",
                     projection(db)?
                 );
-                Ok(db
-                    .prepare(&sql)?
+                db.prepare(&sql)?
                     .query_map(
                         params![
                             ceiling,
@@ -304,9 +361,14 @@ impl Models {
                             json!(keys).to_string(),
                             privacy
                         ],
-                        |r| r.get::<_, String>(0),
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
                     )?
-                    .collect::<rusqlite::Result<Vec<_>>>()?)
+                    .map(|row| {
+                        let (id, rank) = row?;
+                        let rank = usize::try_from(rank).map_err(|_| "ann_unavailable")?;
+                        Ok((id, hits.get(rank).ok_or("ann_unavailable")?.1))
+                    })
+                    .collect::<Result<Vec<_>>>()
             })?;
             results.extend(ids);
         }
