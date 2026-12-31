@@ -1,6 +1,6 @@
 # 当前架构
 
-0.6.2 使用一个 [Cargo 工作区](../Cargo.toml)。桌面窗口、服务和只读 MCP 是独立的原生进程，便于宿主按需连接和隔离权限。用户只需打开桌面应用。关闭主窗口会留在托盘，退出时由父进程关闭管道并等待核心结束。dsh 是可选的外部 Node.js 宿主。静态界面沿用 HTML、CSS 和 JavaScript。
+0.7.0 使用一个 [Cargo 工作区](../Cargo.toml)。桌面窗口、服务和只读 MCP 是独立的原生进程，便于宿主按需连接和隔离权限。用户只需打开桌面应用。关闭主窗口会留在托盘，退出时由父进程关闭管道并等待核心结束。dsh 是可选的外部 Node.js 宿主。静态界面沿用 HTML、CSS 和 JavaScript。
 
 SQLite 是证据、控制和版本的权威来源。新库默认使用 `EverNookData-0.6`，保存在仓库外的本机专用目录。初始化只接收不存在的目录。Windows 检查固定 NTFS、文件类型和当前用户 DACL，macOS 检查本地卷、所有者、模式及扩展 ACL。RPC 只监听 127.0.0.1。请求与应答均用配对密钥认证加密，逐请求核验权限，客户端只接受绑定到本次请求的应答。
 
@@ -9,7 +9,8 @@ SQLite 是证据、控制和版本的权威来源。新库默认使用 `EverNook
 | [storage](../crates/storage/src) | rusqlite、内置 SQLite 与 FTS5、原话和回执、可靠分块、身份、撤回、物理删除、保险库和加密快照 |
 | [memory](../crates/memory/src) | 人设、画像、事项、情景与事实版本，引用核查、可见性、检索和封包，主题、目录、游标与 Markdown 投影 |
 | [models](../crates/models/src) | 分任务授权、提供方、分区选材、沉淀草稿、租约与每日调度、运行记录、向量和 USearch HNSW |
-| [host](../crates/host/src) | 回环 RPC、只读 MCP、宿主配对、加密待发队列、钩子、dsh 日志与展示适配 |
+| [host](../crates/host/src) | 回环 RPC、REST `/v1/*`、只读与受限写 MCP（stdio 与 Streamable HTTP）、宿主配对注册表、加密待发队列、钩子、dsh 日志与展示适配 |
+| [sdk](../crates/sdk/src) | 面向 Rust 宿主的类型化客户端（远程回环 `EverNookClient` 与内嵌本地账本 `EmbeddedEngine`） |
 | [cli](../apps/cli/src) | 终端维护、服务、桌面管道、内嵌只读观察台、独立的小型 MCP 可执行文件 |
 | [desktop](../apps/desktop/src) | Tauri 窗口与托盘、启动和停止核心、模型配置与复核、选定日志的采集状态 |
 | [trial](../apps/trial/src) | 可选的独立试用账本、进程和日用核对 |

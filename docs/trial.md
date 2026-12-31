@@ -1,4 +1,4 @@
-# 忆栖 0.6.2 终端版与日用核对
+# 忆栖 0.7.0 终端版与日用核对
 
 日常使用建议打开[桌面版](desktop.md)。托盘内可写手记、确认事实、接入助手和跟读一份亲自选择的 dsh 日志，无需保持命令窗口。默认账本为 `EverNookData-0.6`，与旧库分开。新账本默认关闭模型和采集。
 
@@ -116,4 +116,4 @@ $day = Read-Host '核对日期 YYYY-MM-DD'
 
 ## 历史验证记录
 
-[旧版试用与实验记录](https://github.com/destinyTaoTao/evernook/blob/78aa8fd8736c2c14cd8387e18850d49a87cc3d60/docs/trial.md#候选验证记录)仅供追溯当时版本、样本和限制。旧命令与验收结果不适用于 0.6.2。
+[旧版试用与实验记录](https://github.com/destinyTaoTao/evernook/blob/78aa8fd8736c2c14cd8387e18850d49a87cc3d60/docs/trial.md#候选验证记录)仅供追溯当时版本、样本和限制。旧命令与验收结果不适用于 0.7.0。

@@ -2,9 +2,9 @@
 
 忆栖为个人助理、桌宠和开发工具提供共享的本地记忆。不同宿主可按权限查询同一条原话。用户可以在桌面引用它提出事实，也可以让整理任务生成草稿，再由本人决定是否采纳。改错、从今天起变化和撤回依据会产生不同的查询结果。
 
-**0.6.2** 使用 Rust 与 Tauri。桌面版面向 Windows x64 和 Apple Silicon，内含本机服务和只读 MCP。日常使用只需启动 **EverNook Desktop**，无需保留命令窗口。模型和采集默认关闭。dsh 仍是单独安装的可选宿主。
+**0.7.0** 使用 Rust 与 Tauri。桌面版面向 Windows x64 和 Apple Silicon，内含本机服务和只读 MCP。日常使用只需启动 **EverNook Desktop**，无需保留命令窗口。模型和采集默认关闭。dsh 仍是单独安装的可选宿主。
 
-[安装和备份](docs/desktop.md) · [接入助手](docs/hosts.md) · [终端和试用](docs/trial.md) · [从源码构建](CONTRIBUTING.md) · [记忆质量实测](docs/quality-0.6.2.md)
+[0.7.0 发布说明](docs/release-0.7.0.md) · [安装和备份](docs/desktop.md) · [接入助手](docs/hosts.md) · [终端和试用](docs/trial.md) · [从源码构建](CONTRIBUTING.md) · [记忆质量实测](docs/quality-0.6.2.md)
 
 ## 从一条记忆开始
 
@@ -38,7 +38,7 @@ Windows 收起约 15 秒后，空闲主窗会释放 WebView2。再次打开时�
 
 ## 验证范围
 
-- [0.6 架构与资源实测](docs/adr/0001-rust-workspace.md)记录服务和五个 MCP 的测量方法、平台结果与计量边界。桌面 WebView 和外部宿主另计。
+- [0.7 架构决策](docs/adr/0002-v0.7-architecture.md) 与 [0.6 架构与资源实测](docs/adr/0001-rust-workspace.md)记录演进决策、服务与五个 MCP 的测量方法、平台结果与计量边界。桌面 WebView 和外部宿主另计。
 - [0.6.2 真实模型复核](docs/quality-0.6.2.md)的两批候选均通过 #329 十项门槛，常规构建答对 31/32，安装包内程序答对 32/32。另测九道合成情境题，单次常规回答 8/9，支持按需追问历史的单轮宿主 9/9。历史记录见 [0.6.1](docs/quality-0.6.1.md) 和 [0.6.0](docs/quality-0.6.md)。
 - 14 天日用核对已停止，尚未完成连续日用验收。当前交付为本机验证包，Windows 未签名，macOS 使用临时签名且未公证。
 

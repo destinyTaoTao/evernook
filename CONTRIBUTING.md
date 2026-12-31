@@ -1,6 +1,6 @@
 # 参与 EverNook
 
-0.6.2 使用 Rust 2024 和一个根工作区锁文件。请从仓库根目录执行命令。把测试、运行资料与模型密钥放在仓库外的本机独立目录。默认回归使用合成账本、模拟提供方与本机回环连接，不读取个人聊天，也不需要模型账号。
+0.7.0 使用 Rust 2024 和一个根工作区锁文件。请从仓库根目录执行命令。把测试、运行资料与模型密钥放在仓库外的本机独立目录。默认回归使用合成账本、模拟提供方与本机回环连接，不读取个人聊天，也不需要模型账号。
 
 ## 开发环境
 
@@ -44,7 +44,7 @@ cargo run --locked --bin evernook-eval -- profile
 打包器仅接受仓库外全新的绝对目录，父目录需已存在。源码从 Git 已追踪文件复制，构建输入有未暂存修改时会拒绝打包。建议从干净提交构建。打包会使用锁定的 Rust 依赖、指定版本的 Tauri CLI 和平台工具，首次下载需要网络。
 
 ~~~powershell
-$out = Join-Path $env:LOCALAPPDATA 'EverNook-Build-0.6.2'
+$out = Join-Path $env:LOCALAPPDATA 'EverNook-Build-0.7.0'
 cargo run --locked --release -p evernook-package -- $out --with-webview2
 Get-Content -LiteralPath "$out\packages\SHA256SUMS"
 ~~~
@@ -57,7 +57,7 @@ Windows 打包器对内核、MCP 和试用工具固定使用 `x86_64-pc-windows-
 
 ~~~sh
 export MACOSX_DEPLOYMENT_TARGET=14.0
-out="$HOME/EverNook-Build-0.6.2"
+out="$HOME/EverNook-Build-0.7.0"
 cargo run --locked --release -p evernook-package -- "$out"
 (cd "$out/packages" && shasum -a 256 --check SHA256SUMS)
 ~~~
