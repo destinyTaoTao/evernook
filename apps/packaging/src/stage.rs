@@ -14,6 +14,7 @@ const INPUTS: &[&str] = &[
     "apps",
     "crates",
     "benchmarks",
+    "docs/openapi.yaml",
     "examples/dsh_trial_guard.mjs",
     "scripts/dsh_profile_observer.mjs",
 ];
@@ -76,6 +77,7 @@ pub fn source(root: &Path, dest: &Path) -> Result<()> {
     ensure(
         dest.join("apps/desktop/ui/index.html").is_file()
             && dest.join("apps/cli/web/index.html").is_file()
+            && dest.join("docs/openapi.yaml").is_file()
             && dest.join("Cargo.lock").is_file(),
         "incomplete source tree",
     )?;
@@ -97,6 +99,50 @@ pub fn artifact(folder: &Path, suffix: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_requires_the_tracked_openapi_spec() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = dir.path().join("repo");
+        fs::create_dir(&repo)?;
+        let git = |args: &[&str]| Command::new("git").current_dir(&repo).args(args).status();
+        assert!(git(&["init", "--quiet"])?.success());
+        for name in [
+            "Cargo.lock",
+            "apps/desktop/ui/index.html",
+            "apps/cli/web/index.html",
+            "docs/unrelated.md",
+        ] {
+            let path = repo.join(name);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, "")?;
+        }
+        assert!(git(&["add", "Cargo.lock", "apps", "docs"])?.success());
+        let spec = "docs/openapi.yaml";
+        fs::write(repo.join(spec), "openapi: 3.1.0")?;
+        assert_eq!(
+            source(&repo, &dir.path().join("incomplete"))
+                .unwrap_err()
+                .to_string(),
+            "incomplete source tree"
+        );
+
+        assert!(git(&["add", spec])?.success());
+        let staged = dir.path().join("source");
+        source(&repo, &staged)?;
+        assert_eq!(fs::read_to_string(staged.join(spec))?, "openapi: 3.1.0");
+        assert!(!staged.join("docs/unrelated.md").exists());
+
+        fs::write(repo.join(spec), "modified")?;
+        assert_eq!(
+            source(&repo, &dir.path().join("dirty"))
+                .unwrap_err()
+                .to_string(),
+            "unstaged changes to packaging inputs"
+        );
+        Ok(())
+    }
+
     #[test]
     fn only_regular_local_sources_can_enter_the_bundle() -> Result<()> {
         let dir = tempfile::tempdir()?;
