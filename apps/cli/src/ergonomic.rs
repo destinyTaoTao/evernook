@@ -7,6 +7,7 @@ use evernook_storage::{
     CURRENT_SCHEMA_VERSION, DATABASE, Ledger, Result, bounded_text, now, verify_private_directory,
     verify_private_file,
 };
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -431,7 +432,26 @@ pub fn facts_local(book: &Ledger, slot: Option<&str>, private: bool) -> Result<V
     if let Some(slot) = slot {
         bounded_text(slot, 160, false)?;
         return book.read(|db| {
-            let Some(fact) = memory::fact_at(db, slot, &at, &at, tier)? else {
+            let resolved_slot = if let Some(mem_id) = slot.strip_prefix("fact:") {
+                let proj = memory::projection(db)?;
+                let found: Option<String> = db
+                    .prepare(&format!(
+                        "{proj} SELECT slot FROM classified
+                         WHERE id = ?4 AND kind = 'fact' AND state = 'active' AND privacy <= ?1
+                         LIMIT 1"
+                    ))?
+                    .query_row(rusqlite::params![tier, &at, None::<&str>, mem_id], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                match found {
+                    Some(s) => s,
+                    None => return Ok(json!({"slot": slot, "fact": null, "quotes": []})),
+                }
+            } else {
+                slot.to_owned()
+            };
+            let Some(fact) = memory::fact_at(db, &resolved_slot, &at, &at, tier)? else {
                 return Ok(json!({"slot": slot, "fact": null, "quotes": []}));
             };
             let id = fact["id"].as_str().unwrap_or_default().to_owned();

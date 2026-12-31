@@ -178,7 +178,7 @@ MCP 使用标准输入输出，每行一条 JSON-RPC 消息。工具只读，强
 | --- | --- | --- |
 | `recall` | 必填 `query`。可选 `topic`、`deep`、`detail`（`index`/`summary`/`full`）、`as_of`、`format`、`budget`。`format` 可用 `json`（默认）或 `markdown` | 16,384 |
 | `read_items` | 必填 `ids`（记忆 ID 列表）。可选 `include_quotes`、`budget`，用于从 L0/L1 索引按需批量回读完整正文与引文 | 16,384 |
-| `entity` | 必填 `entity`（实体名或别名）。可选 `timeline`（是否按双时态时间线返回）、`as_of`、`include_historical`、`limit`、`budget` | 8,192 |
+| `entity` | 可选 `name`（规范名或别名）、`id`（`ent:<24 hex>`，与 `name` 至少提供其一）、`kind`、`timeline`（是否按双时态时间线返回）、`valid_at`、`known_at`、`include_historical`、`budget` | 8,192 |
 | `memory_map` | 可选 `budget`，用于浏览允许查看的主题及摘录 | 4,096 |
 | `read_topic` | 必填 `topic`。可选 `memory_id`、`budget`。指定条目可按当前权限核对引文 | 8,192 |
 | `read_fact` | 必填 `slot`。可选 `valid_at`、`known_at`、`previous`、`previous_for`、`include_quotes`、`budget` | 8,192 |
@@ -326,8 +326,8 @@ Rust 宿主用 `evernook_host::Client::new(port, token)?` 建立客户端，调�
 | pin | evidence，来自当前入口的用户原话 ID | capture |
 | context | query，可选 topic、budget、deep、egress、remote_embedding、exclude_evidence、matched_profiles、detail、as_of、similarity_floor | recall |
 | read_items | ids，可选 include_quotes、budget、egress。批量读取指定可见记忆与可选引文 | recall |
-| entity | entity，可选 limit、budget、egress。按规范名或别名查实体、关联记忆与关系边 | recall |
-| entity_timeline | entity，可选 as_of、include_historical、limit、budget、egress。查实体双时态时间线 | recall |
+| entity | id 或 name（至少提供其一），可选 kind、budget、egress、exclude_evidence。按规范名、别名或实体 ID 查可见实体、关联记忆与当前关系边 | recall |
+| entity_timeline | id 或 name（至少提供其一），可选 kind、valid_at、known_at、include_historical、budget、egress、exclude_evidence。查实体双时态时间线 | recall |
 | memory_map | 可选 budget、egress。返回当前可见主题、数量、更新时间和摘录 | recall |
 | read_topic | topic，可选 budget、egress。列表最多返回 50 条当前记忆。带 memory_id 时按该主题的当前可见版本返回 quotes（来源 id、角色、时间、起止字符、引文）。条目失效或不可读返回空列表 | recall |
 | read_fact | slot，可用 fact_key 或已知槽。可选 valid_at、known_at、previous、previous_for、include_quotes、budget、egress。单轮宿主可用 exclude_evidence 排除与追问完全相同的用户发言 | recall |

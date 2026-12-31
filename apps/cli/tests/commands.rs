@@ -394,6 +394,14 @@ fn modernized_cli_supports_env_data_dir_inline_args_recall_facts_doctor_and_mode
     let facts_md = String::from_utf8(facts_slot.stdout).unwrap();
     assert!(facts_md.contains("MN-808"));
 
+    // `evernook facts <fact_key>` resolves `fact:<id>` printed by `evernook facts`.
+    let fact_key = facts_val["items"][0]["fact_key"].as_str().unwrap();
+    let facts_by_key = run_with_env(&["facts", fact_key], "");
+    assert!(facts_by_key.status.success());
+    let facts_by_key_val: Value = serde_json::from_slice(&facts_by_key.stdout).unwrap();
+    assert_eq!(facts_by_key_val["fact"]["text"], fact_text);
+    assert_eq!(facts_by_key_val["fact"]["fact_key"], fact_key);
+
     // `doctor --json` and text output check permissions, schema, service, pairings, models, vector.
     let doc_json = run_with_env(&["doctor", "--json"], "");
     assert!(
