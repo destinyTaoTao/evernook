@@ -364,7 +364,7 @@ pub(crate) fn handle(
                 token,
                 principal: &principal,
             };
-            let session = Session::new(&backend, true, true);
+            let session = Session::new(&backend, true, false);
             let Some(reply) = session.response(&message) else {
                 let mut resp = HttpResponse::empty("202 Accepted", keep_alive);
                 if let Some(sid) = active_session {

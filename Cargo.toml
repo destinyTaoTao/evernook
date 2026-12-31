@@ -5,6 +5,7 @@ members = [
     "crates/host",
     "crates/models",
     "crates/memory",
+    "crates/sdk",
     "apps/cli",
     "apps/desktop",
     "apps/packaging",

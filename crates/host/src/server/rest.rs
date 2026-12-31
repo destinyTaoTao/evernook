@@ -14,9 +14,12 @@ pub(crate) const ROUTES: &[(&str, &str)] = &[
     ("GET", "/v1/health"),
     ("GET", "/v1/openapi.json"),
     ("POST", "/v1/recall"),
+    ("POST", "/v1/items"),
     ("GET", "/v1/map"),
     ("GET", "/v1/topics/{topic}"),
     ("GET", "/v1/facts/{slot}"),
+    ("GET", "/v1/entities/{entity}"),
+    ("GET", "/v1/entities/{entity}/timeline"),
     ("POST", "/v1/turns"),
     ("POST", "/v1/evidence"),
     ("GET", "/v1/evidence/{id}"),
@@ -175,6 +178,18 @@ fn dispatch_route(
             }
             Ok(dispatch(token, "context", &args)?)
         }
+        ["items"] => {
+            if method != "POST" {
+                return Err(RouteError::MethodNotAllowed("POST"));
+            }
+            let mut args = parse_json_object(headers, body)?;
+            if let Some(map) = args.as_object_mut()
+                && !map.contains_key("egress")
+            {
+                map.insert("egress".into(), Value::Bool(true));
+            }
+            Ok(dispatch(token, "read_items", &args)?)
+        }
         ["map"] => {
             if method != "GET" {
                 return Err(RouteError::MethodNotAllowed("GET"));
@@ -203,6 +218,28 @@ fn dispatch_route(
             let slot = percent_decode(raw_slot)?;
             let args = build_fact_query(slot, query)?;
             Ok(dispatch(token, "read_fact", &args)?)
+        }
+        ["entities", raw_entity] => {
+            if raw_entity.is_empty() {
+                return Err(RouteError::NotFound);
+            }
+            if method != "GET" {
+                return Err(RouteError::MethodNotAllowed("GET"));
+            }
+            let target = percent_decode(raw_entity)?;
+            let args = build_entity_query(target, query, false)?;
+            Ok(dispatch(token, "entity", &args)?)
+        }
+        ["entities", raw_entity, "timeline"] => {
+            if raw_entity.is_empty() {
+                return Err(RouteError::NotFound);
+            }
+            if method != "GET" {
+                return Err(RouteError::MethodNotAllowed("GET"));
+            }
+            let target = percent_decode(raw_entity)?;
+            let args = build_entity_query(target, query, true)?;
+            Ok(dispatch(token, "entity_timeline", &args)?)
         }
         ["turns"] => {
             if method != "POST" {
@@ -327,6 +364,48 @@ fn build_fact_query(slot: String, query: Option<&str>) -> Result<Value> {
             }
             "valid_at" | "known_at" | "previous_for" | "exclude_evidence" => {
                 map.insert(k, Value::String(v));
+            }
+            _ => return Err("invalid_arguments".into()),
+        }
+    }
+    Ok(Value::Object(map))
+}
+
+fn is_entity_id(s: &str) -> bool {
+    let Some(hex_part) = s.strip_prefix("ent:") else {
+        return false;
+    };
+    hex_part.len() == 24
+        && hex_part
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn build_entity_query(target: String, query: Option<&str>, timeline: bool) -> Result<Value> {
+    let mut map = Map::new();
+    if is_entity_id(&target) {
+        map.insert("id".into(), Value::String(target));
+    } else {
+        map.insert("name".into(), Value::String(target));
+    }
+    map.insert("egress".into(), Value::Bool(true));
+    for (k, v) in parse_query(query)? {
+        match k.as_str() {
+            "budget" => {
+                let n: u64 = v.parse().map_err(|_| "invalid_arguments")?;
+                map.insert(k, json!(n));
+            }
+            "egress" => {
+                map.insert(k, Value::Bool(parse_bool_param(&v)?));
+            }
+            "kind" | "exclude_evidence" => {
+                map.insert(k, Value::String(v));
+            }
+            "valid_at" | "known_at" if timeline => {
+                map.insert(k, Value::String(v));
+            }
+            "include_historical" if timeline => {
+                map.insert(k, Value::Bool(parse_bool_param(&v)?));
             }
             _ => return Err("invalid_arguments".into()),
         }
