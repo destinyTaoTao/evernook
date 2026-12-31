@@ -25,6 +25,7 @@ use std::{
 const TASKS: [&str; 4] = ["micro", "dream", "embedding", "rerank"];
 const INVALID: &str = "invalid_provider_config";
 const FILE: &str = "desktop-models.json";
+const DESKTOP_LIMIT: usize = 8192;
 
 // Only this commit marker goes into the ledger. A restored snapshot has
 // neither the private file nor authority to turn a model on.
@@ -41,7 +42,7 @@ fn desktop_file(ledger: &Ledger) -> Result<Option<Vec<u8>>> {
         Err(e) => return Err(e.into()),
         Ok(_) => verify_private_file(&path)?,
     }
-    Ok(Some(read_limited(&path, 8192)?))
+    Ok(Some(read_limited(&path, DESKTOP_LIMIT)?))
 }
 
 impl DesktopGrant {
@@ -242,7 +243,7 @@ impl Provider {
             || self
                 .key_env
                 .as_ref()
-                .is_some_and(|name| !NAME.is_match(name))
+                .is_some_and(|name| !NAME.is_match(name) || credential_signal(name))
             || self.base_url.contains(['\\', '#', '?'])
             || self.model.chars().any(char::is_control)
             || [&self.base_url, &self.model]
@@ -688,9 +689,12 @@ impl Settings {
         let Some(remote) = route_mode(&settings.mode, settings.consent)? else {
             return Ok((Self::off(settings.at), Router::default()));
         };
+        static KEY_ENV_NAME: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^[A-Z_][A-Z_0-9]{0,63}$").unwrap());
         if [&settings.base_url, &settings.model, &settings.key_env]
             .into_iter()
             .any(|s| credential_signal(s))
+            || (!settings.key_env.is_empty() && !KEY_ENV_NAME.is_match(&settings.key_env))
         {
             return Err(INVALID.into());
         }
@@ -838,6 +842,9 @@ impl Settings {
         }
         DesktopGrant::initialize(ledger, None)?;
         let raw = serde_json::to_vec(self)?;
+        if raw.len() > DESKTOP_LIMIT {
+            return Err(INVALID.into());
+        }
         let grant = DesktopGrant {
             ledger: ledger.clone(),
             revision: id(),

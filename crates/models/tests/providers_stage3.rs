@@ -8,7 +8,7 @@
 mod fixture;
 
 use evernook_memory::{owner, propose};
-use evernook_models::Models;
+use evernook_models::{Caller, Models};
 use evernook_storage::{Ledger, Result};
 use fixture::{Book, episode, run};
 use serde_json::{Value, json};
@@ -792,6 +792,365 @@ fn compact_prompt_profile_cuts_prompt_size_and_validates_per_task_options() -> R
     assert_eq!(
         reopened.command("model_status", &json!({}))?["config"]["prompt_profile"],
         "compact"
+    );
+    Ok(())
+}
+
+#[test]
+fn prefetch_semantic_audits_before_egress_and_dedup_checks_lease() -> Result<()> {
+    let book = Book::new()?;
+    approve_fact(
+        &book.ledger,
+        &book.token,
+        "editor",
+        "Primary code editor is Neovim.",
+        0,
+    )?;
+    for i in 0..12 {
+        approve_fact(
+            &book.ledger,
+            &book.token,
+            &format!("rec_{i}"),
+            &format!("日常条目 {i}。"),
+            0,
+        )?;
+    }
+
+    let embed_calls = Arc::new(AtomicUsize::new(0));
+    let embed_seen = Arc::clone(&embed_calls);
+    let embed_server = MockServer::spawn(move |_, req| {
+        embed_seen.fetch_add(1, Ordering::SeqCst);
+        let inputs = req.body["input"].as_array().unwrap();
+        let data: Vec<Value> = inputs
+            .iter()
+            .enumerate()
+            .map(|(i, text)| {
+                let s = text.as_str().unwrap();
+                let v = if s.contains("Neovim") || s.contains("写代码") {
+                    json!([1.0, 0.0])
+                } else {
+                    json!([0.0, 1.0])
+                };
+                json!({"index": i, "embedding": v})
+            })
+            .collect();
+        Reply::Json(json!({"data": data}))
+    });
+
+    // 1. Trigger blocking `run_inputs` must block `prefetch_semantic` BEFORE any
+    //    `router.embed` call is sent (audit-before-send invariant, #67).
+    let chat_noop = MockServer::spawn(|_, _| chat_ok(json!({"drafts": []})));
+    let models = book.models(json!({
+        "micro": {"local": {"protocol": "openai", "base_url": chat_noop.v1(), "model": "chat"}},
+        "embedding": {"local": {"protocol": "openai", "base_url": embed_server.v1(), "model": "emb"}}
+    }))?;
+    models.command("ann-rebuild", &json!({}))?;
+    let rebuild_calls = embed_calls.load(Ordering::SeqCst);
+
+    book.capture("audit_guard", "最近写代码改成了别的工具。", 0)?;
+    book.end()?;
+    book.sql(
+        "CREATE TRIGGER block_audit BEFORE INSERT ON run_inputs
+         BEGIN SELECT RAISE(ABORT, 'audit_blocked'); END",
+    )?;
+    assert!(run(&models).is_err());
+    assert_eq!(
+        embed_calls.load(Ordering::SeqCst),
+        rebuild_calls,
+        "prefetch_semantic must not send user evidence when run_inputs audit fails"
+    );
+    assert_eq!(chat_noop.calls(), 0);
+    assert_eq!(book.count("SELECT count(*) FROM run_inputs")?, 0);
+
+    // 2. Stealing the lease during the chat call must prevent `dedup_semantic`
+    //    from calling `router.embed` (#67).
+    book.sql("DROP TRIGGER block_audit; UPDATE jobs SET lease_until='2001-01-01'")?;
+    let steal_ledger = Ledger::open(&book.ledger.root)?;
+    let calls_at_chat = Arc::new(AtomicUsize::new(0));
+    let calls_at_chat_w = Arc::clone(&calls_at_chat);
+    let embed_for_chat = Arc::clone(&embed_calls);
+    let chat_steal = MockServer::spawn(move |_, req| {
+        calls_at_chat_w.store(embed_for_chat.load(Ordering::SeqCst), Ordering::SeqCst);
+        steal_ledger
+            .write(|db| {
+                db.execute("UPDATE jobs SET lease='stolen-worker'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let input = user_input(req);
+        let src = &input["sources"][0];
+        chat_ok(json!({
+            "drafts": [{
+                "kind": "fact",
+                "slot": "editor_dup",
+                "text": "最近写代码改成了别的工具。",
+                "sources": [{"id": src["id"], "quote": src["text"]}]
+            }]
+        }))
+    });
+    let models2 = book.models(json!({
+        "micro": {"local": {"protocol": "openai", "base_url": chat_steal.v1(), "model": "chat"}},
+        "embedding": {"local": {"protocol": "openai", "base_url": embed_server.v1(), "model": "emb"}}
+    }))?;
+    assert_eq!(run(&models2)?, "stale");
+    assert_eq!(chat_steal.calls(), 1);
+    // `prefetch_semantic` ran once (audited in `run_inputs` first), then after
+    // lease was stolen during chat, `dedup_semantic` made ZERO embed calls.
+    assert_eq!(
+        embed_calls.load(Ordering::SeqCst),
+        calls_at_chat.load(Ordering::SeqCst),
+        "dedup_semantic must skip router.embed when lease is no longer valid"
+    );
+    assert!(book.count("SELECT count(*) FROM run_inputs")? >= 1);
+    Ok(())
+}
+
+#[test]
+fn entity_related_ignores_suppressed_aliases_and_suppressed_or_future_edges() -> Result<()> {
+    let book = Book::new()?;
+    // Three older active Normal facts beyond the recent-12 window:
+    let (via_hidden_alias, _) = approve_fact(
+        &book.ledger,
+        &book.token,
+        "hidden_alias_fact",
+        "代号甲的旧配置在西区。",
+        0,
+    )?;
+    let (via_bad_edge, _) = approve_fact(
+        &book.ledger,
+        &book.token,
+        "bad_edge_fact",
+        "远端节点乙位于南区。",
+        0,
+    )?;
+    let (via_good_edge, _) = approve_fact(
+        &book.ledger,
+        &book.token,
+        "good_edge_fact",
+        "正常邻居丙位于北区。",
+        0,
+    )?;
+    // Backing memories for aliases/edges:
+    let (hidden_mem, hidden_ev) = approve_fact(
+        &book.ledger,
+        &book.token,
+        "suppressed_link_mem",
+        "临时关联记录，稍后会撤回。",
+        0,
+    )?;
+    let (visible_mem, _) = approve_fact(
+        &book.ledger,
+        &book.token,
+        "visible_link_mem",
+        "星港网关与正常邻居丙相通。",
+        0,
+    )?;
+    for i in 0..12 {
+        approve_fact(
+            &book.ledger,
+            &book.token,
+            &format!("pad_{i}"),
+            &format!("普通填充记录 {i}。"),
+            0,
+        )?;
+    }
+
+    book.ledger.write(|db| {
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS entities(id TEXT PRIMARY KEY, canonical TEXT NOT NULL, kind TEXT NOT NULL, privacy INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS entity_aliases(entity TEXT NOT NULL, alias TEXT NOT NULL, memory TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS entity_mentions(entity TEXT NOT NULL, memory TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS entity_edges(src TEXT NOT NULL, predicate TEXT NOT NULL, dst TEXT NOT NULL, memory TEXT NOT NULL, valid_from TEXT, invalid_at TEXT, known_at TEXT, privacy INTEGER NOT NULL);",
+        )?;
+        // Entity 1: linked ONLY through an alias backed by `hidden_mem` (will be suppressed).
+        db.execute(
+            "INSERT INTO entities VALUES('ent:alias_target', '代号甲', 'project', 0)",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO entity_aliases VALUES('ent:alias_target', 'SuppressedAlias', ?1)",
+            [&hidden_mem],
+        )?;
+        db.execute(
+            "INSERT INTO entity_mentions VALUES('ent:alias_target', ?1, 0, 3)",
+            [&via_hidden_alias],
+        )?;
+
+        // Seed entity `StarPort` mentioned by `visible_mem`.
+        db.execute(
+            "INSERT INTO entities VALUES('ent:seed', 'StarPort', 'project', 0)",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO entity_mentions VALUES('ent:seed', ?1, 0, 4)",
+            [&visible_mem],
+        )?;
+
+        // Entity 2 (`via_bad_edge`): connected to `ent:seed` by (a) suppressed-memory edge,
+        // (b) future valid_from/known_at edge, and (c) already-invalidated edge.
+        db.execute(
+            "INSERT INTO entities VALUES('ent:bad_neighbor', '远端节点乙', 'project', 0)",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO entity_mentions VALUES('ent:bad_neighbor', ?1, 0, 5)",
+            [&via_bad_edge],
+        )?;
+        db.execute(
+            "INSERT INTO entity_edges VALUES('ent:seed', 'links', 'ent:bad_neighbor', ?1, '2020-01-01T00:00:00Z', NULL, '2020-01-01T00:00:00Z', 0)",
+            [&hidden_mem],
+        )?;
+        db.execute(
+            "INSERT INTO entity_edges VALUES('ent:seed', 'future', 'ent:bad_neighbor', ?1, '2099-01-01T00:00:00Z', NULL, '2099-01-01T00:00:00Z', 0)",
+            [&visible_mem],
+        )?;
+        db.execute(
+            "INSERT INTO entity_edges VALUES('ent:seed', 'expired', 'ent:bad_neighbor', ?1, '2020-01-01T00:00:00Z', '2021-01-01T00:00:00Z', '2020-01-01T00:00:00Z', 0)",
+            [&visible_mem],
+        )?;
+
+        // Entity 3 (`via_good_edge`): connected to `ent:seed` by an active visible edge.
+        db.execute(
+            "INSERT INTO entities VALUES('ent:good_neighbor', '正常邻居丙', 'project', 0)",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO entity_mentions VALUES('ent:good_neighbor', ?1, 0, 5)",
+            [&via_good_edge],
+        )?;
+        db.execute(
+            "INSERT INTO entity_edges VALUES('ent:seed', 'links', 'ent:good_neighbor', ?1, '2020-01-01T00:00:00Z', NULL, '2020-01-01T00:00:00Z', 0)",
+            [&visible_mem],
+        )?;
+        Ok(())
+    })?;
+
+    // Suppress the backing evidence of `hidden_mem` (sets `evidence.hidden = 1`
+    // without deleting `entity_aliases` or `entity_edges`).
+    book.ledger.hide(&hidden_ev, false)?;
+
+    let blocked_alias = via_hidden_alias.clone();
+    let blocked_edge = via_bad_edge.clone();
+    let allowed_edge = via_good_edge.clone();
+    let chat = MockServer::spawn(move |_, req| {
+        let input = user_input(req);
+        let heads = input["fact_heads"].as_array().unwrap();
+        assert!(
+            !heads.iter().any(|h| h["id"] == blocked_alias),
+            "suppressed alias must not pull older fact into prompt"
+        );
+        assert!(
+            !heads.iter().any(|h| h["id"] == blocked_edge),
+            "suppressed/future/expired edge must not pull older fact into prompt"
+        );
+        assert!(
+            heads.iter().any(|h| h["id"] == allowed_edge),
+            "visible active edge must still recover older fact"
+        );
+        chat_ok(json!({"drafts": []}))
+    });
+    let models = book.models(json!({
+        "micro": {"local": {"protocol": "openai", "base_url": chat.v1(), "model": "chat"}}
+    }))?;
+    book.capture(
+        "probe_links",
+        "请检查 SuppressedAlias 与 StarPort 状态。",
+        0,
+    )?;
+    book.end()?;
+    assert_eq!(run(&models)?, "completed");
+    assert_eq!(chat.calls(), 1);
+    Ok(())
+}
+
+#[test]
+fn hardening_rejects_malformed_rerank_tokens_credential_key_env_and_oversized_settings()
+-> Result<()> {
+    let book = Book::new()?;
+    let models = Models::new(&book.ledger, None)?;
+    // #66/#69 Low: malformed tokens must return `permission_denied`, never `invalid_text`.
+    let long = "x".repeat(200);
+    for bad_token in ["", "bad\0token", long.as_str()] {
+        assert_eq!(
+            models
+                .rerank(Caller::token(bad_token), "query", &["doc".into()], 0)
+                .unwrap_err()
+                .0,
+            "permission_denied"
+        );
+    }
+
+    // #72 Low: AWS-key-shaped `key_env` rejected in `Provider::validate` and `Models::probe`.
+    assert!(
+        Models::probe(&json!({
+            "protocol": "openai",
+            "base_url": "http://127.0.0.1:9000/v1",
+            "model": "m",
+            "key_env": "AKIAIOSFODNN7EXAMPLE"
+        }))
+        .is_err()
+    );
+
+    // #69 Info: unused top-level `key_env` validated against `NAME` regex even when only `routes.*` used.
+    let desktop = Models::desktop(&book.ledger)?;
+    assert!(
+        desktop
+            .command(
+                "configure",
+                &json!({
+                    "mode": "local",
+                    "base_url": "",
+                    "model": "",
+                    "key_env": "not a valid env name",
+                    "micro": false,
+                    "dream": false,
+                    "at": "21:00",
+                    "consent": false,
+                    "routes": {
+                        "embedding": {
+                            "mode": "local",
+                            "protocol": "ollama",
+                            "base_url": "http://127.0.0.1:11434",
+                            "model": "bge-m3"
+                        }
+                    }
+                })
+            )
+            .is_err()
+    );
+
+    // #74 Info: `Settings::save` rejects payloads exceeding `desktop_file`'s 8192 B limit.
+    let long_path = format!("http://127.0.0.1:11434/{}", "a".repeat(1900));
+    let huge_route = |proto: &str| {
+        json!({
+            "mode": "local",
+            "protocol": proto,
+            "base_url": long_path,
+            "model": "m".repeat(200)
+        })
+    };
+    assert!(
+        desktop
+            .command(
+                "configure",
+                &json!({
+                    "mode": "local",
+                    "base_url": long_path,
+                    "model": "m".repeat(200),
+                    "key_env": "",
+                    "micro": true,
+                    "dream": true,
+                    "at": "21:00",
+                    "consent": false,
+                    "routes": {
+                        "micro": huge_route("ollama"),
+                        "dream": huge_route("ollama"),
+                        "embedding": huge_route("ollama"),
+                        "rerank": huge_route("openai")
+                    }
+                })
+            )
+            .is_err()
     );
     Ok(())
 }

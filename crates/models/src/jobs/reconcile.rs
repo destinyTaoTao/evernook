@@ -14,10 +14,10 @@ use crate::{
     providers::{Provider, Router},
     selection,
 };
-use evernook_memory::{draft_codes, effective_facts_sql, fact_heads, prior_codes};
+use evernook_memory::{draft_codes, effective_facts_sql, fact_heads, prior_codes, projection};
 use evernook_storage::{Ledger, Result, credential_signal, lexical::normalize};
 use regex::Regex;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -60,28 +60,73 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
         .sum::<f64>() as f32
 }
 
+const PREFETCH_STALE: &str = "prefetch_lease_stale";
+
 /// Pre-fetch semantically related older revisable fact IDs before entering the
-/// #335 WAL snapshot transaction. Degrades gracefully to empty on any failure
-/// or when no older fact embeddings exist.
+/// #335 WAL snapshot transaction. Verifies the active job lease and commits
+/// `run_inputs` audit rows for every source included in the query BEFORE any
+/// `router.embed` call, returning `(hits, audited_source_ids)`. Degrades
+/// gracefully to empty on any failure or when no older fact embeddings exist.
 pub(crate) fn prefetch_semantic(
     ledger: &Ledger,
     router: &Router,
     job: &Job,
     privacy: i64,
     ids: &HashSet<String>,
-) -> Vec<SemanticHit> {
-    if !matches!(privacy, 0 | 1) {
-        return Vec::new();
+) -> (Vec<SemanticHit>, HashSet<String>) {
+    if !matches!(privacy, 0 | 1) || router.revoked() {
+        return (Vec::new(), HashSet::new());
     }
     let Some(embed_provider) = router.selected("embedding", privacy, false) else {
-        return Vec::new();
+        return (Vec::new(), HashSet::new());
     };
     let space = space_key(ledger, embed_provider, privacy);
-    let at = selection::current_time();
-    let prepared = ledger.read(|db| {
+    // Cheap read-only pre-check so common ledgers (no ANN table or <= 12 facts)
+    // never take a write lock.
+    let has_candidates = ledger.read(|db| {
         if !db.table_exists(None, "ann_embeddings")? {
-            return Ok(None);
+            return Ok(false);
         }
+        let at = selection::current_time();
+        let recent = fact_heads(db, privacy, &at)?;
+        if recent.len() < HEADS {
+            return Ok(false);
+        }
+        let boundary = &recent[HEADS - 1];
+        let sql = format!(
+            "SELECT 1 FROM ({}) m
+             JOIN ann_embeddings e ON e.space=?3 AND e.seq=m.seq
+             WHERE (m.decided, m.seq) < (?4, ?5)
+               AND m.action NOT IN ('retract', 'dispute') AND revisable
+             LIMIT 1",
+            effective_facts_sql()
+        );
+        Ok(db.prepare(&sql)?.exists(params![
+            privacy,
+            at,
+            space,
+            boundary["decided"].as_str(),
+            boundary["seq"].as_i64()
+        ])?)
+    });
+    if !matches!(has_candidates, Ok(true)) {
+        return (Vec::new(), HashSet::new());
+    }
+    // Atomically verify the active job lease and commit `run_inputs` audit rows
+    // for every source included in the embedding query BEFORE sending anything.
+    let prepared = ledger.write(|db| {
+        let held: Option<Option<String>> = db
+            .query_row(
+                "SELECT lease_until FROM jobs
+                 WHERE id=?1 AND lease=?2 AND cutoff=?3 AND finished IS NULL",
+                params![job.id, job.lease, job.cutoff],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let at = selection::current_time();
+        let Some(until) = held.flatten().filter(|end| *end > at) else {
+            return Ok(None);
+        };
         let recent = fact_heads(db, privacy, &at)?;
         if recent.len() < HEADS {
             return Ok(None);
@@ -114,6 +159,7 @@ pub(crate) fn prefetch_semantic(
         let mut batch = job.sources(db, privacy)?;
         batch.retain(|s| ids.contains(&s.id) && s.role == "user");
         let mut query = String::new();
+        let mut included = HashSet::new();
         for source in &batch {
             let Ok(preview) = source.preview(embed_provider.remote) else {
                 continue;
@@ -121,6 +167,7 @@ pub(crate) fn prefetch_semantic(
             if credential_signal(&preview) {
                 continue;
             }
+            let before = query.len();
             if !query.is_empty() {
                 query.push('\n');
             }
@@ -130,26 +177,54 @@ pub(crate) fn prefetch_semantic(
                 }
                 query.push(ch);
             }
+            if query.len() > before {
+                included.insert(source.id.clone());
+            }
             if query.len() >= 3072 {
                 break;
             }
         }
-        if query.trim().is_empty() {
+        if query.trim().is_empty() || included.is_empty() {
             return Ok(None);
         }
-        Ok(Some((query, candidates)))
+        for sid in &included {
+            db.execute(
+                "INSERT OR IGNORE INTO run_inputs VALUES(?1,?2)",
+                params![job.run, sid],
+            )?;
+        }
+        let ready = selection::current_time();
+        if ready < at || ready >= until {
+            // Roll back `run_inputs` if the lease expired before commit.
+            return Err(PREFETCH_STALE.into());
+        }
+        Ok(Some((query, candidates, included, at, until)))
     });
-    let Ok(Some((query, candidates))) = prepared else {
-        return Vec::new();
+    let Ok(Some((query, candidates, audited, start, until))) = prepared else {
+        return (Vec::new(), HashSet::new());
     };
+    let committed = selection::current_time();
+    if router.revoked() || committed < start || committed >= until {
+        // Nothing was sent yet; clean up the pre-send audit rows.
+        let _ = ledger.write(|db| {
+            for sid in &audited {
+                db.execute(
+                    "DELETE FROM run_inputs WHERE run=?1 AND evidence=?2",
+                    params![job.run, sid],
+                )?;
+            }
+            Ok(())
+        });
+        return (Vec::new(), HashSet::new());
+    }
     let Ok(mut embedded) = router.embed(embed_provider, &[query.as_str()], true) else {
-        return Vec::new();
+        return (Vec::new(), audited);
     };
     let Some(mut qvec) = embedded.pop() else {
-        return Vec::new();
+        return (Vec::new(), audited);
     };
     if normalize_in_place(&mut qvec).is_err() {
-        return Vec::new();
+        return (Vec::new(), audited);
     }
     let mut buf = Vec::new();
     let mut hits = Vec::new();
@@ -171,7 +246,7 @@ pub(crate) fn prefetch_semantic(
             .then_with(|| a.id.cmp(&b.id))
     });
     hits.truncate(PREFETCH_LIMIT);
-    hits
+    (hits, audited)
 }
 
 /// Re-verify pre-fetched semantic fact IDs inside the active WAL snapshot so
@@ -319,23 +394,29 @@ pub(crate) fn entity_related(
         return Ok(Default::default());
     }
     let cues_json = json!(cues).to_string();
+    let visible = projection(db)?;
+    let canonical_sql = format!(
+        "{visible} SELECT DISTINCT e.id FROM entities e
+         JOIN entity_mentions em ON em.entity=e.id
+         JOIN visible v ON v.id=em.memory AND v.privacy=?1
+         WHERE e.privacy=?1 AND lower(e.canonical) IN (SELECT value FROM json_each(?4))
+         LIMIT 24"
+    );
     let mut entity_ids: BTreeSet<String> = db
-        .prepare_cached(
-            "SELECT id FROM entities
-             WHERE privacy=?1 AND lower(canonical) IN (SELECT value FROM json_each(?2))
-             LIMIT 24",
-        )?
-        .query_map(params![privacy, cues_json], |r| r.get(0))?
+        .prepare(&canonical_sql)?
+        .query_map(params![privacy, at, None::<&str>, cues_json], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     if db.table_exists(None, "entity_aliases")? {
+        let alias_sql = format!(
+            "{visible} SELECT DISTINCT e.id FROM entity_aliases a
+             JOIN entities e ON e.id=a.entity
+             JOIN visible v ON v.id=a.memory AND v.privacy=?1
+             WHERE e.privacy=?1 AND lower(a.alias) IN (SELECT value FROM json_each(?4))
+             LIMIT 24"
+        );
         let alias_hits: Vec<String> = db
-            .prepare_cached(
-                "SELECT DISTINCT e.id FROM entity_aliases a
-                 JOIN entities e ON e.id=a.entity
-                 WHERE e.privacy=?1 AND lower(a.alias) IN (SELECT value FROM json_each(?2))
-                 LIMIT 24",
-            )?
-            .query_map(params![privacy, cues_json], |r| r.get(0))?
+            .prepare(&alias_sql)?
+            .query_map(params![privacy, at, None::<&str>, cues_json], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         entity_ids.extend(alias_hits);
     }
@@ -344,15 +425,20 @@ pub(crate) fn entity_related(
     }
     if db.table_exists(None, "entity_edges")? {
         let seed_json = json!(entity_ids).to_string();
+        let edge_sql = format!(
+            "{visible} SELECT DISTINCT CASE WHEN ee.src IN (SELECT value FROM json_each(?4)) THEN ee.dst ELSE ee.src END
+             FROM entity_edges ee
+             JOIN visible v ON v.id=ee.memory AND v.privacy=?1
+             WHERE ee.privacy=?1
+               AND (ee.valid_from IS NULL OR ee.valid_from<=?2)
+               AND (ee.invalid_at IS NULL OR ee.invalid_at>?2)
+               AND (ee.known_at IS NULL OR ee.known_at<=?2)
+               AND (ee.src IN (SELECT value FROM json_each(?4)) OR ee.dst IN (SELECT value FROM json_each(?4)))
+             LIMIT 24"
+        );
         let neighbors: Vec<String> = db
-            .prepare_cached(
-                "SELECT DISTINCT CASE WHEN src IN (SELECT value FROM json_each(?2)) THEN dst ELSE src END
-                 FROM entity_edges
-                 WHERE privacy=?1 AND invalid_at IS NULL
-                   AND (src IN (SELECT value FROM json_each(?2)) OR dst IN (SELECT value FROM json_each(?2)))
-                 LIMIT 24",
-            )?
-            .query_map(params![privacy, seed_json], |r| r.get(0))?
+            .prepare(&edge_sql)?
+            .query_map(params![privacy, at, None::<&str>, seed_json], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         entity_ids.extend(neighbors);
     }
@@ -410,17 +496,19 @@ pub(crate) fn entity_related(
 }
 
 /// Deterministic high-cosine (>= 0.95) pre-proposal dedup outside any SQLite
-/// write lock. Degrades gracefully on embedding failure; requires identical
-/// alphanumeric codes (`draft_codes`) so distinct IDs are never conflated.
+/// write lock. Gated on `job.still_valid(ledger, page)` before every outbound
+/// embedding call, degrades gracefully on embedding failure, and requires
+/// identical alphanumeric codes (`draft_codes`) so distinct IDs are never conflated.
 pub(crate) fn dedup_semantic(
     ledger: &Ledger,
     router: &Router,
+    job: &Job,
     privacy: i64,
     drafts: &mut Vec<Value>,
     page: &Page,
     rejected: &mut Counts,
 ) {
-    if !matches!(privacy, 0 | 1) || drafts.is_empty() {
+    if !matches!(privacy, 0 | 1) || drafts.is_empty() || router.revoked() {
         return;
     }
     let Some(embed_provider) = router.selected("embedding", privacy, false) else {
@@ -440,7 +528,7 @@ pub(crate) fn dedup_semantic(
         })
         .map(|(i, _)| i)
         .collect();
-    if candidate_indices.is_empty() {
+    if candidate_indices.is_empty() || !job.still_valid(ledger, page) {
         return;
     }
     let space = space_key(ledger, embed_provider, privacy);
@@ -487,6 +575,9 @@ pub(crate) fn dedup_semantic(
 
     let mut drop_indices = HashSet::new();
     for chunk in candidate_indices.chunks(BATCH) {
+        if router.revoked() || !job.still_valid(ledger, page) {
+            break;
+        }
         let texts: Vec<&str> = chunk
             .iter()
             .filter_map(|&idx| drafts[idx]["text"].as_str())

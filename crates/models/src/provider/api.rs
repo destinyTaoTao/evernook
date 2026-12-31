@@ -48,6 +48,8 @@ impl<'a> Caller<'a> {
 
 const RERANK_DOCS: usize = 64;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Keep `probe_all` strictly below desktop `Core::call`'s 25 s pipe timeout.
+const PROBE_ALL_BUDGET: Duration = Duration::from_secs(20);
 
 impl Models {
     /// Relevance scores for `docs` in input order, or `None` when no rerank
@@ -72,7 +74,13 @@ impl Models {
         }
         if let Caller::Token { token, .. } = caller {
             self.ledger.read(|db| {
-                let owner = authorize(db, token, "recall")?;
+                let owner = authorize(db, token, "recall").map_err(|e| {
+                    if e.0 == "invalid_text" {
+                        "permission_denied".into()
+                    } else {
+                        e
+                    }
+                })?;
                 if privacy > 0 && !owner.scopes.contains("private") {
                     return Err("permission_denied".into());
                 }
@@ -138,15 +146,31 @@ impl Models {
         Ok(probe_with(&router, provider))
     }
 
-    /// Probe every configured route across tasks and local/remote slots.
+    /// Probe every configured route across tasks and local/remote slots,
+    /// bounded to a total 20 s budget so callers (e.g. desktop pipe) never hang.
     pub fn probe_all(&self) -> Result<Value> {
         let router = self.state()?.router.clone();
+        let started = Instant::now();
         let mut by_task = Map::new();
         for (task, slot, provider) in router.configured() {
             let entry = by_task
                 .entry(task)
                 .or_insert_with(|| Value::Object(Map::new()));
-            entry[slot] = probe_with(&router, &provider);
+            let left = PROBE_ALL_BUDGET.saturating_sub(started.elapsed());
+            entry[slot] = if left < Duration::from_millis(250) {
+                json!({
+                    "protocol": provider.protocol().name(),
+                    "route": if provider.remote { "remote" } else { "local" },
+                    "model": (!provider.model.is_empty()).then_some(provider.model.as_str()),
+                    "latency_ms": 0,
+                    "ok": false,
+                    "reachable": false,
+                    "status": Value::Null,
+                    "error": "provider_timeout",
+                })
+            } else {
+                probe_with_cap(&router, &provider, left)
+            };
         }
         Ok(Value::Object(by_task))
     }
@@ -164,6 +188,10 @@ fn available(protocol: Protocol, model: &str, models: &[String]) -> bool {
 }
 
 fn probe_with(router: &Router, provider: &Provider) -> Value {
+    probe_with_cap(router, provider, PROBE_TIMEOUT)
+}
+
+fn probe_with_cap(router: &Router, provider: &Provider, cap: Duration) -> Value {
     let protocol = provider.protocol();
     let wire = protocol.chat();
     let call = Call {
@@ -171,7 +199,7 @@ fn probe_with(router: &Router, provider: &Provider) -> Value {
         body: None,
         input_limit: 0,
         output_limit: PROBE_OUTPUT,
-        timeout: provider.timeout().min(PROBE_TIMEOUT),
+        timeout: provider.timeout().min(PROBE_TIMEOUT).min(cap),
         retries: 0,
         deadline: None,
         verify: None,

@@ -571,6 +571,7 @@ impl Job {
         provider: &Provider,
         ids: &HashSet<String>,
         semantic: &[SemanticHit],
+        audited: &HashSet<String>,
     ) -> Result<Prepared> {
         for optimistic in [true, false] {
             let select = |db: &Connection| -> Result<_> {
@@ -602,6 +603,9 @@ impl Job {
                     until.clone()
                 };
                 for source in &page.sources {
+                    if audited.contains(&source.id) {
+                        continue;
+                    }
                     db.execute(
                         "INSERT INTO run_inputs VALUES(?1,?2)",
                         params![self.run, source.id],
@@ -641,9 +645,12 @@ impl Job {
                 return Ok(Prepared::Ready(Box::new(page)));
             }
             // The commit itself crossed a boundary. Keep any links belonging
-            // to a partition that was already sent earlier in the same run.
+            // to a partition or pre-fetch already sent earlier in the same run.
             ledger.write(|db| {
                 for source in &page.sources {
+                    if audited.contains(&source.id) {
+                        continue;
+                    }
                     db.execute(
                         "DELETE FROM run_inputs WHERE run=?1 AND evidence=?2",
                         params![self.run, source.id],

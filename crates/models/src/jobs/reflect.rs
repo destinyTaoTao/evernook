@@ -24,6 +24,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 const REFLECT_FACTS: usize = 24;
 const MAX_CONTRADICTIONS: usize = 8;
+const REFLECT_STALE: &str = "reflect_snapshot_stale";
 
 struct FactEntry {
     id: String,
@@ -227,7 +228,7 @@ fn prepare(
             deadline: Some(end.clone()),
             ..Page::default()
         };
-        let snapshot = Snapshot {
+        let mut snapshot = Snapshot {
             page,
             facts,
             order,
@@ -243,8 +244,16 @@ fn prepare(
         if payload.to_string().len() > SUMMARY_BYTES {
             return Ok(None);
         }
+        // Restrict `snapshot` strictly to the `..limit` facts actually sent to
+        // the model so validation cannot accept trimmed facts.
+        snapshot.order.truncate(limit);
+        let kept: HashSet<String> = snapshot.order.iter().cloned().collect();
+        snapshot.facts.retain(|id, _| kept.contains(id));
+        snapshot
+            .source_ids_by_fact
+            .retain(|id, _| kept.contains(id));
         // Record exposure of reflected facts and raw sources for this run.
-        for fact_id in snapshot.order.iter().take(limit) {
+        for fact_id in &snapshot.order {
             db.execute(
                 "INSERT OR IGNORE INTO run_memories VALUES(?1,'context',?2)",
                 params![job.run, fact_id],
@@ -258,11 +267,17 @@ fn prepare(
         }
         let ready = selection::current_time();
         if ready < at || ready >= end {
-            return Ok(None);
+            // Return Err inside `ledger.write` so SQLite rolls back the
+            // `run_memories`/`run_inputs` rows when the deadline crossed.
+            return Err(REFLECT_STALE.into());
         }
         Ok(Some((snapshot, payload, limit)))
-    })?;
-    Ok(built)
+    });
+    match built {
+        Ok(value) => Ok(value),
+        Err(e) if e.0 == REFLECT_STALE => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 fn validate_contradiction(
@@ -417,4 +432,47 @@ pub(crate) fn run(
         }
     }
     Ok(drafts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reflect_validation_rejects_facts_outside_retained_snapshot() {
+        let mut facts = HashMap::new();
+        facts.insert(
+            "f1".into(),
+            FactEntry {
+                id: "f1".into(),
+                slot: "s1".into(),
+                body: "alpha".into(),
+                evidence_ids: HashSet::from(["e1".into()]),
+                basis: BTreeSet::from(["e1".into()]),
+            },
+        );
+        let snapshot = Snapshot {
+            page: Page::default(),
+            facts,
+            order: vec!["f1".into()],
+            source_ids_by_fact: HashMap::new(),
+        };
+        let mut used = HashSet::new();
+        // `f2` was trimmed out of `snapshot.facts` -> must be rejected as conflict.
+        let err = validate_contradiction(
+            &json!({
+                "target_id": "f1",
+                "other_id": "f2",
+                "text": "conflict",
+                "sources": [{"id": "e1", "quote": "alpha"}, {"id": "e2", "quote": "beta"}]
+            }),
+            &snapshot,
+            0,
+            false,
+            &HashSet::new(),
+            &mut used,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, "fact_revision_conflict");
+    }
 }
