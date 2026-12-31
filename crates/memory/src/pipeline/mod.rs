@@ -5,6 +5,7 @@ pub(crate) mod disclosure;
 pub(crate) mod fusion;
 pub(crate) mod mmr;
 pub(crate) mod retriever;
+pub(crate) mod temporal;
 
 use crate::{codes::Codes, heat::HeatStore, record::Record, visibility::Scope};
 use evernook_storage::Result;
@@ -14,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 pub use disclosure::{DetailLevel, read_items};
 pub use fusion::{DEFAULT_RRF_K, DEFAULT_SIMILARITY_FLOOR, WeightedRrfFusion};
 pub use mmr::{MmrFilter, token_jaccard};
+pub use temporal::{QueryIntent, QueryRoute, TemporalWindow, parse_temporal_window};
 
 /// One semantic-index candidate paired with its cosine similarity in `[-1.0, 1.0]`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -53,6 +55,7 @@ pub enum Lane {
     Lexical,
     Vector,
     Graph,
+    Temporal,
     Recent,
     Profile,
 }
@@ -65,6 +68,12 @@ pub(crate) struct ScoredVector {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ScoredGraph {
+    pub record: Record,
+    pub score: f64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ScoredTemporal {
     pub record: Record,
     pub score: f64,
 }
@@ -83,6 +92,7 @@ pub(crate) struct RetrievalContext<'a> {
     pub codes: &'a Codes,
     pub vectors: &'a [VectorHit],
     pub similarity_floor: f32,
+    pub temporal: Option<&'a TemporalWindow>,
 }
 
 pub(crate) enum LaneOutput {
@@ -94,6 +104,7 @@ pub(crate) enum LaneOutput {
     Lexical(Vec<Record>),
     Vector(Vec<ScoredVector>),
     Graph(Vec<ScoredGraph>),
+    Temporal(Vec<ScoredTemporal>),
     Recent(HashMap<String, Vec<Record>>),
     Profile(Vec<Record>),
 }
@@ -115,6 +126,7 @@ pub(crate) fn run_retriever(
             LaneOutput::Lexical(_) => Lane::Lexical,
             LaneOutput::Vector(_) => Lane::Vector,
             LaneOutput::Graph(_) => Lane::Graph,
+            LaneOutput::Temporal(_) => Lane::Temporal,
             LaneOutput::Recent(_) => Lane::Recent,
             LaneOutput::Profile(_) => Lane::Profile,
         }
@@ -129,6 +141,7 @@ pub(crate) trait Fusion {
         lexical: &[Record],
         vector: &[ScoredVector],
         graph: &[ScoredGraph],
+        temporal: &[ScoredTemporal],
     ) -> Vec<FusedCandidate>;
 }
 

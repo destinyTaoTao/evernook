@@ -4,7 +4,7 @@ use super::{Lane, LaneOutput, RetrievalContext, Retriever, ScoredVector};
 use crate::{
     projection::{cached_recent, non_summary_projection, user_projection},
     record::{Record, by_id, exists},
-    search::alias_filter,
+    search::alias_filter_with,
 };
 use evernook_storage::Result;
 use rusqlite::params;
@@ -28,9 +28,9 @@ fn memory_selection_sql() -> String {
     format!(
         "FROM memory_search s CROSS JOIN memories m ON m.id=s.id
           WHERE memory_search MATCH ?4 AND m.state='active' AND m.privacy<=?1
-          AND m.kind IN ('episode','fact','experience','insight') AND m.valid<=?2
-          AND (m.kind<>'fact' OR ({}))",
-        alias_filter()
+          AND m.kind IN ('episode','fact','experience','insight')
+          AND ((m.kind<>'fact' AND m.valid<=?2) OR (m.kind='fact' AND ({})))",
+        alias_filter_with("?5")
     )
 }
 
@@ -68,7 +68,8 @@ impl Retriever for ExactCodeRetriever {
             scope.ceiling,
             scope.at,
             scope.exclude,
-            ctx.codes.expression
+            ctx.codes.expression,
+            scope.fact_valid_at
         ])?;
         let mut seen = HashSet::new();
         let mut aliases: Vec<Record> = Vec::new();
@@ -101,13 +102,22 @@ impl Retriever for ExactCodeRetriever {
                         && aliases.len() < 32
                         && item.seq < head.seq
                         && !aliases.iter().any(|r| r.id == head.id)
-                        && item.expires.as_deref().is_none_or(|end| end > scope.at)
+                        && item
+                            .expires
+                            .as_deref()
+                            .is_none_or(|end| end > scope.fact_valid_at)
                         && !exists(
                             scope.db,
                             "SELECT 1 FROM memories WHERE kind='fact' AND slot=?1
                               AND state='active' AND seq>?2 AND seq<?3 AND action='retract'
-                              AND valid<=?4 AND decided<=?4",
-                            (&item.slot, item.seq, head.seq, scope.at),
+                              AND valid<=?4 AND decided<=?5",
+                            (
+                                &item.slot,
+                                item.seq,
+                                head.seq,
+                                scope.fact_valid_at,
+                                scope.at,
+                            ),
                         )?
                     {
                         aliases.push(head);
@@ -192,7 +202,8 @@ impl Retriever for LexicalRetriever {
             scope.ceiling,
             scope.at,
             scope.exclude,
-            ctx.expression
+            ctx.expression,
+            scope.fact_valid_at
         ])?;
         let mut records = Vec::new();
         let mut seen = HashSet::new();

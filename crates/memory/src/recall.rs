@@ -5,11 +5,12 @@ use crate::{
     codes::Codes,
     heat::{self, HeatRanker, HeatStore},
     matching,
-    originals::Originals,
+    originals::{self, Originals},
     packet::{Access, Packet},
     pipeline::{
         DEFAULT_SIMILARITY_FLOOR, DetailLevel, FilterContext, FusedCandidate, MmrFilter,
         NoopReranker, PostFilter, RerankStage, Reranker, VectorHit, disclosure::memory_payload,
+        temporal,
     },
     record::{Record, fetch_refs},
     search, topics,
@@ -17,9 +18,8 @@ use crate::{
 };
 use chrono::{Duration, SecondsFormat, Utc};
 use evernook_storage::{
-    Error, Ledger, Result, bounded_text, credential_signal, identifier,
-    lexical::{normalize, query_expression},
-    now,
+    Error, Ledger, Result, bounded_text, credential_signal, identifier, lexical::query_expression,
+    now, timestamp,
 };
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -34,6 +34,7 @@ struct Request<'a> {
     matched: bool,
     detail: DetailLevel,
     similarity_floor: Option<f32>,
+    as_of: Option<String>,
 }
 
 impl<'a> Request<'a> {
@@ -51,6 +52,7 @@ impl<'a> Request<'a> {
                 "matched_profiles",
                 "detail",
                 "similarity_floor",
+                "as_of",
             ],
         )?;
         let query = args::string(data, "query")?;
@@ -83,6 +85,13 @@ impl<'a> Request<'a> {
                 Some(floor as f32)
             }
         };
+        let as_of = match data.get("as_of") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let raw = value.as_str().ok_or("invalid_timestamp")?;
+                Some(timestamp(raw)?)
+            }
+        };
         let access = Access::read(db, token, data, 16384).map_err(|e| {
             if e.0 == "invalid_arguments" {
                 "invalid_budget".into()
@@ -103,6 +112,7 @@ impl<'a> Request<'a> {
             matched,
             detail,
             similarity_floor,
+            as_of,
         })
     }
 
@@ -215,6 +225,9 @@ impl<'a> Request<'a> {
         if self.detail != DetailLevel::Full {
             header["detail"] = json!(self.detail.as_str());
         }
+        if let Some(as_of) = &self.as_of {
+            header["as_of"] = json!(as_of);
+        }
         let mut packet = Packet::new(
             header,
             &["soul", "user", "active", "care", "memories", "evidence"],
@@ -255,11 +268,19 @@ impl<'a> Request<'a> {
             }
             return Ok(packet.into_value());
         }
-        let exact = !codes.all.is_empty()
-            || re!(
-                r"编号|原话|逐字|原文|金额|预算|日期|几号|多少钱|\b(?:serial|identifier|verbatim|amount|date|budget)\b"
-            )
-            .is_match(&normalize(self.query));
+        let anchor = temporal::ledger_local_anchor(
+            scope.db,
+            scope.fact_valid_at,
+            scope.ceiling,
+            scope.exclude,
+        )?;
+        let route = temporal::route_query(
+            self.query,
+            &codes,
+            anchor,
+            self.matched || originals::is_situated_cue(self.query),
+        );
+        let exact = route.exact;
         let matching = search::lexical(scope, &expression, &codes)?;
         let skipped = self.preface(scope, &mut packet, &expression, exact)?;
         originals.profiles(packet.value(), skipped);
@@ -283,12 +304,14 @@ impl<'a> Request<'a> {
         } else {
             search::graph(scope, self.query)?
         };
+        let temporal_hits = search::temporal(scope, self.query, route.temporal.as_ref())?;
         let fused = search::fuse_scored(
             scope,
             &matching.exact,
             &matching.lexical,
             vectors,
             &graph_hits,
+            &temporal_hits,
             floor,
         )?;
         let (leading, trailing): (Vec<FusedCandidate>, Vec<FusedCandidate>) =
@@ -352,6 +375,7 @@ impl<'a> Request<'a> {
             && matching.records.is_empty()
             && vectors.is_empty()
             && graph_hits.is_empty()
+            && temporal_hits.is_empty()
         {
             originals.situated(scope, &mut packet)?;
         }
@@ -393,10 +417,11 @@ pub fn context_with_reranker(
     let packet = ledger.read(|db| {
         let request = Request::parse(db, token, args)?;
         let at = now();
-        let scope = Scope::new(db, &at, request.access.tier, request.exclude);
+        let fact_valid_at = request.as_of.as_deref().unwrap_or(&at);
+        let scope = Scope::new_as_of(db, &at, fact_valid_at, request.access.tier, request.exclude);
         request.run(ledger, &scope, hits, reranker, heat_store)
     })?;
-    if args["topic"].is_null() {
+    if args["topic"].is_null() && args["as_of"].is_null() {
         heat::remember(ledger, &packet);
     }
     Ok(packet)

@@ -112,11 +112,18 @@ fn fetch_entity_edges(
          WHERE e.privacy <= ?2
            AND e.valid_from <= ?3
            AND (e.invalid_at IS NULL OR e.invalid_at > ?3)
+           AND e.known_at <= ?4
            AND (e.src IN seeds OR e.dst IN seeds)
-         LIMIT ?4",
+         LIMIT ?5",
     )?;
     let rows = stmt.query_map(
-        params![encoded, scope.ceiling, scope.at, limit as i64],
+        params![
+            encoded,
+            scope.ceiling,
+            scope.fact_valid_at,
+            scope.at,
+            limit as i64
+        ],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

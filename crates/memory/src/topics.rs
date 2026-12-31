@@ -3,7 +3,7 @@ use crate::{
     arguments as args,
     packet::{Access, Packet, add_quotes},
     pipeline::VectorHit,
-    projection::{cached_topic_index, projection},
+    projection::{cached_topic_index, projection, projection_as_of},
     record::{Record, exists, items, rows},
     redact_for_egress,
     visibility::Scope,
@@ -25,11 +25,19 @@ pub(crate) fn index(scope: &Scope<'_>, preview: bool, egress: bool) -> Result<Ve
             "SELECT topic,count(*) AS count,max(decided) AS updated_at
          FROM visible GROUP BY topic ORDER BY updated_at DESC,topic"
         };
-        let mut entries = rows(
-            scope.db,
-            &format!("{}{columns}", projection(scope.db)?),
-            (scope.ceiling, scope.at, scope.exclude),
-        )?;
+        let mut entries = if scope.fact_valid_at == scope.at {
+            rows(
+                scope.db,
+                &format!("{}{columns}", projection(scope.db)?),
+                (scope.ceiling, scope.at, scope.exclude),
+            )?
+        } else {
+            rows(
+                scope.db,
+                &format!("{}{columns}", projection_as_of(scope.db)?),
+                (scope.ceiling, scope.at, scope.exclude, scope.fact_valid_at),
+            )?
+        };
         if preview {
             for entry in &mut entries {
                 let body = entry.as_object_mut().unwrap().remove("body").unwrap();
@@ -72,15 +80,36 @@ pub(crate) fn map(db: &Connection, token: &str, data: &Value) -> Result<Value> {
 }
 
 pub(crate) fn latest(scope: &Scope<'_>, topic: &str, limit: i64) -> Result<Vec<Record>> {
+    if scope.fact_valid_at == scope.at {
+        let sql = format!(
+            "{} SELECT * FROM visible WHERE topic=?4 ORDER BY decided DESC,seq DESC LIMIT ?5",
+            projection(scope.db)?
+        );
+        return Ok(scope
+            .db
+            .prepare_cached(&sql)?
+            .query_map(
+                (scope.ceiling, scope.at, scope.exclude, topic, limit),
+                Record::from_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?);
+    }
     let sql = format!(
-        "{} SELECT * FROM visible WHERE topic=?4 ORDER BY decided DESC,seq DESC LIMIT ?5",
-        projection(scope.db)?
+        "{} SELECT * FROM visible WHERE topic=?5 ORDER BY decided DESC,seq DESC LIMIT ?6",
+        projection_as_of(scope.db)?
     );
     Ok(scope
         .db
         .prepare_cached(&sql)?
         .query_map(
-            (scope.ceiling, scope.at, scope.exclude, topic, limit),
+            (
+                scope.ceiling,
+                scope.at,
+                scope.exclude,
+                scope.fact_valid_at,
+                topic,
+                limit,
+            ),
             Record::from_row,
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -158,21 +187,28 @@ pub(crate) fn ranked(
         };
     }
     let db = scope.db;
+    let as_of_mode = scope.fact_valid_at != scope.at;
+    let (prefix, valid_param, topic_p, expr_p, vec_p, query_p) = if as_of_mode {
+        (projection_as_of(db)?, "?4", "?5", "?6", "?7", "?8")
+    } else {
+        (projection(db)?, "?2", "?4", "?5", "?6", "?7")
+    };
     let mut sql = format!(
-        "{},scoped AS MATERIALIZED
-        (SELECT id,kind,slot,seq,topic FROM visible WHERE topic=?4)",
-        projection(db)?
+        "{prefix},scoped AS MATERIALIZED
+        (SELECT id,kind,slot,seq,topic FROM visible WHERE topic={topic_p})"
     );
     let mut hits = Vec::new();
     let mut priority = String::new();
     if !expression.is_empty() {
-        sql.push_str(",lexical AS MATERIALIZED (SELECT id,rank FROM memory_search WHERE memory_search MATCH ?5)");
+        sql.push_str(&format!(
+            ",lexical AS MATERIALIZED (SELECT id,rank FROM memory_search WHERE memory_search MATCH {expr_p})"
+        ));
         hits.push(
             "SELECT s.id,row_number() OVER(ORDER BY f.rank,s.seq DESC)
              FROM lexical f JOIN scoped s ON s.id=f.id"
                 .to_owned(),
         );
-        let alias = crate::search::alias_filter();
+        let alias = crate::search::alias_filter_with(valid_param);
         hits.push(format!(
             "SELECT s.id,row_number() OVER(ORDER BY f.rank,s.seq DESC)
             FROM lexical f CROSS JOIN memories m ON m.id=f.id
@@ -182,29 +218,46 @@ pub(crate) fn ranked(
         if !codes.all.is_empty() {
             priority=format!("CASE WHEN code_match(m.body) THEN 2 WHEN s.kind='fact' AND EXISTS (
                 SELECT 1 FROM memories m JOIN memory_topics t ON t.memory=m.id AND t.topic=s.topic
-                WHERE m.slot=s.slot AND m.seq<s.seq AND {alias} AND (m.expires IS NULL OR m.expires>?2)
+                WHERE m.slot=s.slot AND m.seq<s.seq AND {alias} AND (m.expires IS NULL OR m.expires>{valid_param})
                 AND code_match(m.body) AND NOT EXISTS (
                     SELECT 1 FROM memories x WHERE x.kind='fact' AND x.slot=s.slot AND x.state='active'
-                    AND x.seq>m.seq AND x.seq<s.seq AND x.action='retract' AND x.valid<=?2 AND x.decided<=?2))
+                    AND x.seq>m.seq AND x.seq<s.seq AND x.action='retract' AND x.valid<={valid_param} AND x.decided<=?2))
                 THEN 1 ELSE 0 END DESC,");
         }
         if deep {
-            hits.push(
+            hits.push(format!(
                 "SELECT s.id,row_number() OVER(ORDER BY f.rank,s.seq DESC)
                 FROM original_search f JOIN refs r ON r.evidence=f.id JOIN scoped s ON s.id=r.memory
-                WHERE original_search MATCH ?5"
-                    .to_owned(),
-            );
+                WHERE original_search MATCH {expr_p}"
+            ));
         }
     }
     // Bind vectors as data. The final join excludes foreign and obsolete IDs.
-    hits.push("SELECT value,key+1 FROM json_each(?6)".to_owned());
+    hits.push(format!("SELECT value,key+1 FROM json_each({vec_p})"));
     let hits = hits.join(" UNION ALL ");
     sql.push_str(&format!(",hits(id,pos) AS ({hits}),topic_rank AS (
             SELECT id,min(pos) AS best FROM hits GROUP BY id)
         SELECT m.*,s.topic FROM topic_rank r JOIN scoped s ON s.id=r.id JOIN memories m ON m.id=s.id
-        ORDER BY {priority}(instr(lower(m.body),lower(?7))>0) DESC,r.best,m.decided DESC,m.seq DESC LIMIT 49"));
+        ORDER BY {priority}(instr(lower(m.body),lower({query_p}))>0) DESC,r.best,m.decided DESC,m.seq DESC LIMIT 49"));
     let selected = serde_json::to_string(&filtered_vectors)?;
+    if as_of_mode {
+        return Ok(db
+            .prepare_cached(&sql)?
+            .query_map(
+                (
+                    scope.ceiling,
+                    scope.at,
+                    scope.exclude,
+                    scope.fact_valid_at,
+                    topic,
+                    expression,
+                    selected,
+                    query,
+                ),
+                Record::from_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?);
+    }
     Ok(db
         .prepare_cached(&sql)?
         .query_map(

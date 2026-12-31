@@ -1,10 +1,10 @@
 mod common;
 use common::Fixture;
 use evernook_memory::{
-    EntityExtractor, ExtractedEdge, ExtractedEntity, Extraction, entity, entity_timeline,
-    rebuild_graph, rebuild_graph_with, rpc,
+    EntityExtractor, ExtractedEdge, ExtractedEntity, Extraction, entity, entity_timeline, owner,
+    propose, rebuild_graph, rebuild_graph_with, rpc,
 };
-use evernook_storage::{Ledger, Result, capture_local};
+use evernook_storage::{Ledger, Result, capture_local, id};
 use serde_json::{Value, json};
 use std::time::Instant;
 
@@ -478,12 +478,152 @@ fn graph_retriever_and_entity_ops_scale_cleanly_at_ten_thousand_memories() {
     assert_eq!(ent["entities"].as_array().unwrap().len(), 1);
 
     eprintln!(
-        "10k-memory graph timings (debug): rebuild={rebuild_ms}ms, context={recall_ms}ms, entity={entity_ms}ms, stats={stats}"
+        "10k-memory graph timings: rebuild={rebuild_ms}ms, context={recall_ms}ms, entity={entity_ms}ms, stats={stats}"
     );
+    // Also measure incremental per-publish indexing overhead over 100 publishes.
+    let inc_start = Instant::now();
+    ledger
+        .write(|db| {
+            for i in 0..100usize {
+                let text = format!("星桥展馆分部{i}的联络人 @agent{i} 批次 INC-{i:04}");
+                let (ev, _) = capture_local(
+                    db,
+                    "@notes",
+                    &json!({"session": "inc", "source": id(), "role": "user", "text": text}),
+                )?;
+                propose(
+                    db,
+                    &json!({
+                        "kind": "episode",
+                        "slot": format!("inc.{i}"),
+                        "text": text,
+                        "materialize": true,
+                        "refs": [{"id": ev, "start": 0, "end": text.chars().count(), "quote": text}],
+                    }),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let inc_ms = inc_start.elapsed().as_millis();
+    eprintln!(
+        "100 incremental publish+index timings: total={inc_ms}ms ({:.2}ms/mem)",
+        inc_ms as f64 / 100.0
+    );
+
     // Generous debug-mode bounds to avoid CI flake while catching O(N^2) regressions.
     assert!(
         recall_ms < 2000,
         "10k context recall too slow: {recall_ms}ms"
     );
     assert!(entity_ms < 500, "10k entity lookup too slow: {entity_ms}ms");
+}
+
+#[test]
+fn catalog_entities_and_entity_detail_support_observer_pagination_privacy_and_withdrawal() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Ledger::create(dir.path().join("book")).unwrap();
+    let browse_token = ledger.pair("observer", &["browse"]).unwrap();
+
+    let add = |slot: &str, text: &str, privacy: i64| -> (String, String) {
+        let (ev, mem) = ledger
+            .write(|db| {
+                let (ev, _) = capture_local(
+                    db,
+                    "@notes",
+                    &json!({"session": "obs", "source": id(), "role": "user", "text": text, "privacy": privacy}),
+                )?;
+                let mem = propose(
+                    db,
+                    &json!({
+                        "kind": "fact",
+                        "slot": slot,
+                        "text": text,
+                        "privacy": privacy,
+                        "refs": [{"id": ev, "start": 0, "end": text.chars().count(), "quote": text}],
+                    }),
+                )?;
+                Ok((ev, mem))
+            })
+            .unwrap();
+        owner(&ledger, "owner_decide", &json!({"id": mem, "accept": true})).unwrap();
+        (ev, mem)
+    };
+
+    let (ev_pub, m_pub) = add(
+        "museum.code",
+        "星桥展馆的门票编号是 AB-303，联系人 @curator。",
+        0,
+    );
+    let (_ev_priv, _m_priv) = add(
+        "priv.code",
+        "私密金库的密钥编号是 PRV-777，联系人 @secret_ops。",
+        1,
+    );
+
+    // 1. Observer dashboard("query") returns Normal-only entities with checkpoint and pagination.
+    let page1 = evernook_memory::dashboard(
+        &ledger,
+        "query",
+        &json!({"resource": "entities", "limit": 2}),
+        false,
+    )
+    .unwrap();
+    assert!(page1["checkpoint"].is_string());
+    assert_eq!(page1["total"], 3); // 星桥展馆, ab-303, @curator (Private entities hidden!)
+    assert_eq!(page1["items"].as_array().unwrap().len(), 2);
+    assert!(page1["next_cursor"].is_string());
+    assert!(!page1.to_string().contains("prv-777"));
+    assert!(!page1.to_string().contains("@secret_ops"));
+
+    let page2 = evernook_memory::dashboard(
+        &ledger,
+        "query",
+        &json!({"resource": "entities", "limit": 2, "cursor": page1["next_cursor"]}),
+        false,
+    )
+    .unwrap();
+    assert_eq!(page2["items"].as_array().unwrap().len(), 1);
+    assert!(page2["next_cursor"].is_null());
+
+    // 2. Search + kind filter find 星桥展馆 and entity_detail returns entity, memories, edges, timeline.
+    let filtered = rpc(
+        &ledger,
+        &browse_token,
+        "browse",
+        &json!({"resource": "entities", "search": "星桥展馆", "kind": "subject"}),
+    )
+    .unwrap();
+    assert_eq!(filtered["total"], 1);
+    let eid = filtered["items"][0]["id"].as_str().unwrap().to_owned();
+    let detail = evernook_memory::dashboard(
+        &ledger,
+        "query",
+        &json!({"resource": "entity_detail", "id": eid}),
+        false,
+    )
+    .unwrap();
+    assert!(detail["checkpoint"].is_string());
+    assert_eq!(detail["entity"]["canonical"], "星桥展馆");
+    assert_eq!(detail["memories"][0]["id"], m_pub);
+    assert_eq!(detail["memories"][0]["current"], true);
+    assert!(detail["edges"].as_array().unwrap().iter().any(|e| {
+        e["predicate"] == "门票编号" && e["dst_name"] == "ab-303" && e["current"] == true
+    }));
+    assert_eq!(detail["timeline"][0]["memory_id"], m_pub);
+
+    // 3. Withdrawing/hiding ev_pub removes the Normal entity from both list and detail.
+    ledger.hide(&ev_pub, false).unwrap();
+    let after =
+        evernook_memory::dashboard(&ledger, "query", &json!({"resource": "entities"}), false)
+            .unwrap();
+    assert_eq!(after["total"], 0);
+    let err = evernook_memory::dashboard(
+        &ledger,
+        "query",
+        &json!({"resource": "entity_detail", "id": eid}),
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(err.0, "item_unavailable");
 }

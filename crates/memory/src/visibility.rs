@@ -126,10 +126,13 @@ pub fn fact_at(
 }
 
 /// One authorized read transaction. All eligibility tests use the same instant.
+/// `fact_valid_at` defaults to `at` and may be overridden via `context.as_of`
+/// to resolve point-in-time fact versions without hiding facts recorded later.
 /// The cache never crosses transactions, callers or exclusions.
 pub(crate) struct Scope<'a> {
     pub db: &'a Connection,
     pub at: &'a str,
+    pub fact_valid_at: &'a str,
     pub ceiling: i64,
     pub exclude: Option<&'a str>,
     cache: RefCell<HashMap<(String, String), Option<Record>>>,
@@ -140,9 +143,20 @@ pub(crate) struct Scope<'a> {
 
 impl<'a> Scope<'a> {
     pub fn new(db: &'a Connection, at: &'a str, ceiling: i64, exclude: Option<&'a str>) -> Self {
+        Self::new_as_of(db, at, at, ceiling, exclude)
+    }
+
+    pub fn new_as_of(
+        db: &'a Connection,
+        at: &'a str,
+        fact_valid_at: &'a str,
+        ceiling: i64,
+        exclude: Option<&'a str>,
+    ) -> Self {
         Self {
             db,
             at,
+            fact_valid_at,
             ceiling,
             exclude,
             cache: RefCell::new(HashMap::new()),
@@ -225,17 +239,29 @@ impl<'a> Scope<'a> {
 
     fn resolve(&self, kind: &str, slot: &str) -> Result<Option<Record>> {
         let row = if kind == "fact" {
-            fact(self.db, slot, self.at, self.at, self.ceiling, false)?
+            fact(
+                self.db,
+                slot,
+                self.fact_valid_at,
+                self.at,
+                self.ceiling,
+                false,
+            )?
         } else {
             head(self.db, kind, slot)?
         };
         let Some(m) = row else {
             return Ok(None);
         };
+        let valid_cutoff = if kind == "fact" {
+            self.fact_valid_at
+        } else {
+            self.at
+        };
         if m.body.is_empty()
             || matches!(m.action.as_str(), "dispute" | "retract" | "close")
-            || m.valid.as_str() > self.at
-            || m.expires.as_deref().is_some_and(|end| end <= self.at)
+            || m.valid.as_str() > valid_cutoff
+            || m.expires.as_deref().is_some_and(|end| end <= valid_cutoff)
             || !self.visible(&m, false)?
         {
             return Ok(None);

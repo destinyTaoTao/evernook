@@ -46,6 +46,10 @@ fn overlapping(a: &str, b: &str) -> bool {
     !han_bigrams(a, false).is_disjoint(&han_bigrams(b, false))
 }
 
+pub(crate) fn is_cue(query: &str) -> bool {
+    Cue::detect(&normalize(query)).is_some()
+}
+
 impl<'a> Cue<'a> {
     fn detect(query: &'a str) -> Option<Self> {
         if query.is_ascii() || query.chars().count() > 64 {

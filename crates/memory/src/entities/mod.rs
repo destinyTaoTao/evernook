@@ -8,7 +8,7 @@ pub(crate) mod query;
 
 use crate::record::{Record, by_id};
 use evernook_storage::{Ledger, Result};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params, params_from_iter, types::ValueRef};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -17,6 +17,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub use query::{entity, entity_timeline};
 
 const MAX_ENTITY_PEERS: usize = 4;
+const BATCH_CHUNK: usize = 64;
+const HEX: &[u8; 16] = b"0123456789abcdef";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ExtractedEntity {
@@ -63,14 +65,23 @@ impl EntityExtractor for NoopEntityExtractor {
 /// Normal (`privacy = 0`) and Private (`privacy = 1`) partitions never share IDs.
 pub(crate) fn entity_id(privacy: i64, kind: &str, canonical: &str) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(privacy.to_string().as_bytes());
+    match privacy {
+        0 => hasher.update(b"0"),
+        1 => hasher.update(b"1"),
+        other => hasher.update(other.to_string().as_bytes()),
+    }
     hasher.update(b"\0");
     hasher.update(kind.as_bytes());
     hasher.update(b"\0");
     hasher.update(canonical.as_bytes());
     let digest = hasher.finalize();
-    let hex = format!("{digest:x}");
-    format!("ent:{}", &hex[..24])
+    let mut out = String::with_capacity(28);
+    out.push_str("ent:");
+    for &b in &digest[..12] {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 fn entity_link_weight(kind: &str) -> f64 {
@@ -89,6 +100,9 @@ fn normalize_text(raw: &str) -> String {
 }
 
 fn merge_extractions(mut base: Extraction, extra: Extraction) -> Extraction {
+    if extra.entities.is_empty() && extra.edges.is_empty() {
+        return base;
+    }
     let mut seen_ent: HashSet<(String, String, usize, usize)> = base
         .entities
         .iter()
@@ -138,12 +152,7 @@ fn merge_extractions(mut base: Extraction, extra: Extraction) -> Extraction {
     base
 }
 
-fn index_record(
-    db: &Connection,
-    row: &Record,
-    extractor: &dyn EntityExtractor,
-    mut recent_by_entity: Option<&mut HashMap<String, VecDeque<String>>>,
-) -> Result<()> {
+fn index_record(db: &Connection, row: &Record, extractor: &dyn EntityExtractor) -> Result<()> {
     // Secret (privacy >= 2) and non-active rows never enter the derived graph.
     if row.state != "active" || !(0..=1).contains(&row.privacy) {
         return Ok(());
@@ -162,20 +171,16 @@ fn index_record(
         .execute((&row.valid, target))?;
     }
 
-    // Link structural relationships (revisions, action_facts, dream_merges).
-    let mut insert_link = db.prepare_cached(
-        "INSERT OR IGNORE INTO memory_links(src,dst,relation,weight,origin)
-         VALUES (?1,?2,?3,?4,?5)",
-    )?;
+    // Link structural relationships only when the record kind can participate.
+    let mut structural: Vec<(String, &'static str, f64)> = Vec::new();
     if let Some(prior) = row.target.as_deref().or(row.base.as_deref())
         && prior != row.id
         && let Some(prior_row) = by_id(db, prior)?
         && prior_row.privacy == row.privacy
     {
-        insert_link.execute(params![&row.id, prior, "revises", 0.9f64, "structural"])?;
-        insert_link.execute(params![prior, &row.id, "revises", 0.9f64, "structural"])?;
+        structural.push((prior.to_owned(), "revises", 0.9));
     }
-    {
+    if matches!(row.kind.as_str(), "active" | "care" | "fact") {
         let mut dep_stmt = db.prepare_cached(
             "SELECT d.fact FROM action_facts d JOIN memories f ON f.id=d.fact
              WHERE d.item=?1 AND f.privacy=?2
@@ -183,53 +188,35 @@ fn index_record(
              SELECT d.item FROM action_facts d JOIN memories a ON a.id=d.item
              WHERE d.fact=?1 AND a.privacy=?2",
         )?;
-        let peers: Vec<String> = dep_stmt
-            .query_map(params![&row.id, row.privacy], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for peer in peers {
+        for peer in dep_stmt.query_map(params![&row.id, row.privacy], |r| r.get::<_, String>(0))? {
+            let peer = peer?;
             if peer != row.id {
-                insert_link.execute(params![
-                    &row.id,
-                    &peer,
-                    "depends_on",
-                    0.85f64,
-                    "structural"
-                ])?;
-                insert_link.execute(params![
-                    &peer,
-                    &row.id,
-                    "depends_on",
-                    0.85f64,
-                    "structural"
-                ])?;
+                structural.push((peer, "depends_on", 0.85));
             }
         }
     }
-    {
+    if row.kind == "insight" {
         let mut merge_stmt = db.prepare_cached(
             "SELECT m.parent FROM dream_merges m JOIN memories p ON p.id=m.parent
              WHERE m.derived=?1 AND p.privacy=?2",
         )?;
-        let parents: Vec<String> = merge_stmt
-            .query_map(params![&row.id, row.privacy], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for parent in parents {
+        for parent in
+            merge_stmt.query_map(params![&row.id, row.privacy], |r| r.get::<_, String>(0))?
+        {
+            let parent = parent?;
             if parent != row.id {
-                insert_link.execute(params![
-                    &row.id,
-                    &parent,
-                    "merged_from",
-                    0.8f64,
-                    "structural"
-                ])?;
-                insert_link.execute(params![
-                    &parent,
-                    &row.id,
-                    "merged_from",
-                    0.8f64,
-                    "structural"
-                ])?;
+                structural.push((parent, "merged_from", 0.8));
             }
+        }
+    }
+    if !structural.is_empty() {
+        let mut insert_link = db.prepare_cached(
+            "INSERT OR IGNORE INTO memory_links(src,dst,relation,weight,origin)
+             VALUES (?1,?2,?3,?4,?5)",
+        )?;
+        for (peer, relation, weight) in structural {
+            insert_link.execute(params![&row.id, &peer, relation, weight, "structural"])?;
+            insert_link.execute(params![&peer, &row.id, relation, weight, "structural"])?;
         }
     }
 
@@ -241,119 +228,127 @@ fn index_record(
     let det = extractor::extract_deterministic(&row.body);
     let extra = extractor.extract(&row.body, &row.kind, &row.slot)?;
     let extraction = merge_extractions(det, extra);
+    if extraction.entities.is_empty() && extraction.edges.is_empty() {
+        return Ok(());
+    }
 
     let mut insert_entity = db.prepare_cached(
         "INSERT OR IGNORE INTO entities(id,canonical,kind,privacy) VALUES (?1,?2,?3,?4)",
     )?;
-    let mut insert_alias = db.prepare_cached(
-        "INSERT OR IGNORE INTO entity_aliases(entity,alias,memory) VALUES (?1,?2,?3)",
-    )?;
     let mut insert_mention = db.prepare_cached(
         "INSERT OR IGNORE INTO entity_mentions(entity,memory,start,end) VALUES (?1,?2,?3,?4)",
     )?;
-    let mut insert_edge = db.prepare_cached(
-        "INSERT OR IGNORE INTO entity_edges(src,predicate,dst,memory,valid_from,invalid_at,known_at,privacy)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-    )?;
-    let mut peer_stmt = db.prepare_cached(
-        "SELECT m.id FROM (
-            SELECT DISTINCT memory FROM entity_mentions
-            WHERE entity=?1 AND memory<>?2 LIMIT 32
-         ) em JOIN memories m ON m.id=em.memory
-         WHERE m.state='active' AND m.privacy=?3
-         ORDER BY m.seq DESC LIMIT ?4",
-    )?;
 
-    let mut entity_ids: HashMap<(String, String), String> = HashMap::new();
-    let mut distinct_entities: Vec<(String, String)> = Vec::new();
-    let mut seen_ent_ids: HashSet<String> = HashSet::new();
+    let mut entity_ids: HashMap<(String, String), String> =
+        HashMap::with_capacity(extraction.entities.len());
+    let mut distinct_entities: Vec<(String, String)> =
+        Vec::with_capacity(extraction.entities.len());
+    let mut seen_ent_ids: HashSet<String> = HashSet::with_capacity(extraction.entities.len());
+    let mut has_aliases = false;
 
     for ent in &extraction.entities {
         let eid = entity_id(row.privacy, &ent.kind, &ent.canonical);
-        insert_entity.execute(params![&eid, &ent.canonical, &ent.kind, row.privacy])?;
-        insert_mention.execute(params![&eid, &row.id, ent.start as i64, ent.end as i64])?;
-        for alias in &ent.aliases {
-            if !alias.is_empty() {
-                insert_alias.execute(params![&eid, alias, &row.id])?;
-            }
-        }
-        entity_ids.insert((ent.canonical.clone(), ent.kind.clone()), eid.clone());
         if seen_ent_ids.insert(eid.clone()) {
-            distinct_entities.push((eid, ent.kind.clone()));
+            insert_entity.execute(params![&eid, &ent.canonical, &ent.kind, row.privacy])?;
+            distinct_entities.push((eid.clone(), ent.kind.clone()));
         }
+        insert_mention.execute(params![&eid, &row.id, ent.start as i64, ent.end as i64])?;
+        if !ent.aliases.is_empty() {
+            has_aliases = true;
+        }
+        entity_ids.insert((ent.canonical.clone(), ent.kind.clone()), eid);
     }
 
-    let known_at = row.decided.as_deref().unwrap_or(&row.known);
-    for edge in &extraction.edges {
-        let src_id = entity_ids
-            .entry((edge.src_canonical.clone(), edge.src_kind.clone()))
-            .or_insert_with(|| entity_id(row.privacy, &edge.src_kind, &edge.src_canonical))
-            .clone();
-        insert_entity.execute(params![
-            &src_id,
-            &edge.src_canonical,
-            &edge.src_kind,
-            row.privacy
-        ])?;
-        let dst_id = entity_ids
-            .entry((edge.dst_canonical.clone(), edge.dst_kind.clone()))
-            .or_insert_with(|| entity_id(row.privacy, &edge.dst_kind, &edge.dst_canonical))
-            .clone();
-        insert_entity.execute(params![
-            &dst_id,
-            &edge.dst_canonical,
-            &edge.dst_kind,
-            row.privacy
-        ])?;
-        if src_id == dst_id {
-            continue;
-        }
-        insert_edge.execute(params![
-            &src_id,
-            &edge.predicate,
-            &dst_id,
-            &row.id,
-            &row.valid,
-            &row.expires,
-            known_at,
-            row.privacy,
-        ])?;
-    }
-
-    for (eid, kind) in distinct_entities {
-        let weight = entity_link_weight(&kind);
-        let origin = format!("entity:{eid}");
-        if let Some(cache) = recent_by_entity.as_deref_mut() {
-            let ring = cache.entry(eid).or_default();
-            for peer in ring.iter() {
-                if peer != &row.id {
-                    insert_link.execute(params![
-                        &row.id,
-                        peer,
-                        "shared_entity",
-                        weight,
-                        &origin
-                    ])?;
-                    insert_link.execute(params![
-                        peer,
-                        &row.id,
-                        "shared_entity",
-                        weight,
-                        &origin
-                    ])?;
+    if has_aliases {
+        let mut insert_alias = db.prepare_cached(
+            "INSERT OR IGNORE INTO entity_aliases(entity,alias,memory) VALUES (?1,?2,?3)",
+        )?;
+        for ent in &extraction.entities {
+            if ent.aliases.is_empty() {
+                continue;
+            }
+            if let Some(eid) = entity_ids.get(&(ent.canonical.clone(), ent.kind.clone())) {
+                for alias in &ent.aliases {
+                    if !alias.is_empty() {
+                        insert_alias.execute(params![eid, alias, &row.id])?;
+                    }
                 }
             }
-            if ring.len() >= MAX_ENTITY_PEERS {
-                ring.pop_front();
+        }
+    }
+
+    if !extraction.edges.is_empty() {
+        let mut insert_edge = db.prepare_cached(
+            "INSERT OR IGNORE INTO entity_edges(src,predicate,dst,memory,valid_from,invalid_at,known_at,privacy)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        )?;
+        let known_at = row.decided.as_deref().unwrap_or(&row.known);
+        for edge in &extraction.edges {
+            let src_id = entity_ids
+                .entry((edge.src_canonical.clone(), edge.src_kind.clone()))
+                .or_insert_with(|| entity_id(row.privacy, &edge.src_kind, &edge.src_canonical))
+                .clone();
+            if seen_ent_ids.insert(src_id.clone()) {
+                insert_entity.execute(params![
+                    &src_id,
+                    &edge.src_canonical,
+                    &edge.src_kind,
+                    row.privacy
+                ])?;
             }
-            ring.push_back(row.id.clone());
-        } else {
+            let dst_id = entity_ids
+                .entry((edge.dst_canonical.clone(), edge.dst_kind.clone()))
+                .or_insert_with(|| entity_id(row.privacy, &edge.dst_kind, &edge.dst_canonical))
+                .clone();
+            if seen_ent_ids.insert(dst_id.clone()) {
+                insert_entity.execute(params![
+                    &dst_id,
+                    &edge.dst_canonical,
+                    &edge.dst_kind,
+                    row.privacy
+                ])?;
+            }
+            if src_id == dst_id {
+                continue;
+            }
+            insert_edge.execute(params![
+                &src_id,
+                &edge.predicate,
+                &dst_id,
+                &row.id,
+                &row.valid,
+                &row.expires,
+                known_at,
+                row.privacy,
+            ])?;
+        }
+    }
+
+    if !distinct_entities.is_empty() {
+        let mut peer_stmt = db.prepare_cached(
+            "SELECT m.id FROM (
+                SELECT DISTINCT memory FROM entity_mentions
+                WHERE entity=?1 AND memory<>?2 LIMIT 32
+             ) em JOIN memories m ON m.id=em.memory
+             WHERE m.state='active' AND m.privacy=?3
+             ORDER BY m.seq DESC LIMIT ?4",
+        )?;
+        let mut insert_link = db.prepare_cached(
+            "INSERT OR IGNORE INTO memory_links(src,dst,relation,weight,origin)
+             VALUES (?1,?2,?3,?4,?5)",
+        )?;
+        for (eid, kind) in distinct_entities {
+            let weight = entity_link_weight(&kind);
             let peers: Vec<String> = peer_stmt
                 .query_map(
                     params![&eid, &row.id, row.privacy, MAX_ENTITY_PEERS as i64],
                     |r| r.get(0),
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            if peers.is_empty() {
+                continue;
+            }
+            let origin = format!("entity:{eid}");
             for peer in peers {
                 insert_link.execute(params![&row.id, &peer, "shared_entity", weight, &origin])?;
                 insert_link.execute(params![&peer, &row.id, "shared_entity", weight, &origin])?;
@@ -377,33 +372,397 @@ pub(crate) fn index_memory_with(
     let Some(row) = by_id(db, memory_id)? else {
         return Ok(());
     };
-    index_record(db, &row, extractor, None)
+    index_record(db, &row, extractor)
+}
+
+struct RebuildRow {
+    id: String,
+    kind: String,
+    slot: String,
+    body: String,
+    action: String,
+    privacy: i64,
+    valid: String,
+    known: String,
+    decided: Option<String>,
+    expires: Option<String>,
+    target: Option<String>,
+}
+
+struct EntityPeerRing {
+    origin: String,
+    peers: VecDeque<String>,
+}
+
+fn multi_row_insert_sql(table: &str, cols: &str, row_tpl: &str, rows: usize) -> String {
+    let mut sql = String::with_capacity(64 + rows * (row_tpl.len() + 3));
+    sql.push_str("INSERT OR IGNORE INTO ");
+    sql.push_str(table);
+    sql.push('(');
+    sql.push_str(cols);
+    sql.push_str(") VALUES ");
+    for r in 0..rows {
+        if r > 0 {
+            sql.push(',');
+        }
+        sql.push('(');
+        sql.push_str(row_tpl);
+        sql.push(')');
+    }
+    sql
+}
+
+fn flush_mentions(
+    db: &Connection,
+    batch_sql: &str,
+    buf: &mut Vec<(String, String, i64, i64)>,
+) -> Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let mut idx = 0;
+    if buf.len() >= BATCH_CHUNK {
+        let mut batch_stmt = db.prepare_cached(batch_sql)?;
+        let mut flat: Vec<ValueRef<'_>> = Vec::with_capacity(BATCH_CHUNK * 4);
+        while idx + BATCH_CHUNK <= buf.len() {
+            flat.clear();
+            for (eid, mid, start, end) in &buf[idx..idx + BATCH_CHUNK] {
+                flat.push(ValueRef::Text(eid.as_bytes()));
+                flat.push(ValueRef::Text(mid.as_bytes()));
+                flat.push(ValueRef::Integer(*start));
+                flat.push(ValueRef::Integer(*end));
+            }
+            batch_stmt.execute(params_from_iter(flat.iter().copied()))?;
+            idx += BATCH_CHUNK;
+        }
+    }
+    if idx < buf.len() {
+        let mut single = db.prepare_cached(
+            "INSERT OR IGNORE INTO entity_mentions(entity,memory,start,end) VALUES (?1,?2,?3,?4)",
+        )?;
+        for (eid, mid, start, end) in &buf[idx..] {
+            single.execute(params![eid, mid, start, end])?;
+        }
+    }
+    buf.clear();
+    Ok(())
+}
+
+fn flush_links(
+    db: &Connection,
+    batch_sql: &str,
+    buf: &mut Vec<(String, String, f64, String)>,
+) -> Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let mut idx = 0;
+    if buf.len() >= BATCH_CHUNK {
+        let mut batch_stmt = db.prepare_cached(batch_sql)?;
+        let mut flat: Vec<ValueRef<'_>> = Vec::with_capacity(BATCH_CHUNK * 4);
+        while idx + BATCH_CHUNK <= buf.len() {
+            flat.clear();
+            for (src, dst, weight, origin) in &buf[idx..idx + BATCH_CHUNK] {
+                flat.push(ValueRef::Text(src.as_bytes()));
+                flat.push(ValueRef::Text(dst.as_bytes()));
+                flat.push(ValueRef::Real(*weight));
+                flat.push(ValueRef::Text(origin.as_bytes()));
+            }
+            batch_stmt.execute(params_from_iter(flat.iter().copied()))?;
+            idx += BATCH_CHUNK;
+        }
+    }
+    if idx < buf.len() {
+        let mut single = db.prepare_cached(
+            "INSERT OR IGNORE INTO memory_links(src,dst,relation,weight,origin)
+             VALUES (?1,?2,'shared_entity',?3,?4)",
+        )?;
+        for (src, dst, weight, origin) in &buf[idx..] {
+            single.execute(params![src, dst, weight, origin])?;
+        }
+    }
+    buf.clear();
+    Ok(())
 }
 
 /// Deterministically clear and rebuild all entity/association tables from
-/// authoritative `memories` rows (`privacy IN (0, 1)`).
+/// authoritative `memories` rows (`privacy IN (0, 1)`) in a single write
+/// transaction with batched SQL statements and cached entity IDs.
 pub(crate) fn rebuild_graph_in(db: &Connection, extractor: &dyn EntityExtractor) -> Result<Value> {
     db.execute_batch(
         "DELETE FROM memory_links;
          DELETE FROM entity_edges;
          DELETE FROM entity_mentions;
          DELETE FROM entity_aliases;
-         DELETE FROM entities;",
+         DELETE FROM entities;
+
+         INSERT OR IGNORE INTO memory_links(src,dst,relation,weight,origin)
+         SELECT m.id, prior.id, 'revises', 0.9, 'structural'
+         FROM memories m
+         JOIN memories prior ON prior.id = coalesce(m.target, m.base)
+         WHERE m.state='active' AND m.privacy IN (0, 1)
+           AND prior.id <> m.id AND prior.privacy = m.privacy;
+
+         INSERT OR IGNORE INTO memory_links(src,dst,relation,weight,origin)
+         SELECT prior.id, m.id, 'revises', 0.9, 'structural'
+         FROM memories m
+         JOIN memories prior ON prior.id = coalesce(m.target, m.base)
+         WHERE m.state='active' AND m.privacy IN (0, 1)
+           AND prior.id <> m.id AND prior.privacy = m.privacy;
+
+         INSERT OR IGNORE INTO memory_links(src,dst,relation,weight,origin)
+         SELECT d.item, d.fact, 'depends_on', 0.85, 'structural'
+         FROM action_facts d
+         JOIN memories a ON a.id = d.item
+         JOIN memories f ON f.id = d.fact
+         WHERE a.state='active' AND f.state='active'
+           AND a.privacy IN (0, 1) AND f.privacy = a.privacy AND d.item <> d.fact;
+
+         INSERT OR IGNORE INTO memory_links(src,dst,relation,weight,origin)
+         SELECT d.fact, d.item, 'depends_on', 0.85, 'structural'
+         FROM action_facts d
+         JOIN memories a ON a.id = d.item
+         JOIN memories f ON f.id = d.fact
+         WHERE a.state='active' AND f.state='active'
+           AND a.privacy IN (0, 1) AND f.privacy = a.privacy AND d.item <> d.fact;
+
+         INSERT OR IGNORE INTO memory_links(src,dst,relation,weight,origin)
+         SELECT dm.derived, dm.parent, 'merged_from', 0.8, 'structural'
+         FROM dream_merges dm
+         JOIN memories d ON d.id = dm.derived
+         JOIN memories p ON p.id = dm.parent
+         WHERE d.state='active' AND d.privacy IN (0, 1)
+           AND p.privacy = d.privacy AND dm.derived <> dm.parent;
+
+         INSERT OR IGNORE INTO memory_links(src,dst,relation,weight,origin)
+         SELECT dm.parent, dm.derived, 'merged_from', 0.8, 'structural'
+         FROM dream_merges dm
+         JOIN memories d ON d.id = dm.derived
+         JOIN memories p ON p.id = dm.parent
+         WHERE d.state='active' AND d.privacy IN (0, 1)
+           AND p.privacy = d.privacy AND dm.derived <> dm.parent;",
     )?;
 
-    let records: Vec<Record> = {
-        let mut stmt = db.prepare(
-            "SELECT m.*,t.topic FROM memories m JOIN memory_topics t ON t.memory=m.id
-             WHERE m.state='active' AND m.privacy IN (0, 1)
-             ORDER BY m.seq ASC",
+    let records: Vec<RebuildRow> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT id,kind,slot,body,action,privacy,valid,known,decided,expires,target
+             FROM memories
+             WHERE state='active' AND privacy IN (0, 1)
+             ORDER BY seq ASC",
         )?;
-        stmt.query_map([], Record::from_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?
+        stmt.query_map([], |r| {
+            Ok(RebuildRow {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                slot: r.get(2)?,
+                body: r.get(3)?,
+                action: r.get(4)?,
+                privacy: r.get(5)?,
+                valid: r.get(6)?,
+                known: r.get(7)?,
+                decided: r.get(8)?,
+                expires: r.get(9)?,
+                target: r.get(10)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
     };
 
-    let mut recent_by_entity: HashMap<String, VecDeque<String>> = HashMap::new();
-    for row in &records {
-        index_record(db, row, extractor, Some(&mut recent_by_entity))?;
+    let mention_batch_sql = multi_row_insert_sql(
+        "entity_mentions",
+        "entity,memory,start,end",
+        "?,?,?,?",
+        BATCH_CHUNK,
+    );
+    let link_batch_sql = multi_row_insert_sql(
+        "memory_links",
+        "src,dst,relation,weight,origin",
+        "?,?,'shared_entity',?,?",
+        BATCH_CHUNK,
+    );
+
+    let mut entity_id_cache: HashMap<(i64, String, String), String> = HashMap::new();
+    let mut recent_by_entity: HashMap<String, EntityPeerRing> = HashMap::new();
+    let mut pending_mentions: Vec<(String, String, i64, i64)> = Vec::with_capacity(BATCH_CHUNK * 2);
+    let mut pending_links: Vec<(String, String, f64, String)> = Vec::with_capacity(BATCH_CHUNK * 4);
+    let mut pending_invalidations: Vec<(String, String)> = Vec::new();
+    let mut distinct_entities: Vec<(String, String)> = Vec::new();
+    let mut seen_ent_ids: HashSet<String> = HashSet::new();
+
+    {
+        let mut insert_entity = db.prepare_cached(
+            "INSERT OR IGNORE INTO entities(id,canonical,kind,privacy) VALUES (?1,?2,?3,?4)",
+        )?;
+        let mut insert_alias = db.prepare_cached(
+            "INSERT OR IGNORE INTO entity_aliases(entity,alias,memory) VALUES (?1,?2,?3)",
+        )?;
+        let mut insert_edge = db.prepare_cached(
+            "INSERT OR IGNORE INTO entity_edges(src,predicate,dst,memory,valid_from,invalid_at,known_at,privacy)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        )?;
+
+        for row in &records {
+            if row.kind == "fact"
+                && matches!(row.action.as_str(), "change" | "retract" | "correct")
+                && let Some(target) = &row.target
+            {
+                pending_invalidations.push((row.valid.clone(), target.clone()));
+            }
+            if row.body.is_empty() || matches!(row.action.as_str(), "retract" | "dispute" | "close")
+            {
+                continue;
+            }
+            let det = extractor::extract_deterministic(&row.body);
+            let extra = extractor.extract(&row.body, &row.kind, &row.slot)?;
+            let extraction = merge_extractions(det, extra);
+            if extraction.entities.is_empty() && extraction.edges.is_empty() {
+                continue;
+            }
+
+            distinct_entities.clear();
+            seen_ent_ids.clear();
+
+            for ent in &extraction.entities {
+                let cache_key = (row.privacy, ent.kind.clone(), ent.canonical.clone());
+                let eid = match entity_id_cache.get(&cache_key) {
+                    Some(existing) => existing.clone(),
+                    None => {
+                        let computed = entity_id(row.privacy, &ent.kind, &ent.canonical);
+                        insert_entity.execute(params![
+                            &computed,
+                            &ent.canonical,
+                            &ent.kind,
+                            row.privacy
+                        ])?;
+                        entity_id_cache.insert(cache_key, computed.clone());
+                        computed
+                    }
+                };
+                pending_mentions.push((
+                    eid.clone(),
+                    row.id.clone(),
+                    ent.start as i64,
+                    ent.end as i64,
+                ));
+                for alias in &ent.aliases {
+                    if !alias.is_empty() {
+                        insert_alias.execute(params![&eid, alias, &row.id])?;
+                    }
+                }
+                if seen_ent_ids.insert(eid.clone()) {
+                    distinct_entities.push((eid, ent.kind.clone()));
+                }
+            }
+
+            if !extraction.edges.is_empty() {
+                let known_at = row.decided.as_deref().unwrap_or(&row.known);
+                for edge in &extraction.edges {
+                    let src_key = (
+                        row.privacy,
+                        edge.src_kind.clone(),
+                        edge.src_canonical.clone(),
+                    );
+                    let src_id = match entity_id_cache.get(&src_key) {
+                        Some(existing) => existing.clone(),
+                        None => {
+                            let computed =
+                                entity_id(row.privacy, &edge.src_kind, &edge.src_canonical);
+                            insert_entity.execute(params![
+                                &computed,
+                                &edge.src_canonical,
+                                &edge.src_kind,
+                                row.privacy
+                            ])?;
+                            entity_id_cache.insert(src_key, computed.clone());
+                            computed
+                        }
+                    };
+                    let dst_key = (
+                        row.privacy,
+                        edge.dst_kind.clone(),
+                        edge.dst_canonical.clone(),
+                    );
+                    let dst_id = match entity_id_cache.get(&dst_key) {
+                        Some(existing) => existing.clone(),
+                        None => {
+                            let computed =
+                                entity_id(row.privacy, &edge.dst_kind, &edge.dst_canonical);
+                            insert_entity.execute(params![
+                                &computed,
+                                &edge.dst_canonical,
+                                &edge.dst_kind,
+                                row.privacy
+                            ])?;
+                            entity_id_cache.insert(dst_key, computed.clone());
+                            computed
+                        }
+                    };
+                    if src_id == dst_id {
+                        continue;
+                    }
+                    insert_edge.execute(params![
+                        &src_id,
+                        &edge.predicate,
+                        &dst_id,
+                        &row.id,
+                        &row.valid,
+                        &row.expires,
+                        known_at,
+                        row.privacy,
+                    ])?;
+                }
+            }
+
+            for (eid, kind) in &distinct_entities {
+                let weight = entity_link_weight(kind);
+                let ring = recent_by_entity
+                    .entry(eid.clone())
+                    .or_insert_with(|| EntityPeerRing {
+                        origin: format!("entity:{eid}"),
+                        peers: VecDeque::with_capacity(MAX_ENTITY_PEERS),
+                    });
+                for peer in &ring.peers {
+                    if peer != &row.id {
+                        pending_links.push((
+                            row.id.clone(),
+                            peer.clone(),
+                            weight,
+                            ring.origin.clone(),
+                        ));
+                        pending_links.push((
+                            peer.clone(),
+                            row.id.clone(),
+                            weight,
+                            ring.origin.clone(),
+                        ));
+                    }
+                }
+                if ring.peers.len() >= MAX_ENTITY_PEERS {
+                    ring.peers.pop_front();
+                }
+                ring.peers.push_back(row.id.clone());
+            }
+
+            if pending_mentions.len() >= BATCH_CHUNK * 4 {
+                flush_mentions(db, &mention_batch_sql, &mut pending_mentions)?;
+            }
+            if pending_links.len() >= BATCH_CHUNK * 4 {
+                flush_links(db, &link_batch_sql, &mut pending_links)?;
+            }
+        }
+    }
+
+    flush_mentions(db, &mention_batch_sql, &mut pending_mentions)?;
+    flush_links(db, &link_batch_sql, &mut pending_links)?;
+
+    if !pending_invalidations.is_empty() {
+        let mut invalidate_edge = db.prepare_cached(
+            "UPDATE entity_edges SET invalid_at=?1
+             WHERE memory=?2 AND (invalid_at IS NULL OR invalid_at>?1)",
+        )?;
+        for (valid, target) in pending_invalidations {
+            invalidate_edge.execute(params![valid, target])?;
+        }
     }
 
     let (entities, mentions, edges, links): (i64, i64, i64, i64) = db.query_row(

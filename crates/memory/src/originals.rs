@@ -26,6 +26,10 @@ use std::collections::{HashMap, HashSet};
 pub(crate) mod history;
 mod situated;
 
+pub(crate) fn is_situated_cue(query: &str) -> bool {
+    situated::is_cue(query)
+}
+
 struct Source {
     id: String,
     role: String,

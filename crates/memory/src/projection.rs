@@ -32,21 +32,45 @@ const INCLUDE:&str="(?3 IS NULL OR (m.approval IS NOT ?3 AND NOT EXISTS (
     UNION ALL SELECT 1 FROM action_facts d JOIN memory_basis b ON b.memory=d.fact WHERE d.item=m.id AND b.evidence=?3
     UNION ALL SELECT 1 FROM action_facts d JOIN memories f ON f.id=d.fact WHERE d.item=m.id AND f.approval=?3)))";
 
-fn build_projection() -> String {
+fn build_projection_with(fact_valid_param: &str) -> String {
+    let effective = format!(
+        "WITH candidates AS (
+        SELECT f.id,f.slot,f.action,f.valid,f.decided,f.seq,f.target FROM memories f
+        WHERE f.kind='fact' AND f.state='active' AND f.decided<=?2 AND f.seq>coalesce((
+          SELECT max(cutoff) FROM fact_blocks WHERE slot=f.slot AND valid<={fact_valid_param} AND known<=?2),0)),
+      ranked AS (
+        SELECT id,row_number() OVER (PARTITION BY slot ORDER BY valid DESC,decided DESC,seq DESC) AS rank
+        FROM candidates WHERE valid<={fact_valid_param} AND id NOT IN (
+          SELECT target FROM candidates WHERE action='correct' AND target IS NOT NULL)),
+      effective AS (SELECT id FROM ranked WHERE rank=1)"
+    );
     // Select across all privacy levels before filtering. A later private or
     // hidden version can displace a public version without exposing its ID.
-    let version=format!("CASE WHEN m.state='archived' THEN 'historical' WHEN m.state!='active' THEN m.state
+    let version = if fact_valid_param == "?2" {
+        format!(
+            "CASE WHEN m.state='archived' THEN 'historical' WHEN m.state!='active' THEN m.state
         WHEN m.body='' OR m.action IN ('close','retract','dispute') OR m.valid>?2 OR m.expires<=?2 THEN 'historical'
         WHEN m.kind='fact' THEN CASE WHEN m.id IN (SELECT id FROM effective) THEN 'current' ELSE 'historical' END
-        WHEN NOT ({LATEST}) OR (m.kind='user' AND EXISTS ({CONFLICT})) THEN 'historical' ELSE 'current' END");
+        WHEN NOT ({LATEST}) OR (m.kind='user' AND EXISTS ({CONFLICT})) THEN 'historical' ELSE 'current' END"
+        )
+    } else {
+        format!(
+            "CASE WHEN m.state='archived' THEN 'historical' WHEN m.state!='active' THEN m.state
+        WHEN m.body='' OR m.action IN ('close','retract','dispute') THEN 'historical'
+        WHEN m.kind='fact' THEN CASE WHEN m.valid>{fact_valid_param} OR m.expires<={fact_valid_param} THEN 'historical'
+            WHEN m.id IN (SELECT id FROM effective) THEN 'current' ELSE 'historical' END
+        WHEN m.valid>?2 OR m.expires<=?2 OR NOT ({LATEST}) OR (m.kind='user' AND EXISTS ({CONFLICT})) THEN 'historical' ELSE 'current' END"
+        )
+    };
     let allowed = format!("({SOURCE_VISIBLE}) AND {ACTION_VISIBLE} AND {INCLUDE}");
     let live = format!("({version})='current' AND {allowed}");
     // Group only sources capable of retiring a visible summary. The scalar
     // callback receives every controlling span together and never issues SQL.
-    format!("{EFFECTIVE},
+    format!(
+        "{effective},
       usable AS (
         SELECT m.id FROM memories m JOIN effective f ON f.id=m.id
-        WHERE m.action NOT IN ('retract','dispute') AND (m.expires IS NULL OR m.expires>?2)
+        WHERE m.action NOT IN ('retract','dispute') AND (m.expires IS NULL OR m.expires>{fact_valid_param})
         AND ({SOURCE_VISIBLE})),
       restricted AS (
         SELECT DISTINCT r.evidence FROM memories m CROSS JOIN refs r ON r.memory=m.id
@@ -86,7 +110,17 @@ fn build_projection() -> String {
             AND m.id IN (SELECT memory FROM unsupported) THEN 'historical' ELSE ({version}) END AS status
         FROM memories m JOIN memory_topics t ON t.memory=m.id WHERE {allowed}),
       visible AS NOT MATERIALIZED (
-        SELECT * FROM classified WHERE state='active' AND status='current') ",prior_join())
+        SELECT * FROM classified WHERE state='active' AND status='current') ",
+        prior_join()
+    )
+}
+
+fn build_projection() -> String {
+    build_projection_with("?2")
+}
+
+fn build_projection_as_of() -> String {
+    build_projection_with("?4")
 }
 
 fn build_non_summary_projection() -> String {
@@ -149,12 +183,7 @@ pub(crate) fn user_projection() -> &'static str {
     &SQL
 }
 
-/// SQL prefix for trusted local queries. After binding the privacy ceiling
-/// (?1), UTC instant (?2) and optional excluded evidence (?3), append a SELECT
-/// over "visible" for eligible current rows or "classified" for history.
-/// Call before opening cursors because this installs SQLite scalar functions.
-pub fn projection(db: &Connection) -> Result<&'static str> {
-    static SQL: LazyLock<String> = LazyLock::new(build_projection);
+fn register_projection_functions(db: &Connection) -> Result<()> {
     let flags = FunctionFlags::SQLITE_UTF8
         | FunctionFlags::SQLITE_DETERMINISTIC
         | FunctionFlags::SQLITE_DIRECTONLY;
@@ -176,6 +205,24 @@ pub fn projection(db: &Connection) -> Result<&'static str> {
             span,
         ))
     })?;
+    Ok(())
+}
+
+/// SQL prefix for trusted local queries. After binding the privacy ceiling
+/// (?1), UTC instant (?2) and optional excluded evidence (?3), append a SELECT
+/// over "visible" for eligible current rows or "classified" for history.
+/// Call before opening cursors because this installs SQLite scalar functions.
+pub fn projection(db: &Connection) -> Result<&'static str> {
+    static SQL: LazyLock<String> = LazyLock::new(build_projection);
+    register_projection_functions(db)?;
+    Ok(&SQL)
+}
+
+/// Bi-temporal projection prefix where fact validity is resolved at `?4`
+/// (`scope.fact_valid_at`) while knowledge cutoff and non-fact visibility use `?2` (`scope.at`).
+pub(crate) fn projection_as_of(db: &Connection) -> Result<&'static str> {
+    static SQL: LazyLock<String> = LazyLock::new(build_projection_as_of);
+    register_projection_functions(db)?;
     Ok(&SQL)
 }
 
@@ -295,10 +342,11 @@ pub(crate) static TOPIC_INDEX_COMPUTES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 /// Compute the cache snapshot key for query-independent projections when
-/// `exclude_evidence` is empty. Bypasses caching if `scope.at` predates the
-/// newest recorded memory or evidence (e.g. historical queries or clock rollback).
+/// `exclude_evidence` is empty and no point-in-time `as_of` override is active.
+/// Bypasses caching if `scope.at` predates the newest recorded memory or
+/// evidence (e.g. historical queries or clock rollback).
 pub(crate) fn compute_snapshot_key(scope: &Scope<'_>) -> Result<Option<SnapshotKey>> {
-    if scope.exclude.is_some() {
+    if scope.exclude.is_some() || scope.fact_valid_at != scope.at {
         return Ok(None);
     }
     let mut stmt = scope.db.prepare_cached(
