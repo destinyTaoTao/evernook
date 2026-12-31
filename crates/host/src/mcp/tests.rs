@@ -41,7 +41,14 @@ fn stdio_lists_only_read_tools_without_querying_the_ledger() {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["recall", "memory_map", "read_topic", "read_fact"]
+        [
+            "recall",
+            "memory_map",
+            "read_topic",
+            "read_fact",
+            "read_items",
+            "entity"
+        ]
     );
     assert!(
         tools

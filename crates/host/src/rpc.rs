@@ -4,7 +4,7 @@ use std::{
     borrow::Borrow,
     collections::{HashMap, VecDeque},
     io::{self, BufRead, BufReader, Read, Write},
-    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -33,6 +33,9 @@ const INITIAL_HEAD_TIMEOUT: Duration = Duration::from_secs(2);
 const INITIAL_EVICT_GRACE: Duration = Duration::from_millis(250);
 const KEEP_ALIVE_IDLE: Duration = Duration::from_secs(15);
 const STOP_POLL: Duration = Duration::from_millis(100);
+const GRACEFUL_CLOSE_IDLE: Duration = Duration::from_millis(50);
+const GRACEFUL_CLOSE_TOTAL: Duration = Duration::from_millis(250);
+const GRACEFUL_CLOSE_MAX_BYTES: usize = 4 * 1024 * 1024;
 const KEY_CACHE_MAX: usize = 256;
 const AUTH: &str = "peer_authentication_failed";
 const UNAVAILABLE: &str = "service_unavailable";
@@ -877,8 +880,32 @@ fn serve_connection(
             break;
         };
         // Commit may precede a disconnect. The caller can replay by source.
-        if write_http_response(reader.stream(), &response).is_err() || !response.keep_alive {
+        let wrote = write_http_response(reader.stream(), &response);
+        if wrote.is_err() || !response.keep_alive {
+            if wrote.is_ok() {
+                graceful_close(reader.stream(), stop);
+            }
             break;
+        }
+    }
+}
+
+/// Half-close the write side and drain unread request bytes (bounded in time
+/// and size) per RFC 9112 §9.6 so early error responses such as `413 Payload Too Large`
+/// are delivered cleanly instead of being discarded by a Windows TCP RST.
+fn graceful_close(mut stream: &TcpStream, stop: &AtomicBool) {
+    let _ = stream.shutdown(Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(GRACEFUL_CLOSE_IDLE));
+    let deadline = Instant::now() + GRACEFUL_CLOSE_TOTAL;
+    let mut drained = 0usize;
+    let mut buf = [0u8; 8192];
+    while drained < GRACEFUL_CLOSE_MAX_BYTES
+        && !stop.load(Ordering::Acquire)
+        && Instant::now() < deadline
+    {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => drained += n,
         }
     }
 }

@@ -98,6 +98,10 @@ impl Backend for DirectBackend<'_> {
         (self.dispatch)(self.token, op, args)
     }
 
+    fn can_read(&self) -> bool {
+        self.principal.scopes.contains("recall")
+    }
+
     fn can_write(&self) -> bool {
         self.principal.scopes.contains("capture")
     }
@@ -249,6 +253,14 @@ pub(crate) fn handle(
         }
         Err(err) => return error_response(err, keep_alive),
     };
+    if !principal.scopes.contains("recall") && !principal.scopes.contains("capture") {
+        return HttpResponse::error(
+            "403 Forbidden",
+            "permission_denied",
+            "MCP endpoint requires recall or capture scope",
+            keep_alive,
+        );
+    }
     let digest = token_hash(token);
     let session_hdr = header_value(headers, "Mcp-Session-Id").map(str::trim);
 
