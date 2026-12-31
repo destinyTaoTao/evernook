@@ -25,6 +25,30 @@ async function owner(mode = "off", view = null, onReady = null) {
     assert.ok(nodes.has(id), "missing html element " + id);
     return nodes.get(id);
   };
+  // Model controls are created at startup. Keep strict ID checks for their cloned fields too.
+  function createElement(originalId = "") {
+    return Object.defineProperty(element(), "id", {
+      get:() => originalId,
+      set(id) {
+        assert.ok(!nodes.has(id), "duplicate html element " + id);
+        originalId = id;
+        nodes.set(id, this);
+      }
+    });
+  }
+  for (const [id, fields] of nodes) {
+    if (!/^route-\w+-fields$/.test(id)) continue;
+    fields.cloneNode = () => {
+      const prefix = id.slice(0, -"fields".length);
+      const ids = [...nodes.keys()].filter(key => key.startsWith(prefix) && key !== id && key !== prefix + "mode");
+      const local = createElement(id);
+      local.querySelectorAll = selector => {
+        assert.equal(selector, "[id]");
+        return ids.map(createElement);
+      };
+      return local;
+    };
+  }
   const sections = ["write", "agents", "models", "review", "device"].map(el);
   sections.forEach(page => { page.hidden = page.id !== "write"; });
   el("compose").elements = {privacy:Object.assign([], {value:"normal"})};
@@ -32,7 +56,7 @@ async function owner(mode = "off", view = null, onReady = null) {
   el("review-state").value = "pending";
   const document = {
     body:element(), documentElement:element(), getElementById:el,
-    createElement:element, createTextNode:String, createDocumentFragment:element,
+    createElement:() => createElement(), createTextNode:String, createDocumentFragment:element,
     querySelectorAll:selector => selector === "main section" ? sections : [],
     addEventListener(){}
   };

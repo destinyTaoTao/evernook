@@ -645,6 +645,134 @@ test("model UI supports protocol picker, timeout, local private fallback, per-ta
   assert.equal(calls.at(-1).routes.dream.protocol, "gemini");
 });
 
+async function modelEditor(config) {
+  const calls = [];
+  const {el, run} = await desktop(action => {
+    if (action.op !== "model_status") calls.push(action);
+    if (action.op === "configure") {
+      const {op, consent, ...rest} = action;
+      config = rest;
+    }
+    return {config, jobs:{}, recent:[], running:false};
+  });
+  await run("models.refresh()");
+  const form = el("model-form");
+  function edit(id, value) {
+    const target = el(id);
+    if (typeof value === "boolean") target.checked = value;
+    else target.value = value;
+    form.oninput({target});
+  }
+  return {el, calls, edit, save:() => form.onsubmit(submit)};
+}
+
+test("model editor round-trips advanced settings and per-task private routes without replaying secrets", async () => {
+  const remote = {mode:"remote", base_url:"https://example.invalid/v1", model:"chat", key_env:"TEST_KEY"};
+  const local = {base_url:"http://127.0.0.1:11434", model:"small", key_env:"", protocol:"ollama"};
+  const config = {
+    ...remote, protocol:"openai", micro:true, dream:true, at:"20:00", prompt_profile:"compact", reflect:true,
+    timeout:42, query_timeout:0.5, json_mode:false, json_schema:true, thinking:false, max_tokens:600,
+    temperature:0, retries:0,
+    local:{...local, keep_alive:0, num_ctx:4096, prompt_profile:"standard", reflect:false},
+    routes:{
+      micro:{...remote, protocol:"gemini", prompt_profile:"standard", local:{...local, prompt_profile:"compact"}},
+      dream:{...remote, protocol:"anthropic", prompt_profile:"compact", reflect:false,
+        local:{...local, prompt_profile:"compact", reflect:true, keep_alive:"3m", timeout:20}},
+      embedding:{...remote, model:"embed", query_timeout:1, local:{...local, model:"vectors", num_ctx:512}},
+      rerank:{...remote, model:"rank", local:{base_url:"http://[::1]:8080", model:"rank-local", key_env:"", retries:2}}
+    }
+  };
+  const status = structuredClone(config);
+  status.api_key = status.routes.dream.local.token = "synthetic-placeholder";
+  const {el, calls, edit, save} = await modelEditor(status);
+  assert.equal(el("model-prompt-profile").value, "compact");
+  assert.equal(el("model-reflect").checked, true);
+  assert.equal(el("route-dream-local-reflect").checked, true);
+  assert.equal(el("route-micro-local-prompt-profile").value, "compact");
+  assert.equal(el("route-embedding-local-name").value, "vectors");
+  assert.equal(el("route-rerank-local-enabled").checked, true);
+  edit("model-at", "21:30");
+  assert.equal(el("model-save").disabled, true);
+  edit("model-consent", true);
+  await save();
+  const routes = Object.fromEntries(Object.entries(config.routes).map(([task, route]) =>
+    [task, {...route, consent:true}]));
+  assert.deepEqual(calls, [{...config, op:"configure", consent:true, at:"21:30", routes}]);
+});
+
+test("model editor drops incompatible protocol options and clears disabled routes and consent", async () => {
+  const {el, calls, edit, save} = await modelEditor({
+    mode:"local", base_url:"http://127.0.0.1:11434", model:"chat", key_env:"", protocol:"ollama",
+    micro:true, dream:true, at:"20:00", keep_alive:"1h", num_ctx:4096, thinking:true, retries:0,
+    routes:{dream:{mode:"remote", base_url:"https://example.invalid", model:"dream", key_env:""}}
+  });
+  edit("model-protocol", "anthropic");
+  edit("model-prompt-profile", "compact");
+  edit("model-consent", true);
+  edit("route-dream-reflect", true);
+  assert.equal(el("model-consent").checked, false);
+  edit("route-dream-local-enabled", true);
+  assert.equal(el("route-dream-local-fields").hidden, false);
+  edit("route-dream-local-url", "https://example.invalid");
+  edit("route-dream-local-name", "private");
+  edit("route-dream-local-prompt-profile", "compact");
+  edit("route-dream-local-reflect", true);
+  edit("model-consent", true);
+  await save();
+  assert.equal(calls.length, 0);
+  edit("route-dream-local-url", "http://127.0.0.1:8080");
+  edit("model-consent", true);
+  await save();
+  assert.deepEqual(calls[0], {
+    op:"configure", mode:"local", base_url:"http://127.0.0.1:11434", model:"chat", key_env:"",
+    protocol:"anthropic", micro:true, dream:true, at:"20:00", retries:0, prompt_profile:"compact", consent:false,
+    routes:{dream:{mode:"remote", base_url:"https://example.invalid", model:"dream", key_env:"", reflect:true,
+      consent:true, local:{base_url:"http://127.0.0.1:8080", model:"private", key_env:"", prompt_profile:"compact", reflect:true}}}
+  });
+  edit("route-dream-local-enabled", false);
+  edit("route-dream-reflect", false);
+  edit("model-protocol", "openai");
+  edit("model-consent", true);
+  await save();
+  assert.equal(calls[1].protocol, "openai");
+  assert.equal(calls[1].routes.dream.local, undefined);
+  assert.equal(calls[1].routes.dream.reflect, false);
+  edit("model-dream", false);
+  await save();
+  assert.equal(calls[2].routes, undefined);
+  edit("model-mode", "off");
+  await save();
+  assert.deepEqual(calls[3], {op:"configure", mode:"off", base_url:"", model:"", key_env:"",
+    micro:false, dream:false, at:"20:00", consent:false});
+});
+
+test("private route probes stay local and route-only saves reject credentials even on the unused primary", async () => {
+  const {el, calls, edit, save} = await modelEditor({
+    mode:"local", base_url:"", model:"", key_env:"", micro:false, dream:false, at:"20:00",
+    routes:{embedding:{mode:"remote", base_url:"https://example.invalid", model:"embed", key_env:"REMOTE_ENV",
+      local:{base_url:"http://127.0.0.1:11434", model:"private", protocol:"ollama", key_env:"LOCAL_ENV",
+        num_ctx:4096, keep_alive:"3m", query_timeout:2, timeout:35}}}
+  });
+  assert.equal(el("route-embedding-probe").disabled, true);
+  await el("route-embedding-local-probe").onclick();
+  assert.deepEqual(calls, [{op:"model_probe", remote:false, base_url:"http://127.0.0.1:11434",
+    model:"private", protocol:"ollama", key_env:"LOCAL_ENV", timeout:35}]);
+  edit("model-url", "https://example.invalid?key=placeholder");
+  edit("model-consent", true);
+  await save();
+  assert.equal(calls.length, 1);
+  edit("model-url", "");
+  edit("route-embedding-local-timeout", "999");
+  edit("route-embedding-mode", "local");
+  edit("route-embedding-url", "http://[::1]:8080");
+  edit("route-embedding-env", "");
+  assert.equal(el("route-embedding-local-timeout").disabled, true);
+  assert.equal(el("route-embedding-local-probe").disabled, true);
+  await save();
+  assert.deepEqual(calls[1].routes, {embedding:{mode:"local", base_url:"http://[::1]:8080",
+    model:"embed", key_env:"", consent:false}});
+});
+
 test("model probe gates remote routes on consent and surfaces ok, missing model, and error states", async () => {
   const probes = [];
   let config = {mode:"off", base_url:"", model:"", key_env:"", micro:false, dream:false, at:"21:00"};

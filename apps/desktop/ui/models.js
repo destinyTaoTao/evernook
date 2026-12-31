@@ -16,13 +16,53 @@ function setupModels() {
   };
   const failure = code => failures[code] || "整理未完成，请检查模型设置。";
   const mode = $("model-mode"), micro = $("model-micro"), dream = $("model-dream");
-  const protocol = $("model-protocol"), timeout = $("model-timeout");
   const localEnabled = $("model-local-enabled"), consent = $("model-consent"), at = $("model-at");
-  const probeStatusIds = ["model-probe-status", "model-local-probe-status",
-    ...tasks.map(task => "route-" + task + "-probe-status")];
-  const probeButtonIds = ["model-probe", "model-local-probe",
-    ...tasks.map(task => "route-" + task + "-probe")];
-  let saved, running = false, dirty = false, generation = 0;
+  const chatTask = task => task === "micro" || task === "dream";
+  const prefixes = ["model", "model-local", ...tasks.flatMap(task => ["route-" + task, "route-" + task + "-local"])];
+  let saved, draftSource, running = false, dirty = false, generation = 0;
+
+  function node(tag, props, ...children) {
+    const element = Object.assign(document.createElement(tag), props);
+    element.append(...children);
+    return element;
+  }
+
+  function addChatOptions(container, prefix, task) {
+    const profile = node("select", {id:prefix + "-prompt-profile"},
+      node("option", {value:"standard"}, "标准"), node("option", {value:"compact"}, "精简"));
+    container.append(node("label", {className:"field"}, "提示词版本", profile));
+    if (task !== "micro") {
+      container.append(node("label", {className:"check-line", id:prefix + "-reflect-label"},
+        node("input", {id:prefix + "-reflect", type:"checkbox"}), "开启梦境反思"));
+    }
+  }
+
+  function addTaskFields(task) {
+    const prefix = "route-" + task;
+    const fields = $(prefix + "-fields");
+    if (chatTask(task)) {
+      const options = node("div", {className:"model-provider"});
+      addChatOptions(options, prefix, task);
+      fields.append(options);
+    }
+    // Reuse the task's protocol choices and controls for its loopback-only route.
+    const local = fields.cloneNode(true);
+    local.className = "sub-card";
+    local.id = prefix + "-local-fields";
+    for (const control of local.querySelectorAll("[id]")) {
+      control.id = control.id.replace(prefix, prefix + "-local");
+    }
+    fields.append(node("div", {className:"sub-section", id:prefix + "-local-section", hidden:true},
+      node("label", {className:"check-line"},
+        node("input", {id:prefix + "-local-enabled", type:"checkbox"}),
+        "为此任务单独配置本机回退（仅限本机回环地址）"), local));
+  }
+
+  addChatOptions($("model-chat-options"), "model");
+  const sharedOptions = node("div", {className:"model-provider"});
+  addChatOptions(sharedOptions, "model-local");
+  $("model-local-fields").append(sharedOptions);
+  for (const task of tasks) addTaskFields(task);
 
   function urlPlaceholder(proto, remote) {
     if (proto === "ollama") return remote ? "https://…" : "http://127.0.0.1:11434";
@@ -45,7 +85,7 @@ function setupModels() {
   }
 
   function clearProbes() {
-    for (const id of probeStatusIds) feedback(id, "");
+    for (const prefix of prefixes) feedback(prefix + "-probe-status", "");
   }
 
   function sync() {
@@ -62,11 +102,22 @@ function setupModels() {
       const m = routeMode(task);
       $("route-" + task + "-probe").disabled = unavailable || off ||
         (m !== "local" && m !== "remote") || (m === "remote" && !consent.checked);
+      $("route-" + task + "-local-probe").disabled = unavailable || off ||
+        m !== "remote" || !$("route-" + task + "-local-enabled").checked;
     }
     const canOrganize = saved && saved.mode !== "off" &&
       (saved.micro || saved.dream || Boolean(saved.routes?.micro || saved.routes?.dream));
     $("organize").disabled = unavailable || running || dirty || !canOrganize;
     $("organize").textContent = running ? "整理中…" : "立即整理";
+  }
+
+  function showEndpoint(prefix, active, remote) {
+    $(prefix + "-fields").hidden = !active;
+    // Hidden inputs still block form submission when the browser considers them invalid.
+    for (const name of ["protocol", "timeout", "url", "name", "env"]) {
+      $(prefix + "-" + name).disabled = !active;
+    }
+    $(prefix + "-url").placeholder = urlPlaceholder($(prefix + "-protocol").value, remote);
   }
 
   function fields() {
@@ -76,23 +127,26 @@ function setupModels() {
     $("model-scope").textContent = off ? "写手记、查原话和人工确认仍可使用。" :
       remote ? "仅发送普通内容。私密内容留在本机，可下方配置本机回退模型，已发出的请求无法撤回。" :
       "请使用可信的本机服务。整理可能读取普通和私密内容。";
-    $("model-url").placeholder = urlPlaceholder(protocol.value || "openai", remote);
+    $("model-url").placeholder = urlPlaceholder($("model-protocol").value, remote);
     const primaryUsed = !off && ((micro.checked && !$("route-micro-mode").value) ||
       (dream.checked && !$("route-dream-mode").value));
     $("model-url").required = $("model-name").required = primaryUsed;
     $("model-local-section").hidden = off || !remote;
-    $("model-local-fields").hidden = off || !remote || !localEnabled.checked;
-    $("model-local-url").placeholder = urlPlaceholder($("model-local-protocol").value || "openai", false);
+    showEndpoint("model-local", remote && localEnabled.checked, false);
+    const dreamRoute = routeMode("dream");
+    $("model-reflect-label").hidden = !dream.checked || Boolean(dreamRoute);
+    $("model-local-reflect-label").hidden = !dream.checked || dreamRoute === "local" ||
+      (dreamRoute === "remote" && $("route-dream-local-enabled").checked);
     for (const task of tasks) {
+      const prefix = "route-" + task;
       const m = routeMode(task);
       const active = !off && (m === "local" || m === "remote");
-      $("route-" + task + "-fields").hidden = !active;
-      if (active) {
-        $("route-" + task + "-url").placeholder = urlPlaceholder(
-          $("route-" + task + "-protocol").value || "openai", m === "remote");
-      }
-      if (task === "micro" || task === "dream") {
-        $("route-" + task + "-mode").disabled = off || !(task === "micro" ? micro.checked : dream.checked);
+      showEndpoint(prefix, active, m === "remote");
+      const fallback = active && m === "remote";
+      $(prefix + "-local-section").hidden = !fallback;
+      showEndpoint(prefix + "-local", fallback && $(prefix + "-local-enabled").checked, false);
+      if (chatTask(task)) {
+        $(prefix + "-mode").disabled = off || !(task === "micro" ? micro.checked : dream.checked);
       }
     }
     $("model-authorization").hidden = !anyRemote;
@@ -102,34 +156,36 @@ function setupModels() {
     markDraft("models", dirty);
   }
 
-  function fillRoute(prefix, data, fallbackMode) {
-    if (fallbackMode !== null) $(prefix + "-mode").value = data?.mode || fallbackMode;
+  function fillRoute(prefix, data, task) {
     $(prefix + "-protocol").value = data?.protocol || "openai";
     const t = data?.timeout ?? data?.timeout_secs;
     $(prefix + "-timeout").value = t != null ? String(t) : "";
     $(prefix + "-url").value = data?.base_url || "";
     $(prefix + "-name").value = data?.model || "";
     $(prefix + "-env").value = data?.key_env || "";
+    if (!task || chatTask(task)) {
+      $(prefix + "-prompt-profile").value = data?.prompt_profile || "standard";
+      if (task !== "micro") $(prefix + "-reflect").checked = Boolean(data?.reflect);
+    }
   }
 
   function fill(config) {
+    draftSource = config;
     mode.value = config.mode;
-    protocol.value = config.protocol || "openai";
-    const t = config.timeout ?? config.timeout_secs;
-    timeout.value = t != null ? String(t) : "";
-    $("model-url").value = config.base_url;
-    $("model-name").value = config.model;
-    $("model-env").value = config.key_env;
+    fillRoute("model", config);
     micro.checked = Boolean(config.micro);
     dream.checked = Boolean(config.dream);
     at.value = config.at;
     localEnabled.checked = Boolean(config.local);
-    fillRoute("model-local", config.local, null);
+    fillRoute("model-local", config.local);
     const routes = config.routes || {};
-    fillRoute("route-micro", routes.micro, "");
-    fillRoute("route-dream", routes.dream, "");
-    fillRoute("route-embedding", routes.embedding, "off");
-    fillRoute("route-rerank", routes.rerank, "off");
+    for (const task of tasks) {
+      const prefix = "route-" + task, route = routes[task];
+      $(prefix + "-mode").value = route?.mode || (chatTask(task) ? "" : "off");
+      fillRoute(prefix, route, task);
+      $(prefix + "-local-enabled").checked = Boolean(route?.local);
+      fillRoute(prefix + "-local", route?.local, task);
+    }
     if (Object.keys(routes).length) $("model-routes-panel").open = true;
     consent.checked = dirty = false;
     clearProbes();
@@ -216,59 +272,91 @@ function setupModels() {
     return value;
   }
 
-  function checkEndpoint(base_url, model, key_env, remote, requireModel = true) {
+  function readEndpoint(prefix, remote, purpose) {
+    const base_url = $(prefix + "-url").value.trim();
+    const model = $(prefix + "-name").value.trim();
+    const key_env = $(prefix + "-env").value.trim();
+    if ((purpose === "save" && !model) || (key_env && !/^[A-Z_][A-Z_0-9]{0,63}$/.test(key_env))) {
+      throw "invalid_provider_config";
+    }
+    const endpoint = {base_url, model, key_env};
+    const secs = parseTimeout($(prefix + "-timeout").value);
+    if (secs !== undefined) endpoint.timeout = secs;
+    if (purpose === "unused" && !base_url) return endpoint;
     let url;
     try { url = new URL(base_url); } catch { throw "invalid_provider_config"; }
-    if ((requireModel && !model) || url.username || url.password || url.search || url.hash ||
-        (key_env && !/^[A-Z_][A-Z_0-9]{0,63}$/.test(key_env))) throw "invalid_provider_config";
+    if (url.username || url.password || url.search || url.hash) throw "invalid_provider_config";
+    if (purpose === "unused") return endpoint;
     if (remote) {
       if (url.protocol !== "https:") throw "remote_https_required";
     } else if (!["http:", "https:"].includes(url.protocol) ||
         (!/^127\.\d+\.\d+\.\d+$/.test(url.hostname) && url.hostname !== "[::1]")) {
       throw "local_loopback_required";
     }
+    return endpoint;
   }
 
-  function readRoute(prefix, remote, savedProtocol) {
-    const base_url = $(prefix + "-url").value.trim();
-    const model = $(prefix + "-name").value.trim();
-    const key_env = $(prefix + "-env").value.trim();
+  function preserveOptions(out, source, proto) {
+    // Keep only typed provider options from the displayed draft, never credentials or consent.
+    for (const key of ["query_timeout", "max_tokens", "temperature", "retries"]) {
+      if (Number.isFinite(source[key])) out[key] = source[key];
+    }
+    for (const key of ["json_mode", "json_schema", "thinking"]) {
+      if (typeof source[key] !== "boolean") continue;
+      if (key === "thinking" && proto === "anthropic" && source[key]) continue;
+      out[key] = source[key];
+    }
+    if (proto === "ollama") {
+      const keep = source.keep_alive;
+      if (Number.isInteger(source.num_ctx)) out.num_ctx = source.num_ctx;
+      if (Number.isInteger(keep) || (typeof keep === "string" &&
+          /^-?[0-9]{1,6}(?:\.[0-9]{1,3})?(?:ms|s|m|h)?$/.test(keep))) out.keep_alive = keep;
+    }
+  }
+
+  function readRoute(prefix, remote, source = {}, task, purpose = "save") {
+    const out = readEndpoint(prefix, remote, purpose);
     const proto = $(prefix + "-protocol").value;
-    const secs = parseTimeout($(prefix + "-timeout").value);
-    checkEndpoint(base_url, model, key_env, remote, true);
-    const out = {base_url, model, key_env};
-    if (proto && (proto !== "openai" || savedProtocol === "openai")) out.protocol = proto;
-    if (secs !== undefined) out.timeout = secs;
+    // Only a legacy route without an explicit protocol keeps 0.6 request defaults.
+    if (proto && (proto !== "openai" || source.protocol)) out.protocol = proto;
+    preserveOptions(out, source, proto);
+    if (!task || chatTask(task)) {
+      const profile = $(prefix + "-prompt-profile").value;
+      if (profile === "compact" || source.prompt_profile) out.prompt_profile = profile;
+    }
+    if (!task || task === "dream") {
+      const reflect = $(prefix + "-reflect").checked;
+      if (reflect || typeof source.reflect === "boolean") out.reflect = reflect;
+    } else if (source.reflect === false) out.reflect = false;
     return out;
   }
 
   function settings() {
     const enabled = mode.value !== "off", remote = mode.value === "remote";
-    const config = {op:"configure", mode:mode.value, base_url:enabled ? $("model-url").value.trim() : "",
-      model:enabled ? $("model-name").value.trim() : "", key_env:enabled ? $("model-env").value.trim() : "",
+    const config = {op:"configure", mode:mode.value, base_url:"", model:"", key_env:"",
       micro:enabled && micro.checked, dream:enabled && dream.checked, at:at.value || "21:00",
       consent:remote && consent.checked};
     if (!enabled) return config;
-    const proto = protocol.value;
-    if (proto && (proto !== "openai" || saved?.protocol === "openai")) config.protocol = proto;
-    const secs = parseTimeout(timeout.value);
-    if (secs !== undefined) config.timeout = secs;
     const routes = {};
     for (const task of tasks) {
       const m = routeMode(task);
       if (m !== "local" && m !== "remote") continue;
       const taskRemote = m === "remote";
       if (taskRemote && !consent.checked) throw "remote_consent_required";
-      const entry = readRoute("route-" + task, taskRemote, saved?.routes?.[task]?.protocol);
+      const prefix = "route-" + task, source = draftSource.routes?.[task];
+      const entry = readRoute(prefix, taskRemote, source, task);
+      if (taskRemote && $(prefix + "-local-enabled").checked) {
+        entry.local = readRoute(prefix + "-local", false, source?.local, task);
+      }
       routes[task] = {mode:m, ...entry, consent:taskRemote && consent.checked};
     }
     if (remote && !config.consent) throw "remote_consent_required";
     const primaryUsed = (config.micro && !routes.micro) || (config.dream && !routes.dream);
     if (!primaryUsed && !Object.keys(routes).length) throw "model_task_required";
     if (config.dream && !at.value) throw "invalid_dream_time";
-    if (primaryUsed) checkEndpoint(config.base_url, config.model, config.key_env, remote, true);
+    Object.assign(config, readRoute("model", remote, draftSource, undefined, primaryUsed ? "save" : "unused"));
     if (remote && localEnabled.checked) {
-      config.local = readRoute("model-local", false, saved?.local?.protocol);
+      config.local = readRoute("model-local", false, draftSource.local);
     }
     if (Object.keys(routes).length) config.routes = routes;
     return config;
@@ -277,18 +365,14 @@ function setupModels() {
   function probeDraft(prefix, remote, statusId) {
     return run(async () => {
       if (remote && !consent.checked) throw "remote_consent_required";
-      const base_url = $(prefix + "-url").value.trim();
-      const model = $(prefix + "-name").value.trim();
-      const key_env = $(prefix + "-env").value.trim();
+      const {base_url, model, key_env, timeout} = readEndpoint(prefix, remote, "probe");
       const proto = $(prefix + "-protocol").value || "openai";
-      const secs = parseTimeout($(prefix + "-timeout").value);
-      checkEndpoint(base_url, model, key_env, remote, false);
       const payload = {op:"model_probe", base_url, remote};
       if (remote) payload.consent = true;
       if (model) payload.model = model;
       if (key_env) payload.key_env = key_env;
       if (proto !== "openai") payload.protocol = proto;
-      if (secs !== undefined) payload.timeout = secs;
+      if (timeout !== undefined) payload.timeout = timeout;
       feedback(statusId, "正在测试连接…");
       const report = await invoke(payload);
       const count = Array.isArray(report.models) ? report.models.length : 0;
@@ -309,19 +393,12 @@ function setupModels() {
     }, statusId);
   }
 
-  $("model-probe").onclick = () => {
-    if ($("model-probe").disabled) return;
-    return probeDraft("model", mode.value === "remote", "model-probe-status");
-  };
-  $("model-local-probe").onclick = () => {
-    if ($("model-local-probe").disabled) return;
-    return probeDraft("model-local", false, "model-local-probe-status");
-  };
-  for (const task of tasks) {
-    const id = "route-" + task + "-probe";
+  for (const prefix of prefixes) {
+    const id = prefix + "-probe";
     $(id).onclick = () => {
       if ($(id).disabled) return;
-      return probeDraft("route-" + task, routeMode(task) === "remote", "route-" + task + "-probe-status");
+      const remote = !prefix.endsWith("-local") && $(prefix + "-mode").value === "remote";
+      return probeDraft(prefix, remote, prefix + "-probe-status");
     };
   }
 

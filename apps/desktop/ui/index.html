@@ -234,11 +234,12 @@
               <label class="check-line"><input type="checkbox" id="model-dream">每日梦境</label>
               <label id="schedule" hidden><input type="time" id="model-at" value="21:00" aria-label="每日梦境本机时间"> 本机时间</label>
             </div>
-            <p class="lead">会话沉淀整理新对话。每日梦境回顾已有记忆，开启后点击“立即整理”也会请求当天的梦境。</p>
+            <p class="lead">会话沉淀整理新对话。每日梦境回顾已有记忆，开启后点击“立即整理”也会请求当天的梦境。梦境反思会额外调用模型，提示可能矛盾的记忆供你核对。</p>
+            <div id="model-chat-options" class="model-provider"></div>
             <div id="model-local-section" class="sub-section" hidden>
               <label class="check-line">
                 <input type="checkbox" id="model-local-enabled">
-                为私密记忆配置本机回退模型（远端模式下处理私密分区，仅限本机回环地址）
+                为会话沉淀和每日梦境配置共用的本机回退模型（仅处理私密记忆，仅限本机回环地址）
               </label>
               <div id="model-local-fields" class="sub-card" hidden>
                 <div class="model-provider">
@@ -272,6 +273,7 @@
             <details id="model-routes-panel" class="routes-panel">
               <summary>按任务配置路由（会话沉淀 / 每日梦境 / 向量嵌入 / 重排）</summary>
               <p class="lead">可为单个任务指定独立模型，未设置时会话沉淀与每日梦境沿用上方主模型。</p>
+              <p class="lead">远端任务的私密记忆只交给本机处理。单独配置的本机回退优先。向量嵌入和重排不使用共用回退。</p>
               <div class="route-list">
                 <div class="route-card" data-route="micro">
                   <div class="route-head">
