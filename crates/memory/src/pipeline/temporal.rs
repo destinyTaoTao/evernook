@@ -312,569 +312,675 @@ fn ascii_boundary_ok(text: &str, range: &Range<usize>) -> bool {
     left_ok && right_ok
 }
 
+/// Cheap pre-check so queries without any temporal token skip compiling and
+/// running all 20 temporal `LazyLock<Regex>` automata (saving ~5 MiB private
+/// commit / Working Set on cold core processes).
+fn may_have_temporal_cue(s: &str) -> bool {
+    if s.bytes().any(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if s.contains([
+        '年', '月', '日', '号', '天', '周', '期', '昨', '今', '明', '前', '后', '去', '近', '过',
+    ]) {
+        return true;
+    }
+    if s.bytes().any(|b| b.is_ascii_alphabetic()) {
+        let lower = s.to_ascii_lowercase();
+        for kw in [
+            "between",
+            "from",
+            "last",
+            "past",
+            "this",
+            "next",
+            "today",
+            "yesterday",
+            "tomorrow",
+            "in ",
+            "during ",
+            "for ",
+            "of ",
+            "since ",
+            "jan",
+            "feb",
+            "mar",
+            "apr",
+            "may",
+            "jun",
+            "jul",
+            "aug",
+            "sep",
+            "oct",
+            "nov",
+            "dec",
+            "mon",
+            "tue",
+            "wed",
+            "thu",
+            "fri",
+            "sat",
+            "sun",
+        ] {
+            if lower.contains(kw) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Deterministically parse an explicit date/range or relative temporal cue from
 /// `query` against the local calendar instant `anchor`. Returns `None` when the
 /// query carries no unambiguous temporal cue.
 pub fn parse_temporal_window(query: &str, anchor: DateTime<FixedOffset>) -> Option<TemporalWindow> {
     let trimmed = query.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || !may_have_temporal_cue(trimmed) {
         return None;
     }
+    let has_digit = trimmed.bytes().any(|b| b.is_ascii_digit());
+    let has_ascii_alpha = trimmed.bytes().any(|b| b.is_ascii_alphabetic());
+    let has_zh_date = trimmed.contains(['年', '月', '日', '号']);
     let blocked = ignored_spans(trimmed);
     let offset = *anchor.offset();
     let today = anchor.date_naive();
 
     // 1. Explicit ISO/slash/dot date or year-month ranges.
-    for cap in re!(
-        r"(?P<y1>\d{4})[-/.](?P<m1>\d{1,2})(?:[-/.](?P<d1>\d{1,2}))?\s*(?:\.\.|~|～|—|–|\s+-\s+|\s+(?i:to)\s+|到|至)\s*(?:(?P<y2>\d{4})[-/.])?(?P<m2>\d{1,2})(?:[-/.](?P<d2>\d{1,2}))?"
-    )
-    .captures_iter(trimmed)
-    {
-        let full = cap.get(0)?;
-        if overlaps(&full.range(), &blocked) || !ascii_boundary_ok(trimmed, &full.range()) {
-            continue;
-        }
-        let y1: i32 = cap["y1"].parse().ok()?;
-        let m1: u32 = cap["m1"].parse().ok()?;
-        if !valid_year(y1) || !(1..=12).contains(&m1) {
-            continue;
-        }
-        let d1: Option<u32> = cap.name("d1").and_then(|m| m.as_str().parse().ok());
-        let y2: i32 = cap
-            .name("y2")
-            .and_then(|m| m.as_str().parse().ok())
-            .unwrap_or(y1);
-        let m2: u32 = cap["m2"].parse().ok()?;
-        let d2: Option<u32> = cap.name("d2").and_then(|m| m.as_str().parse().ok());
-        if !valid_year(y2) || !(1..=12).contains(&m2) {
-            continue;
-        }
-        let start = NaiveDate::from_ymd_opt(y1, m1, d1.unwrap_or(1))?;
-        let end = match d2 {
-            Some(day) => NaiveDate::from_ymd_opt(y2, m2, day)?.succ_opt()?,
-            None => next_month_first(y2, m2)?,
-        };
-        if let Some(w) = day_window(start, end, offset, "explicit_range") {
-            return Some(w);
+    if has_digit && trimmed.contains(['-', '/', '.']) {
+        for cap in re!(
+            r"(?P<y1>\d{4})[-/.](?P<m1>\d{1,2})(?:[-/.](?P<d1>\d{1,2}))?\s*(?:\.\.|~|～|—|–|\s+-\s+|\s+(?i:to)\s+|到|至)\s*(?:(?P<y2>\d{4})[-/.])?(?P<m2>\d{1,2})(?:[-/.](?P<d2>\d{1,2}))?"
+        )
+        .captures_iter(trimmed)
+        {
+            let full = cap.get(0)?;
+            if overlaps(&full.range(), &blocked) || !ascii_boundary_ok(trimmed, &full.range()) {
+                continue;
+            }
+            let y1: i32 = cap["y1"].parse().ok()?;
+            let m1: u32 = cap["m1"].parse().ok()?;
+            if !valid_year(y1) || !(1..=12).contains(&m1) {
+                continue;
+            }
+            let d1: Option<u32> = cap.name("d1").and_then(|m| m.as_str().parse().ok());
+            let y2: i32 = cap
+                .name("y2")
+                .and_then(|m| m.as_str().parse().ok())
+                .unwrap_or(y1);
+            let m2: u32 = cap["m2"].parse().ok()?;
+            let d2: Option<u32> = cap.name("d2").and_then(|m| m.as_str().parse().ok());
+            if !valid_year(y2) || !(1..=12).contains(&m2) {
+                continue;
+            }
+            let start = NaiveDate::from_ymd_opt(y1, m1, d1.unwrap_or(1))?;
+            let end = match d2 {
+                Some(day) => NaiveDate::from_ymd_opt(y2, m2, day)?.succ_opt()?,
+                None => next_month_first(y2, m2)?,
+            };
+            if let Some(w) = day_window(start, end, offset, "explicit_range") {
+                return Some(w);
+            }
         }
     }
 
     // 1b. Chinese explicit date/month ranges (`2026年1月到3月`, `2026年3月1日到3月15日`, `2026年3月1日至15日`).
-    for cap in re!(
-        r"(?P<y1>\d{4})年(?P<m1>\d{1,2})月(?:(?P<d1>\d{1,2})[日号]?)?\s*(?:到|至|~|～|—|–)\s*(?:(?P<y2>\d{4})年)?(?:(?P<m2>\d{1,2})月)?(?:(?P<d2>\d{1,2})[日号]?)?"
-    )
-    .captures_iter(trimmed)
-    {
-        let full = cap.get(0)?;
-        if overlaps(&full.range(), &blocked) {
-            continue;
-        }
-        let y1: i32 = cap["y1"].parse().ok()?;
-        let m1: u32 = cap["m1"].parse().ok()?;
-        if !valid_year(y1) || !(1..=12).contains(&m1) {
-            continue;
-        }
-        let d1: Option<u32> = cap.name("d1").and_then(|m| m.as_str().parse().ok());
-        let y2: i32 = cap
-            .name("y2")
-            .and_then(|m| m.as_str().parse().ok())
-            .unwrap_or(y1);
-        let m2: Option<u32> = cap.name("m2").and_then(|m| m.as_str().parse().ok());
-        let d2: Option<u32> = cap.name("d2").and_then(|m| m.as_str().parse().ok());
-        if m2.is_none() && d2.is_none() {
-            continue;
-        }
-        let end_month = m2.unwrap_or(m1);
-        if !valid_year(y2) || !(1..=12).contains(&end_month) {
-            continue;
-        }
-        let start = NaiveDate::from_ymd_opt(y1, m1, d1.unwrap_or(1))?;
-        let end = match d2 {
-            Some(day) => NaiveDate::from_ymd_opt(y2, end_month, day)?.succ_opt()?,
-            None => next_month_first(y2, end_month)?,
-        };
-        if let Some(w) = day_window(start, end, offset, "explicit_range") {
-            return Some(w);
+    if has_digit && trimmed.contains('年') && trimmed.contains('月') {
+        for cap in re!(
+            r"(?P<y1>\d{4})年(?P<m1>\d{1,2})月(?:(?P<d1>\d{1,2})[日号]?)?\s*(?:到|至|~|～|—|–)\s*(?:(?P<y2>\d{4})年)?(?:(?P<m2>\d{1,2})月)?(?:(?P<d2>\d{1,2})[日号]?)?"
+        )
+        .captures_iter(trimmed)
+        {
+            let full = cap.get(0)?;
+            if overlaps(&full.range(), &blocked) {
+                continue;
+            }
+            let y1: i32 = cap["y1"].parse().ok()?;
+            let m1: u32 = cap["m1"].parse().ok()?;
+            if !valid_year(y1) || !(1..=12).contains(&m1) {
+                continue;
+            }
+            let d1: Option<u32> = cap.name("d1").and_then(|m| m.as_str().parse().ok());
+            let y2: i32 = cap
+                .name("y2")
+                .and_then(|m| m.as_str().parse().ok())
+                .unwrap_or(y1);
+            let m2: Option<u32> = cap.name("m2").and_then(|m| m.as_str().parse().ok());
+            let d2: Option<u32> = cap.name("d2").and_then(|m| m.as_str().parse().ok());
+            if m2.is_none() && d2.is_none() {
+                continue;
+            }
+            let end_month = m2.unwrap_or(m1);
+            if !valid_year(y2) || !(1..=12).contains(&end_month) {
+                continue;
+            }
+            let start = NaiveDate::from_ymd_opt(y1, m1, d1.unwrap_or(1))?;
+            let end = match d2 {
+                Some(day) => NaiveDate::from_ymd_opt(y2, end_month, day)?.succ_opt()?,
+                None => next_month_first(y2, end_month)?,
+            };
+            if let Some(w) = day_window(start, end, offset, "explicit_range") {
+                return Some(w);
+            }
         }
     }
 
     // 1c. Chinese month-day ranges without year (`3月1日到3月15日`, `3月1日至15日`).
-    for cap in re!(
-        r"(?P<m1>\d{1,2})月(?P<d1>\d{1,2})[日号]?\s*(?:到|至|~|～|—|–)\s*(?:(?P<m2>\d{1,2})月)?(?P<d2>\d{1,2})[日号]?"
-    )
-    .captures_iter(trimmed)
-    {
-        let full = cap.get(0)?;
-        if overlaps(&full.range(), &blocked)
-            || trimmed[..full.start()].ends_with(|c: char| c.is_ascii_digit())
+    if has_digit && trimmed.contains('月') {
+        for cap in re!(
+            r"(?P<m1>\d{1,2})月(?P<d1>\d{1,2})[日号]?\s*(?:到|至|~|～|—|–)\s*(?:(?P<m2>\d{1,2})月)?(?P<d2>\d{1,2})[日号]?"
+        )
+        .captures_iter(trimmed)
         {
-            continue;
-        }
-        let m1: u32 = cap["m1"].parse().ok()?;
-        let d1: u32 = cap["d1"].parse().ok()?;
-        let m2: u32 = cap
-            .name("m2")
-            .and_then(|m| m.as_str().parse().ok())
-            .unwrap_or(m1);
-        let d2: u32 = cap["d2"].parse().ok()?;
-        let start = resolve_month_day_year(today, m1, d1)?;
-        let end_year = if (m2, d2) < (m1, d1) {
-            start.year() + 1
-        } else {
-            start.year()
-        };
-        let end = NaiveDate::from_ymd_opt(end_year, m2, d2)?.succ_opt()?;
-        if let Some(w) = day_window(start, end, offset, "explicit_range") {
-            return Some(w);
+            let full = cap.get(0)?;
+            if overlaps(&full.range(), &blocked)
+                || trimmed[..full.start()].ends_with(|c: char| c.is_ascii_digit())
+            {
+                continue;
+            }
+            let m1: u32 = cap["m1"].parse().ok()?;
+            let d1: u32 = cap["d1"].parse().ok()?;
+            let m2: u32 = cap
+                .name("m2")
+                .and_then(|m| m.as_str().parse().ok())
+                .unwrap_or(m1);
+            let d2: u32 = cap["d2"].parse().ok()?;
+            let start = resolve_month_day_year(today, m1, d1)?;
+            let end_year = if (m2, d2) < (m1, d1) {
+                start.year() + 1
+            } else {
+                start.year()
+            };
+            let end = NaiveDate::from_ymd_opt(end_year, m2, d2)?.succ_opt()?;
+            if let Some(w) = day_window(start, end, offset, "explicit_range") {
+                return Some(w);
+            }
         }
     }
 
     // 1d. English `between <start> and <end>` / `from <start> to <end>`.
-    for cap in re!(
-        r"(?i)\b(?:between\s+(?P<b1>\d{4}[-/.]\d{1,2}(?:[-/.]\d{1,2})?|[a-z]{3,9}(?:\s+\d{1,2}(?:st|nd|rd|th)?)?(?:,?\s*\d{4})?)\s+and\s+(?P<b2>\d{4}[-/.]\d{1,2}(?:[-/.]\d{1,2})?|[a-z]{3,9}(?:\s+\d{1,2}(?:st|nd|rd|th)?)?(?:,?\s*\d{4})?)|from\s+(?P<f1>\d{4}[-/.]\d{1,2}(?:[-/.]\d{1,2})?|[a-z]{3,9}(?:\s+\d{1,2}(?:st|nd|rd|th)?)?(?:,?\s*\d{4})?)\s+to\s+(?P<f2>\d{4}[-/.]\d{1,2}(?:[-/.]\d{1,2})?|[a-z]{3,9}(?:\s+\d{1,2}(?:st|nd|rd|th)?)?(?:,?\s*\d{4})?))\b"
-    )
-    .captures_iter(trimmed)
-    {
-        let full = cap.get(0)?;
-        if overlaps(&full.range(), &blocked) {
-            continue;
-        }
-        let (s1, s2) = match (cap.name("b1"), cap.name("b2")) {
-            (Some(a), Some(b)) => (a.as_str(), b.as_str()),
-            _ => match (cap.name("f1"), cap.name("f2")) {
-                (Some(a), Some(b)) => (a.as_str(), b.as_str()),
-                _ => continue,
-            },
-        };
-        if let (Some(start), Some(end)) = (
-            parse_en_endpoint(s1, today, false),
-            parse_en_endpoint(s2, today, true),
-        ) && let Some(w) = day_window(start, end, offset, "explicit_range")
-        {
-            return Some(w);
+    if has_ascii_alpha {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("between") || lower.contains("from") {
+            for cap in re!(
+                r"(?i)\b(?:between\s+(?P<b1>\d{4}[-/.]\d{1,2}(?:[-/.]\d{1,2})?|[a-z]{3,9}(?:\s+\d{1,2}(?:st|nd|rd|th)?)?(?:,?\s*\d{4})?)\s+and\s+(?P<b2>\d{4}[-/.]\d{1,2}(?:[-/.]\d{1,2})?|[a-z]{3,9}(?:\s+\d{1,2}(?:st|nd|rd|th)?)?(?:,?\s*\d{4})?)|from\s+(?P<f1>\d{4}[-/.]\d{1,2}(?:[-/.]\d{1,2})?|[a-z]{3,9}(?:\s+\d{1,2}(?:st|nd|rd|th)?)?(?:,?\s*\d{4})?)\s+to\s+(?P<f2>\d{4}[-/.]\d{1,2}(?:[-/.]\d{1,2})?|[a-z]{3,9}(?:\s+\d{1,2}(?:st|nd|rd|th)?)?(?:,?\s*\d{4})?))\b"
+            )
+            .captures_iter(trimmed)
+            {
+                let full = cap.get(0)?;
+                if overlaps(&full.range(), &blocked) {
+                    continue;
+                }
+                let (s1, s2) = match (cap.name("b1"), cap.name("b2")) {
+                    (Some(a), Some(b)) => (a.as_str(), b.as_str()),
+                    _ => match (cap.name("f1"), cap.name("f2")) {
+                        (Some(a), Some(b)) => (a.as_str(), b.as_str()),
+                        _ => continue,
+                    },
+                };
+                if let (Some(start), Some(end)) = (
+                    parse_en_endpoint(s1, today, false),
+                    parse_en_endpoint(s2, today, true),
+                ) && let Some(w) = day_window(start, end, offset, "explicit_range")
+                {
+                    return Some(w);
+                }
+            }
         }
     }
 
     // 2. Explicit full dates (`YYYY-MM-DD`, `YYYY/MM/DD`, `YYYY.MM.DD`, `YYYY年M月D日`).
-    for cap in re!(r"(?P<y>\d{4})[-/.](?P<m>\d{1,2})[-/.](?P<d>\d{1,2})").captures_iter(trimmed) {
-        let full = cap.get(0)?;
-        if overlaps(&full.range(), &blocked) || !ascii_boundary_ok(trimmed, &full.range()) {
-            continue;
-        }
-        let y: i32 = cap["y"].parse().ok()?;
-        let m: u32 = cap["m"].parse().ok()?;
-        let d: u32 = cap["d"].parse().ok()?;
-        if !valid_year(y) {
-            continue;
-        }
-        if let Some(day) = NaiveDate::from_ymd_opt(y, m, d)
-            && let Some(next) = day.succ_opt()
-            && let Some(w) = day_window(day, next, offset, "explicit_date")
+    if has_digit && trimmed.contains(['-', '/', '.']) {
+        for cap in re!(r"(?P<y>\d{4})[-/.](?P<m>\d{1,2})[-/.](?P<d>\d{1,2})").captures_iter(trimmed)
         {
-            return Some(w);
-        }
-    }
-    for cap in re!(r"(?P<y>\d{4})年(?P<m>\d{1,2})月(?P<d>\d{1,2})[日号]?").captures_iter(trimmed)
-    {
-        let full = cap.get(0)?;
-        if overlaps(&full.range(), &blocked) {
-            continue;
-        }
-        let y: i32 = cap["y"].parse().ok()?;
-        let m: u32 = cap["m"].parse().ok()?;
-        let d: u32 = cap["d"].parse().ok()?;
-        if valid_year(y)
-            && let Some(day) = NaiveDate::from_ymd_opt(y, m, d)
-            && let Some(next) = day.succ_opt()
-            && let Some(w) = day_window(day, next, offset, "explicit_date")
-        {
-            return Some(w);
-        }
-    }
-    for cap in re!(
-        r"(?i)\b(?P<m>january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\s+(?P<d>\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(?P<y>\d{4}))?\b"
-    )
-    .captures_iter(trimmed)
-    {
-        let full = cap.get(0)?;
-        if overlaps(&full.range(), &blocked) {
-            continue;
-        }
-        let Some(m) = parse_en_month(&cap["m"]) else {
-            continue;
-        };
-        let d: u32 = cap["d"].parse().ok()?;
-        let day = if let Some(ym) = cap.name("y") {
-            let y: i32 = ym.as_str().parse().ok()?;
+            let full = cap.get(0)?;
+            if overlaps(&full.range(), &blocked) || !ascii_boundary_ok(trimmed, &full.range()) {
+                continue;
+            }
+            let y: i32 = cap["y"].parse().ok()?;
+            let m: u32 = cap["m"].parse().ok()?;
+            let d: u32 = cap["d"].parse().ok()?;
             if !valid_year(y) {
                 continue;
             }
-            NaiveDate::from_ymd_opt(y, m, d)
-        } else {
-            resolve_month_day_year(today, m, d)
-        };
-        if let Some(day) = day
-            && let Some(next) = day.succ_opt()
-            && let Some(w) = day_window(day, next, offset, "explicit_date")
-        {
-            return Some(w);
+            if let Some(day) = NaiveDate::from_ymd_opt(y, m, d)
+                && let Some(next) = day.succ_opt()
+                && let Some(w) = day_window(day, next, offset, "explicit_date")
+            {
+                return Some(w);
+            }
         }
     }
-    for cap in re!(r"(?P<m>\d{1,2})月(?P<d>\d{1,2})[日号]").captures_iter(trimmed) {
-        let full = cap.get(0)?;
-        if overlaps(&full.range(), &blocked)
-            || trimmed[..full.start()].ends_with(|c: char| c.is_ascii_digit())
+    if has_digit && trimmed.contains('年') && trimmed.contains('月') {
+        for cap in
+            re!(r"(?P<y>\d{4})年(?P<m>\d{1,2})月(?P<d>\d{1,2})[日号]?").captures_iter(trimmed)
         {
-            continue;
+            let full = cap.get(0)?;
+            if overlaps(&full.range(), &blocked) {
+                continue;
+            }
+            let y: i32 = cap["y"].parse().ok()?;
+            let m: u32 = cap["m"].parse().ok()?;
+            let d: u32 = cap["d"].parse().ok()?;
+            if valid_year(y)
+                && let Some(day) = NaiveDate::from_ymd_opt(y, m, d)
+                && let Some(next) = day.succ_opt()
+                && let Some(w) = day_window(day, next, offset, "explicit_date")
+            {
+                return Some(w);
+            }
         }
-        let m: u32 = cap["m"].parse().ok()?;
-        let d: u32 = cap["d"].parse().ok()?;
-        if let Some(day) = resolve_month_day_year(today, m, d)
-            && let Some(next) = day.succ_opt()
-            && let Some(w) = day_window(day, next, offset, "explicit_date")
+    }
+    if has_ascii_alpha && has_digit {
+        for cap in re!(
+            r"(?i)\b(?P<m>january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\s+(?P<d>\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(?P<y>\d{4}))?\b"
+        )
+        .captures_iter(trimmed)
         {
-            return Some(w);
+            let full = cap.get(0)?;
+            if overlaps(&full.range(), &blocked) {
+                continue;
+            }
+            let Some(m) = parse_en_month(&cap["m"]) else {
+                continue;
+            };
+            let d: u32 = cap["d"].parse().ok()?;
+            let day = if let Some(ym) = cap.name("y") {
+                let y: i32 = ym.as_str().parse().ok()?;
+                if !valid_year(y) {
+                    continue;
+                }
+                NaiveDate::from_ymd_opt(y, m, d)
+            } else {
+                resolve_month_day_year(today, m, d)
+            };
+            if let Some(day) = day
+                && let Some(next) = day.succ_opt()
+                && let Some(w) = day_window(day, next, offset, "explicit_date")
+            {
+                return Some(w);
+            }
+        }
+    }
+    if has_digit && trimmed.contains('月') && trimmed.contains(['日', '号']) {
+        for cap in re!(r"(?P<m>\d{1,2})月(?P<d>\d{1,2})[日号]").captures_iter(trimmed) {
+            let full = cap.get(0)?;
+            if overlaps(&full.range(), &blocked)
+                || trimmed[..full.start()].ends_with(|c: char| c.is_ascii_digit())
+            {
+                continue;
+            }
+            let m: u32 = cap["m"].parse().ok()?;
+            let d: u32 = cap["d"].parse().ok()?;
+            if let Some(day) = resolve_month_day_year(today, m, d)
+                && let Some(next) = day.succ_opt()
+                && let Some(w) = day_window(day, next, offset, "explicit_date")
+            {
+                return Some(w);
+            }
         }
     }
 
     // 3. Explicit year-month (`YYYY-MM`, `YYYY年M月`, `March 2026`).
-    for cap in re!(r"(?P<y>\d{4})[-/.](?P<m>\d{1,2})").captures_iter(trimmed) {
-        let full = cap.get(0)?;
-        if overlaps(&full.range(), &blocked) || !ascii_boundary_ok(trimmed, &full.range()) {
-            continue;
-        }
-        let y: i32 = cap["y"].parse().ok()?;
-        let m: u32 = cap["m"].parse().ok()?;
-        if valid_year(y)
-            && (1..=12).contains(&m)
-            && let Some(start) = NaiveDate::from_ymd_opt(y, m, 1)
-            && let Some(end) = next_month_first(y, m)
-            && let Some(w) = day_window(start, end, offset, "explicit_month")
-        {
-            return Some(w);
-        }
-    }
-    for cap in re!(r"(?P<y>\d{4})年(?P<m>\d{1,2})月").captures_iter(trimmed) {
-        let full = cap.get(0)?;
-        if overlaps(&full.range(), &blocked) {
-            continue;
-        }
-        let y: i32 = cap["y"].parse().ok()?;
-        let m: u32 = cap["m"].parse().ok()?;
-        if valid_year(y)
-            && (1..=12).contains(&m)
-            && let Some(start) = NaiveDate::from_ymd_opt(y, m, 1)
-            && let Some(end) = next_month_first(y, m)
-            && let Some(w) = day_window(start, end, offset, "explicit_month")
-        {
-            return Some(w);
+    if has_digit && trimmed.contains(['-', '/', '.']) {
+        for cap in re!(r"(?P<y>\d{4})[-/.](?P<m>\d{1,2})").captures_iter(trimmed) {
+            let full = cap.get(0)?;
+            if overlaps(&full.range(), &blocked) || !ascii_boundary_ok(trimmed, &full.range()) {
+                continue;
+            }
+            let y: i32 = cap["y"].parse().ok()?;
+            let m: u32 = cap["m"].parse().ok()?;
+            if valid_year(y)
+                && (1..=12).contains(&m)
+                && let Some(start) = NaiveDate::from_ymd_opt(y, m, 1)
+                && let Some(end) = next_month_first(y, m)
+                && let Some(w) = day_window(start, end, offset, "explicit_month")
+            {
+                return Some(w);
+            }
         }
     }
-    for cap in re!(
-        r"(?i)\b(?P<m>january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec),?\s+(?P<y>\d{4})\b"
-    )
-    .captures_iter(trimmed)
-    {
-        let full = cap.get(0)?;
-        if overlaps(&full.range(), &blocked) {
-            continue;
+    if has_digit && trimmed.contains('年') && trimmed.contains('月') {
+        for cap in re!(r"(?P<y>\d{4})年(?P<m>\d{1,2})月").captures_iter(trimmed) {
+            let full = cap.get(0)?;
+            if overlaps(&full.range(), &blocked) {
+                continue;
+            }
+            let y: i32 = cap["y"].parse().ok()?;
+            let m: u32 = cap["m"].parse().ok()?;
+            if valid_year(y)
+                && (1..=12).contains(&m)
+                && let Some(start) = NaiveDate::from_ymd_opt(y, m, 1)
+                && let Some(end) = next_month_first(y, m)
+                && let Some(w) = day_window(start, end, offset, "explicit_month")
+            {
+                return Some(w);
+            }
         }
-        let Some(m) = parse_en_month(&cap["m"]) else {
-            continue;
-        };
-        let y: i32 = cap["y"].parse().ok()?;
-        if valid_year(y)
-            && let Some(start) = NaiveDate::from_ymd_opt(y, m, 1)
-            && let Some(end) = next_month_first(y, m)
-            && let Some(w) = day_window(start, end, offset, "explicit_month")
+    }
+    if has_ascii_alpha && has_digit {
+        for cap in re!(
+            r"(?i)\b(?P<m>january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec),?\s+(?P<y>\d{4})\b"
+        )
+        .captures_iter(trimmed)
         {
-            return Some(w);
+            let full = cap.get(0)?;
+            if overlaps(&full.range(), &blocked) {
+                continue;
+            }
+            let Some(m) = parse_en_month(&cap["m"]) else {
+                continue;
+            };
+            let y: i32 = cap["y"].parse().ok()?;
+            if valid_year(y)
+                && let Some(start) = NaiveDate::from_ymd_opt(y, m, 1)
+                && let Some(end) = next_month_first(y, m)
+                && let Some(w) = day_window(start, end, offset, "explicit_month")
+            {
+                return Some(w);
+            }
         }
     }
 
     // 4. Relative rolling windows (`最近7天`, `过去三天`, `past 7 days`, `last 2 weeks`).
-    for cap in re!(r"(?:最近|近|过去)\s*(?P<n>\d{1,3}|[一二两三四五六七八九十]+)\s*(?P<unit>天|日|周|星期|个月|月)")
-        .captures_iter(trimmed)
-    {
-        let full = cap.get(0)?;
-        if overlaps(&full.range(), &blocked) {
-            continue;
-        }
-        let Some(n) = parse_small_count(&cap["n"]) else {
-            continue;
-        };
-        let days = match &cap["unit"] {
-            "天" | "日" => n,
-            "周" | "星期" => n.saturating_mul(7),
-            "个月" | "月" => n.saturating_mul(30),
-            _ => continue,
-        }
-        .clamp(1, 366);
-        let start = today - Duration::days(days - 1);
-        let end = today.succ_opt()?;
-        if let Some(w) = day_window(start, end, offset, "relative_rolling") {
-            return Some(w);
+    if trimmed.contains(['近', '过']) {
+        for cap in re!(r"(?:最近|近|过去)\s*(?P<n>\d{1,3}|[一二两三四五六七八九十]+)\s*(?P<unit>天|日|周|星期|个月|月)")
+            .captures_iter(trimmed)
+        {
+            let full = cap.get(0)?;
+            if overlaps(&full.range(), &blocked) {
+                continue;
+            }
+            let Some(n) = parse_small_count(&cap["n"]) else {
+                continue;
+            };
+            let days = match &cap["unit"] {
+                "天" | "日" => n,
+                "周" | "星期" => n.saturating_mul(7),
+                "个月" | "月" => n.saturating_mul(30),
+                _ => continue,
+            }
+            .clamp(1, 366);
+            let start = today - Duration::days(days - 1);
+            let end = today.succ_opt()?;
+            if let Some(w) = day_window(start, end, offset, "relative_rolling") {
+                return Some(w);
+            }
         }
     }
-    for cap in re!(
-        r"(?i)\b(?:last|past)\s+(?P<n>\d{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|fourteen|thirty)\s+(?P<unit>days?|weeks?|months?)\b"
-    )
-    .captures_iter(trimmed)
-    {
-        let full = cap.get(0)?;
-        if overlaps(&full.range(), &blocked) {
-            continue;
-        }
-        let Some(n) = parse_small_count(&cap["n"]) else {
-            continue;
-        };
-        let unit = cap["unit"].to_ascii_lowercase();
-        let days = if unit.starts_with("day") {
-            n
-        } else if unit.starts_with("week") {
-            n.saturating_mul(7)
-        } else {
-            n.saturating_mul(30)
-        }
-        .clamp(1, 366);
-        let start = today - Duration::days(days - 1);
-        let end = today.succ_opt()?;
-        if let Some(w) = day_window(start, end, offset, "relative_rolling") {
-            return Some(w);
+    if has_ascii_alpha {
+        for cap in re!(
+            r"(?i)\b(?:last|past)\s+(?P<n>\d{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|fourteen|thirty)\s+(?P<unit>days?|weeks?|months?)\b"
+        )
+        .captures_iter(trimmed)
+        {
+            let full = cap.get(0)?;
+            if overlaps(&full.range(), &blocked) {
+                continue;
+            }
+            let Some(n) = parse_small_count(&cap["n"]) else {
+                continue;
+            };
+            let unit = cap["unit"].to_ascii_lowercase();
+            let days = if unit.starts_with("day") {
+                n
+            } else if unit.starts_with("week") {
+                n.saturating_mul(7)
+            } else {
+                n.saturating_mul(30)
+            }
+            .clamp(1, 366);
+            let start = today - Duration::days(days - 1);
+            let end = today.succ_opt()?;
+            if let Some(w) = day_window(start, end, offset, "relative_rolling") {
+                return Some(w);
+            }
         }
     }
 
     // 5. Relative specific weekday (`上周三`, `last Friday`, `本周一`).
-    for cap in
-        re!(r"(?P<rel>上|本|这|下)(?:周|星期)(?P<wd>[一二三四五六日天])").captures_iter(trimmed)
-    {
-        let full = cap.get(0)?;
-        if overlaps(&full.range(), &blocked) || trimmed[..full.start()].ends_with(['上', '下']) {
-            continue;
-        }
-        let week_shift = match &cap["rel"] {
-            "上" => -1i64,
-            "本" | "这" => 0,
-            "下" => 1,
-            _ => continue,
-        };
-        let target_wd = "一二三四五六日天"
-            .chars()
-            .position(|c| cap["wd"].starts_with(c))?
-            .min(6) as i64;
-        let monday = today - Duration::days(i64::from(today.weekday().num_days_from_monday()));
-        let day = monday + Duration::days(week_shift * 7 + target_wd);
-        if let Some(next) = day.succ_opt()
-            && let Some(w) = day_window(day, next, offset, "relative_weekday")
+    if trimmed.contains(['周', '期']) {
+        for cap in
+            re!(r"(?P<rel>上|本|这|下)(?:周|星期)(?P<wd>[一二三四五六日天])").captures_iter(trimmed)
         {
-            return Some(w);
+            let full = cap.get(0)?;
+            if overlaps(&full.range(), &blocked) || trimmed[..full.start()].ends_with(['上', '下'])
+            {
+                continue;
+            }
+            let week_shift = match &cap["rel"] {
+                "上" => -1i64,
+                "本" | "这" => 0,
+                "下" => 1,
+                _ => continue,
+            };
+            let target_wd = "一二三四五六日天"
+                .chars()
+                .position(|c| cap["wd"].starts_with(c))?
+                .min(6) as i64;
+            let monday = today - Duration::days(i64::from(today.weekday().num_days_from_monday()));
+            let day = monday + Duration::days(week_shift * 7 + target_wd);
+            if let Some(next) = day.succ_opt()
+                && let Some(w) = day_window(day, next, offset, "relative_weekday")
+            {
+                return Some(w);
+            }
         }
     }
-    for cap in re!(
-        r"(?i)\b(?P<rel>last|this|next)\s+(?P<wd>monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)\b"
-    )
-    .captures_iter(trimmed)
-    {
-        let full = cap.get(0)?;
-        if overlaps(&full.range(), &blocked) {
-            continue;
-        }
-        let week_shift = match cap["rel"].to_ascii_lowercase().as_str() {
-            "last" => -1i64,
-            "this" => 0,
-            "next" => 1,
-            _ => continue,
-        };
-        let Some(target_wd) = parse_en_weekday(&cap["wd"]) else {
-            continue;
-        };
-        let monday = today - Duration::days(i64::from(today.weekday().num_days_from_monday()));
-        let day = monday + Duration::days(week_shift * 7 + target_wd);
-        if let Some(next) = day.succ_opt()
-            && let Some(w) = day_window(day, next, offset, "relative_weekday")
+    if has_ascii_alpha {
+        for cap in re!(
+            r"(?i)\b(?P<rel>last|this|next)\s+(?P<wd>monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)\b"
+        )
+        .captures_iter(trimmed)
         {
-            return Some(w);
+            let full = cap.get(0)?;
+            if overlaps(&full.range(), &blocked) {
+                continue;
+            }
+            let week_shift = match cap["rel"].to_ascii_lowercase().as_str() {
+                "last" => -1i64,
+                "this" => 0,
+                "next" => 1,
+                _ => continue,
+            };
+            let Some(target_wd) = parse_en_weekday(&cap["wd"]) else {
+                continue;
+            };
+            let monday = today - Duration::days(i64::from(today.weekday().num_days_from_monday()));
+            let day = monday + Duration::days(week_shift * 7 + target_wd);
+            if let Some(next) = day.succ_opt()
+                && let Some(w) = day_window(day, next, offset, "relative_weekday")
+            {
+                return Some(w);
+            }
         }
     }
 
     // 6. Relative days, weeks, months, years.
-    for m in re!(
-        r"(?i)大前天|前天|昨天|昨日|今天|今日|明天|明日|后天|上(?:一周|周|星期)|[本这](?:一周|周|星期)|下(?:一周|周|星期)|上个月|上月|[本这]个月|本月|下个月|下月|前年|去年|今年|明年|\b(?:day before yesterday|yesterday|today|tomorrow|last week|past week|this week|next week|last month|past month|this month|next month|last year|this year|next year)\b"
-    )
-    .find_iter(trimmed)
-    {
-        if overlaps(&m.range(), &blocked) {
-            continue;
-        }
-        let tok = m.as_str().to_ascii_lowercase();
-        let (start, end, kind) = match tok.as_str() {
-            "大前天" => {
-                let d = today - Duration::days(3);
-                (d, d.succ_opt()?, "relative_day")
+    if has_ascii_alpha || trimmed.contains(['天', '日', '周', '期', '月', '年']) {
+        for m in re!(
+            r"(?i)大前天|前天|昨天|昨日|今天|今日|明天|明日|后天|上(?:一周|周|星期)|[本这](?:一周|周|星期)|下(?:一周|周|星期)|上个月|上月|[本这]个月|本月|下个月|下月|前年|去年|今年|明年|\b(?:day before yesterday|yesterday|today|tomorrow|last week|past week|this week|next week|last month|past month|this month|next month|last year|this year|next year)\b"
+        )
+        .find_iter(trimmed)
+        {
+            if overlaps(&m.range(), &blocked) {
+                continue;
             }
-            "前天" | "day before yesterday" => {
-                let d = today - Duration::days(2);
-                (d, d.succ_opt()?, "relative_day")
+            let tok = m.as_str().to_ascii_lowercase();
+            let (start, end, kind) = match tok.as_str() {
+                "大前天" => {
+                    let d = today - Duration::days(3);
+                    (d, d.succ_opt()?, "relative_day")
+                }
+                "前天" | "day before yesterday" => {
+                    let d = today - Duration::days(2);
+                    (d, d.succ_opt()?, "relative_day")
+                }
+                "昨天" | "昨日" | "yesterday" => {
+                    let d = today - Duration::days(1);
+                    (d, d.succ_opt()?, "relative_day")
+                }
+                "今天" | "今日" | "today" => (today, today.succ_opt()?, "relative_day"),
+                "明天" | "明日" | "tomorrow" => {
+                    let d = today + Duration::days(1);
+                    (d, d.succ_opt()?, "relative_day")
+                }
+                "后天" => {
+                    let d = today + Duration::days(2);
+                    (d, d.succ_opt()?, "relative_day")
+                }
+                "上周" | "上一周" | "上星期" | "last week" => {
+                    let monday = today
+                        - Duration::days(i64::from(today.weekday().num_days_from_monday()) + 7);
+                    (monday, monday + Duration::days(7), "relative_week")
+                }
+                "past week" => (today - Duration::days(6), today.succ_opt()?, "relative_week"),
+                "本周" | "这周" | "这一周" | "本星期" | "这星期" | "this week" => {
+                    let monday =
+                        today - Duration::days(i64::from(today.weekday().num_days_from_monday()));
+                    (monday, monday + Duration::days(7), "relative_week")
+                }
+                "下周" | "下一周" | "下星期" | "next week" => {
+                    let monday =
+                        today - Duration::days(i64::from(today.weekday().num_days_from_monday()))
+                            + Duration::days(7);
+                    (monday, monday + Duration::days(7), "relative_week")
+                }
+                "上个月" | "上月" | "last month" => {
+                    let start = prev_month_first(today.year(), today.month())?;
+                    let end = NaiveDate::from_ymd_opt(today.year(), today.month(), 1)?;
+                    (start, end, "relative_month")
+                }
+                "past month" => (
+                    today - Duration::days(29),
+                    today.succ_opt()?,
+                    "relative_month",
+                ),
+                "本月" | "这个月" | "本个月" | "this month" => {
+                    let start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1)?;
+                    let end = next_month_first(today.year(), today.month())?;
+                    (start, end, "relative_month")
+                }
+                "下个月" | "下月" | "next month" => {
+                    let start = next_month_first(today.year(), today.month())?;
+                    let end = next_month_first(start.year(), start.month())?;
+                    (start, end, "relative_month")
+                }
+                "前年" => (
+                    NaiveDate::from_ymd_opt(today.year() - 2, 1, 1)?,
+                    NaiveDate::from_ymd_opt(today.year() - 1, 1, 1)?,
+                    "relative_year",
+                ),
+                "去年" | "last year" => (
+                    NaiveDate::from_ymd_opt(today.year() - 1, 1, 1)?,
+                    NaiveDate::from_ymd_opt(today.year(), 1, 1)?,
+                    "relative_year",
+                ),
+                "今年" | "this year" => (
+                    NaiveDate::from_ymd_opt(today.year(), 1, 1)?,
+                    NaiveDate::from_ymd_opt(today.year() + 1, 1, 1)?,
+                    "relative_year",
+                ),
+                "明年" | "next year" => (
+                    NaiveDate::from_ymd_opt(today.year() + 1, 1, 1)?,
+                    NaiveDate::from_ymd_opt(today.year() + 2, 1, 1)?,
+                    "relative_year",
+                ),
+                _ => continue,
+            };
+            if let Some(w) = day_window(start, end, offset, kind) {
+                return Some(w);
             }
-            "昨天" | "昨日" | "yesterday" => {
-                let d = today - Duration::days(1);
-                (d, d.succ_opt()?, "relative_day")
-            }
-            "今天" | "今日" | "today" => (today, today.succ_opt()?, "relative_day"),
-            "明天" | "明日" | "tomorrow" => {
-                let d = today + Duration::days(1);
-                (d, d.succ_opt()?, "relative_day")
-            }
-            "后天" => {
-                let d = today + Duration::days(2);
-                (d, d.succ_opt()?, "relative_day")
-            }
-            "上周" | "上一周" | "上星期" | "last week" => {
-                let monday =
-                    today - Duration::days(i64::from(today.weekday().num_days_from_monday()) + 7);
-                (monday, monday + Duration::days(7), "relative_week")
-            }
-            "past week" => (today - Duration::days(6), today.succ_opt()?, "relative_week"),
-            "本周" | "这周" | "这一周" | "本星期" | "这星期" | "this week" => {
-                let monday =
-                    today - Duration::days(i64::from(today.weekday().num_days_from_monday()));
-                (monday, monday + Duration::days(7), "relative_week")
-            }
-            "下周" | "下一周" | "下星期" | "next week" => {
-                let monday =
-                    today - Duration::days(i64::from(today.weekday().num_days_from_monday()))
-                        + Duration::days(7);
-                (monday, monday + Duration::days(7), "relative_week")
-            }
-            "上个月" | "上月" | "last month" => {
-                let start = prev_month_first(today.year(), today.month())?;
-                let end = NaiveDate::from_ymd_opt(today.year(), today.month(), 1)?;
-                (start, end, "relative_month")
-            }
-            "past month" => (
-                today - Duration::days(29),
-                today.succ_opt()?,
-                "relative_month",
-            ),
-            "本月" | "这个月" | "本个月" | "this month" => {
-                let start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1)?;
-                let end = next_month_first(today.year(), today.month())?;
-                (start, end, "relative_month")
-            }
-            "下个月" | "下月" | "next month" => {
-                let start = next_month_first(today.year(), today.month())?;
-                let end = next_month_first(start.year(), start.month())?;
-                (start, end, "relative_month")
-            }
-            "前年" => (
-                NaiveDate::from_ymd_opt(today.year() - 2, 1, 1)?,
-                NaiveDate::from_ymd_opt(today.year() - 1, 1, 1)?,
-                "relative_year",
-            ),
-            "去年" | "last year" => (
-                NaiveDate::from_ymd_opt(today.year() - 1, 1, 1)?,
-                NaiveDate::from_ymd_opt(today.year(), 1, 1)?,
-                "relative_year",
-            ),
-            "今年" | "this year" => (
-                NaiveDate::from_ymd_opt(today.year(), 1, 1)?,
-                NaiveDate::from_ymd_opt(today.year() + 1, 1, 1)?,
-                "relative_year",
-            ),
-            "明年" | "next year" => (
-                NaiveDate::from_ymd_opt(today.year() + 1, 1, 1)?,
-                NaiveDate::from_ymd_opt(today.year() + 2, 1, 1)?,
-                "relative_year",
-            ),
-            _ => continue,
-        };
-        if let Some(w) = day_window(start, end, offset, kind) {
-            return Some(w);
         }
     }
 
     // 7. Explicit month-only (`in March`, `during Feb`, `3月`, `三月`).
-    for cap in re!(
-        r"(?i)\b(?:in|during|from|for|of)\s+(?P<m>january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\b"
-    )
-    .captures_iter(trimmed)
-    {
-        let full = cap.get(0)?;
-        if overlaps(&full.range(), &blocked) {
-            continue;
-        }
-        let Some(m) = parse_en_month(&cap["m"]) else {
-            continue;
-        };
-        let y = resolve_month_only_year(today, m);
-        if let Some(start) = NaiveDate::from_ymd_opt(y, m, 1)
-            && let Some(end) = next_month_first(y, m)
-            && let Some(w) = day_window(start, end, offset, "explicit_month")
+    if has_ascii_alpha {
+        for cap in re!(
+            r"(?i)\b(?:in|during|from|for|of)\s+(?P<m>january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\b"
+        )
+        .captures_iter(trimmed)
         {
-            return Some(w);
+            let full = cap.get(0)?;
+            if overlaps(&full.range(), &blocked) {
+                continue;
+            }
+            let Some(m) = parse_en_month(&cap["m"]) else {
+                continue;
+            };
+            let y = resolve_month_only_year(today, m);
+            if let Some(start) = NaiveDate::from_ymd_opt(y, m, 1)
+                && let Some(end) = next_month_first(y, m)
+                && let Some(w) = day_window(start, end, offset, "explicit_month")
+            {
+                return Some(w);
+            }
         }
     }
-    for cap in
-        re!(r"(?P<m>1[0-2]|[1-9]|十[一二]|[一二三四五六七八九十])月(?:份)?").captures_iter(trimmed)
-    {
-        let full = cap.get(0)?;
-        if overlaps(&full.range(), &blocked) {
-            continue;
-        }
-        let prefix = &trimmed[..full.start()];
-        if prefix.ends_with(|c: char| {
-            c.is_ascii_digit()
-                || matches!(
-                    c,
-                    '个' | '上' | '本' | '这' | '下' | '几' | '每' | '满' | '半' | '多' | '两'
-                )
-        }) {
-            continue;
-        }
-        let Some(m) = parse_zh_month(&cap["m"]) else {
-            continue;
-        };
-        let y = resolve_month_only_year(today, m);
-        if let Some(start) = NaiveDate::from_ymd_opt(y, m, 1)
-            && let Some(end) = next_month_first(y, m)
-            && let Some(w) = day_window(start, end, offset, "explicit_month")
+    if has_zh_date && trimmed.contains('月') {
+        for cap in re!(r"(?P<m>1[0-2]|[1-9]|十[一二]|[一二三四五六七八九十])月(?:份)?")
+            .captures_iter(trimmed)
         {
-            return Some(w);
+            let full = cap.get(0)?;
+            if overlaps(&full.range(), &blocked) {
+                continue;
+            }
+            let prefix = &trimmed[..full.start()];
+            if prefix.ends_with(|c: char| {
+                c.is_ascii_digit()
+                    || matches!(
+                        c,
+                        '个' | '上' | '本' | '这' | '下' | '几' | '每' | '满' | '半' | '多' | '两'
+                    )
+            }) {
+                continue;
+            }
+            let Some(m) = parse_zh_month(&cap["m"]) else {
+                continue;
+            };
+            let y = resolve_month_only_year(today, m);
+            if let Some(start) = NaiveDate::from_ymd_opt(y, m, 1)
+                && let Some(end) = next_month_first(y, m)
+                && let Some(w) = day_window(start, end, offset, "explicit_month")
+            {
+                return Some(w);
+            }
         }
     }
 
     // 8. Explicit year-only (`2025年`, `in 2025`, `during 2026`).
-    for cap in re!(r"(?P<y>(?:19[7-9]\d|20\d\d|2100))年").captures_iter(trimmed) {
-        let full = cap.get(0)?;
-        if overlaps(&full.range(), &blocked)
-            || trimmed[..full.start()].ends_with(|c: char| c.is_ascii_digit())
-        {
-            continue;
-        }
-        let y: i32 = cap["y"].parse().ok()?;
-        if let Some(start) = NaiveDate::from_ymd_opt(y, 1, 1)
-            && let Some(end) = NaiveDate::from_ymd_opt(y + 1, 1, 1)
-            && let Some(w) = day_window(start, end, offset, "explicit_year")
-        {
-            return Some(w);
+    if has_digit && trimmed.contains('年') {
+        for cap in re!(r"(?P<y>(?:19[7-9]\d|20\d\d|2100))年").captures_iter(trimmed) {
+            let full = cap.get(0)?;
+            if overlaps(&full.range(), &blocked)
+                || trimmed[..full.start()].ends_with(|c: char| c.is_ascii_digit())
+            {
+                continue;
+            }
+            let y: i32 = cap["y"].parse().ok()?;
+            if let Some(start) = NaiveDate::from_ymd_opt(y, 1, 1)
+                && let Some(end) = NaiveDate::from_ymd_opt(y + 1, 1, 1)
+                && let Some(w) = day_window(start, end, offset, "explicit_year")
+            {
+                return Some(w);
+            }
         }
     }
-    for cap in re!(r"(?i)\b(?:in|during|from|since)\s+(?P<y>(?:19[7-9]\d|20\d\d|2100))\b")
-        .captures_iter(trimmed)
-    {
-        let full = cap.get(0)?;
-        if overlaps(&full.range(), &blocked) {
-            continue;
-        }
-        if trimmed[full.end()..].starts_with(['-', '/', '.']) {
-            continue;
-        }
-        let y: i32 = cap["y"].parse().ok()?;
-        if let Some(start) = NaiveDate::from_ymd_opt(y, 1, 1)
-            && let Some(end) = NaiveDate::from_ymd_opt(y + 1, 1, 1)
-            && let Some(w) = day_window(start, end, offset, "explicit_year")
+    if has_ascii_alpha && has_digit {
+        for cap in re!(r"(?i)\b(?:in|during|from|since)\s+(?P<y>(?:19[7-9]\d|20\d\d|2100))\b")
+            .captures_iter(trimmed)
         {
-            return Some(w);
+            let full = cap.get(0)?;
+            if overlaps(&full.range(), &blocked) {
+                continue;
+            }
+            if trimmed[full.end()..].starts_with(['-', '/', '.']) {
+                continue;
+            }
+            let y: i32 = cap["y"].parse().ok()?;
+            if let Some(start) = NaiveDate::from_ymd_opt(y, 1, 1)
+                && let Some(end) = NaiveDate::from_ymd_opt(y + 1, 1, 1)
+                && let Some(w) = day_window(start, end, offset, "explicit_year")
+            {
+                return Some(w);
+            }
         }
     }
 

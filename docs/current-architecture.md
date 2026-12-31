@@ -260,3 +260,28 @@ Windows Python 3.14 上，用 10,000 条合成原话和 2,000 条带引用的情
 3. **量化增量向量索引（`crates/models/src/vector/`）**：`Models::vector_hits` 返回余弦相似度 `(id, similarity)` 并接入 `context_scored`；HNSW 支持 `F32`/`F16`/`I8` 量化（默认 `F16`），SQLite `ann_embeddings` 保持权威 f32；批量加载与在线增量增删替代全量重建；流式 SHA-256 校验与保存/加载消除 2× 峰值内存且不跨调用持有 Windows 文件句柄。
 4. **多协议模型层与混合路由（`crates/models/src/provider/`）**：引入 `ChatProvider` / `EmbeddingProvider` / `RerankProvider` trait 与 `Protocol`（`openai` / `ollama` / `anthropic` / `gemini`）、结构化 JSON Schema 输出及降级、可配置超时与遵循 #335 租约/时间边界的 429/5xx 退避重试、`rerank` 任务槽、按任务×隐私层混合路由及 `Models::probe` / `probe_all` 探测；保持 0.6 配置与 `desktop-models.json` 向后兼容。
 5. **标准对外接口、宿主注册表与 CLI（`crates/host/src/{server,adapters}/`、`apps/cli`）**：同一回环监听端口同时提供加密 `/rpc`（HTTP/1.1 Keep-Alive + 8 线程工作池 + `KeyCache`）、REST `/v1/*`（含 OpenAPI 3.1 [openapi.yaml](openapi.yaml)）和 Streamable HTTP `/mcp`（含只读 Resources、双语工具和 `capture` 权限写工具）；14 个宿主接入统一由 `HostAdapter` 静态注册表驱动，附带 Claude Code `PreCompact` 钩子与 [integrations/](../integrations/README.md) 可移植技能/插件模板；CLI 支持 `EVERNOOK_DATA_DIR`、`--format json|text`、`recall`、`remember`、`facts`、`doctor` 与 `models test`。
+
+## 0.7 架构演进（Stage 3）
+
+Stage 3 在不引入独立图数据库、不放松隐私边界的前提下，补齐了实体图谱检索、时间意图路由、无正文全文索引、跨编码器重排、沉淀前向检索与类型化客户端 SDK：
+
+1. **SQLite 原生双时态实体图谱与时间路由（`crates/storage/src/migrations.rs`、`crates/memory/src/{entities,pipeline/temporal}.rs`）**：`user_version` 2 → 3 新增五张可重建派生表 `entities`、`entity_aliases`、`entity_mentions`、`entity_edges`（带 `valid_from` / `invalid_at` / `known_at`）与 `memory_links`，全部通过 `ON DELETE CASCADE` 绑定至 `memories(id)` 且约束 `privacy IN (0, 1)`，Secret 永不入图。提供确定性抽取器（中英文别名/代号/专名/关系）与可选 `EntityExtractor` 模型桥接、两跳个性化 PageRank 图检索通道、增量更新与快速批量 `rebuild_graph`，以及 `entity` / `entity_timeline` 查询和观察台 `entities` / `entity_detail` 目录视图。`temporal.rs` 新增零模型查询意图路由（精确编号、绝对/相对时间窗）和 `context(as_of=...)` 时点视图；对无时间线索查询做轻量前置守卫，避免冷进程编译未使用的 Unicode 正则自动机。
+2. **无正文 FTS5 与变更日志清理（`crates/storage`、`apps/cli/src/service.rs`）**：`user_version` 3 → 4 将 `original_search` 与 `memory_search` 迁移为 `USING fts5(terms, content='', contentless_delete=1)`，以 `evidence.rowid` 和 `memories.seq` 作为键并在打开旧库时自动从原始表重建，不再在 FTS5 `_content` 中重复存放十六进制词元串；删除/撤回直接按 rowid 清理倒排表。长驻服务每 30 分钟定期执行水位安全的 `prune_catalog_changes(10_000)`，保留最新 `seq` 游标不回退。既有 v3 库原地升级后释放的页可供后续写入复用，需要立刻回收磁盘文件体积时可执行 `VACUUM` 或备份恢复；新建 v4 库直接获得精简体积。
+3. **重排、模型实体抽取与运行时 AVX2 SIMD（`crates/models/src/{rerank_bridge,extract,vector/simd}.rs`）**：`ModelReranker` 将 `RerankProvider` 接入 `Models::context`（含严格候选 ID 白名单、超时与故障静默回退）；`ModelEntityExtractor` 实现 `evernook_memory::EntityExtractor`，对模型输出做原文跨度核验与隐私边界过滤；`vector/simd.rs` 用零外部依赖的运行时分发 AVX2+FMA 替代受 MSVC 限制的第三方 SIMD 特性，加速冷态 F16/I8/F32 向量点积与构建。
+4. **沉淀前向检索、确定性去重、梦境反思与精简提示（`crates/models/src/jobs/{reconcile,reflect}.rs`、`prompt.rs`）**：微沉淀与每日梦境在选材阶段通过语义向量 + 实体图谱前向拉取历史相关事实与情景；发布前以规范化正文 + 余弦相似度 ≥ 0.95 执行确定性去重；可选 `reflect: true` 在每日梦境中检测冲突并生成待审 `dispute` 提案（永不自动覆盖或自动采纳）；支持 `prompt_profile: "compact"` 压缩规则提示词体积。
+5. **Rust SDK、扩展 REST/MCP、桌面与观察台 UI（`crates/sdk`、`crates/host`、`apps/{cli,desktop}`）**：新增 `evernook-sdk`（远程 `EverNookClient` 与内嵌 `EmbeddedEngine`）及 [integrations/sdk/README.md](../integrations/sdk/README.md) 的 `curl` / TypeScript / Python 示例；REST 新增 `POST /v1/items`、`GET /v1/entities/{entity}`、`GET /v1/entities/{entity}/timeline` 并同步更新 [openapi.yaml](openapi.yaml)；MCP 新增 `read_items`、`entity` 工具及 `recall` 的 `detail` / `as_of` 参数；桌面“整理与模型”支持多协议按任务×隐私混合路由、连通探测与 `prompt_profile` / `reflect` 配置；观察台新增实体探索视图；CLI 新增 `evernook entity`、`evernook graph rebuild`、`evernook models list`；Maneki 验收测试夹具迁移至纯 Rust 环回服务，移除 Node 夹具脚本。
+
+### Stage 3 本机实测与验收边界（Windows x64，Release）
+
+以下全部为合成数据上的本机实测，不替代真实多日使用、线上大模型回答质量或并发写压力测试。
+
+| 指标 | 目标 / 预算 | Stage 3 实测 | 测量条件与边界 |
+| --- | --- | --- | --- |
+| 核心服务工作集（WS） | ≤ 20 MiB | **15.21 MiB**（私有提交 **6.71 MiB**） | `evernook-bench --enforce`，5 个并行 MCP，三次采样全部 `in_budget=true` |
+| 单个独立 MCP 工作集 | ≤ 8 MiB | **5.83–5.84 MiB**（私有提交 **1.04–1.07 MiB**） | 同上，独立 `evernook-mcp.exe`（1.51 MiB） |
+| 6 进程总工作集 | ≤ 60 MiB | **44.38–44.39 MiB**（私有提交合计 **11.97 MiB**） | 1 核心 + 5 MCP；不含桌面 WebView2 与外部宿主 |
+| `evernook-bench` 50 次召回 | — | p50 **1.55 ms** / p95 **1.73 ms** | 小库回环加密 RPC；服务监听 130 ms |
+| `scale-v1` 10k 原话 + 2k 情景召回 | p95 ≤ 200 ms | p50 **3.22 ms** / p95 **5.46 ms** / max **5.81 ms** | `evernook-scale`，4 类中文查询 100 次核验全过，纯词法回环加密 RPC |
+| 10k 记忆实体图谱重建与查询 | — | `rebuild` **875 ms**，`context` **87 ms**，`entity` **5 ms** | Release 合成 10k 记忆测试（204 实体、10,003 提及、75,986 关联）；100 次增量写入 92 ms（0.92 ms/条） |
+| v3 → v4 无正文 FTS5 磁盘体积 | 显著减小 | `scale-v1` **25.92 → 9.17 MiB（-64.6%）**；长文 10k **41.49 → 14.92 MiB（-64.0%）** | SQLite 3.50.4 上 `wal_checkpoint(TRUNCATE)` + `VACUUM` 后对比；FTS 占比减少 83.4%–84.6%，存量旧库原地升级需 `VACUUM` 才缩减文件大小 |
+| Release 二进制体积 | — | `evernook.exe` **6.21 MiB**，`evernook-mcp.exe` **1.51 MiB** | `opt-level="s"`、`lto="thin"`、`codegen-units=1`、`strip=true` |

@@ -101,8 +101,9 @@ $read.files
 
 同一本机回环监听端口（`127.0.0.1`）在保留既有加密 `POST /rpc` 的同时，提供标准化 HTTP 接口。全部路由共享同一套 `clients` 凭据作用域，并严格校对精确 `Host` 与拒绝浏览器 `Origin` 请求：
 
-- **REST v1**（`Authorization: Bearer <token>`）：`GET /v1/health`、`GET /v1/openapi.json`（对应仓库中的 [openapi.yaml](openapi.yaml)）、`POST /v1/recall`（默认 `egress=true`，支持 `detail=index|summary|full`）、`GET /v1/map`、`GET /v1/topics/{topic}`、`GET /v1/facts/{slot}`、`POST /v1/turns`、`POST /v1/evidence`、`GET /v1/evidence/{id}`、`GET /v1/proposals`、`POST /v1/proposals/{id}/decision`（仅 `confirm` 权限）、`GET /v1/changes`。统一返回 `{error:{code,message}}` 错误信封。
-- **MCP Streamable HTTP**（`POST/GET/DELETE /mcp`，`Authorization: Bearer <token>` + `Mcp-Session-Id`）：与 stdio MCP 共用工具与呈现层，新增只读 MCP Resources（`evernook://views/{soul,user,active,memory}` 与 `evernook://topics/{topic}`）和中英双语工具说明。默认仅暴露 4 个只读工具；仅当令牌具备 `capture` 权限时，才开放作用域受限的 `remember`、`propose_fact`（仅创建待审提案，永不自动采纳）与 `forget`（仅逻辑隐藏调用者本人非 Secret 原话）。
+- **REST v1**（`Authorization: Bearer <token>`）：`GET /v1/health`、`GET /v1/openapi.json`（对应仓库中的 [openapi.yaml](openapi.yaml)）、`POST /v1/recall`（默认 `egress=true`，支持 `detail=index|summary|full` 与 `as_of` 时点视图）、`POST /v1/items`（按 ID 批量回读完整记忆与可选引文）、`GET /v1/entities/{entity}`、`GET /v1/entities/{entity}/timeline`、`GET /v1/map`、`GET /v1/topics/{topic}`、`GET /v1/facts/{slot}`、`POST /v1/turns`、`POST /v1/evidence`、`GET /v1/evidence/{id}`、`GET /v1/proposals`、`POST /v1/proposals/{id}/decision`（仅 `confirm` 权限）、`GET /v1/changes`。统一返回 `{error:{code,message}}` 错误信封。
+- **MCP Streamable HTTP**（`POST/GET/DELETE /mcp`，`Authorization: Bearer <token>` + `Mcp-Session-Id`）：与 stdio MCP 共用工具与呈现层，新增只读 MCP Resources（`evernook://views/{soul,user,active,memory}` 与 `evernook://topics/{topic}`）和中英双语工具说明。默认仅暴露 6 个只读工具（`recall`、`read_items`、`entity`、`memory_map`、`read_topic`、`read_fact`）；仅当令牌具备 `capture` 权限时，才开放作用域受限的 `remember`、`propose_fact`（仅创建待审提案，永不自动采纳）与 `forget`（仅逻辑隐藏调用者本人非 Secret 原话）。
+- **SDK 与客户端示例**：Rust 宿主可直接使用工作区内的 [evernook-sdk](../crates/sdk/src/lib.rs)（支持远程回环 `EverNookClient` 与内嵌本地账本 `EmbeddedEngine`）；`curl`、TypeScript 与 Python 调用示例见 [integrations/sdk/README.md](../integrations/sdk/README.md)。
 
 ### 自选采集范围
 
@@ -175,7 +176,9 @@ MCP 使用标准输入输出，每行一条 JSON-RPC 消息。工具只读，强
 
 | 工具 | 可用参数 | 默认字节预算 |
 | --- | --- | --- |
-| `recall` | 必填 `query`。可选 `topic`、`deep`、`format`、`budget`。`format` 可用 `json`（默认）或 `markdown` | 16,384 |
+| `recall` | 必填 `query`。可选 `topic`、`deep`、`detail`（`index`/`summary`/`full`）、`as_of`、`format`、`budget`。`format` 可用 `json`（默认）或 `markdown` | 16,384 |
+| `read_items` | 必填 `ids`（记忆 ID 列表）。可选 `include_quotes`、`budget`，用于从 L0/L1 索引按需批量回读完整正文与引文 | 16,384 |
+| `entity` | 必填 `entity`（实体名或别名）。可选 `timeline`（是否按双时态时间线返回）、`as_of`、`include_historical`、`limit`、`budget` | 8,192 |
 | `memory_map` | 可选 `budget`，用于浏览允许查看的主题及摘录 | 4,096 |
 | `read_topic` | 必填 `topic`。可选 `memory_id`、`budget`。指定条目可按当前权限核对引文 | 8,192 |
 | `read_fact` | 必填 `slot`。可选 `valid_at`、`known_at`、`previous`、`previous_for`、`include_quotes`、`budget` | 8,192 |
@@ -321,7 +324,10 @@ Rust 宿主用 `evernook_host::Client::new(port, token)?` 建立客户端，调�
 | stream.read | session、source，可选 branch | capture |
 | session.end | session，可选 branch | capture |
 | pin | evidence，来自当前入口的用户原话 ID | capture |
-| context | query，可选 topic、budget、deep、egress、remote_embedding、exclude_evidence、matched_profiles | recall |
+| context | query，可选 topic、budget、deep、egress、remote_embedding、exclude_evidence、matched_profiles、detail、as_of、similarity_floor | recall |
+| read_items | ids，可选 include_quotes、budget、egress。批量读取指定可见记忆与可选引文 | recall |
+| entity | entity，可选 limit、budget、egress。按规范名或别名查实体、关联记忆与关系边 | recall |
+| entity_timeline | entity，可选 as_of、include_historical、limit、budget、egress。查实体双时态时间线 | recall |
 | memory_map | 可选 budget、egress。返回当前可见主题、数量、更新时间和摘录 | recall |
 | read_topic | topic，可选 budget、egress。列表最多返回 50 条当前记忆。带 memory_id 时按该主题的当前可见版本返回 quotes（来源 id、角色、时间、起止字符、引文）。条目失效或不可读返回空列表 | recall |
 | read_fact | slot，可用 fact_key 或已知槽。可选 valid_at、known_at、previous、previous_for、include_quotes、budget、egress。单轮宿主可用 exclude_evidence 排除与追问完全相同的用户发言 | recall |
@@ -433,6 +439,7 @@ const bundle = await rpc(executable, port, readerToken, "context", {
 | evidence_detail、memory_detail | 以 id 取原话全文或记忆详情。直接引文有证据 ID 与字符起止位置。basis 是模型生成时用到的可见输入，可能多于直接引文。 |
 | related、fact_versions、fact_dependencies | 用原话 id 反查关联记忆。用 slot 查看同一事实历次版本。用记忆 id 翻查所依赖的事实版本。 |
 | graph | 返回当前授权范围内的记忆、主题与可见原话节点，以及引文、背景、演变修订、事实依赖与梦境融合边。支持 state、kind、topic、focus_id（按记忆或原话 ID 聚焦有界局部子图）与 limit（1–120，默认 60）。 |
+| entities、entity_detail | 列出当前授权范围内的派生实体、别名、提及与关系边；按实体 id 查关联记忆与双时态关系详情。 |
 | changes | 携带上次 next_cursor 读取新增、移除和派生视图失效。limit 为 1–100，默认为 50。 |
 | runs | 需要 browse_jobs。支持 kind、state、run_id、cursor，limit 为 1–25，默认为 20。返回开始、结果、重试时间，转换和校验阶段丢弃数量，以及当前可见的输入、上下文和产出 ID。输入关联记录本次调用所选材料。提供方超时等情况下无法据此判断远端是否已收到材料。尚未提交结果时计数为空。 |
 
