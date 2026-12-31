@@ -2,9 +2,9 @@
 use evernook_host::serve;
 use evernook_memory::{self as memory, propose};
 use evernook_sdk::{
-    DetailLevel, EmbeddedEngine, EntityQuery, EntityTimelineQuery, EverNookClient, EvidenceRequest,
-    FactQuery, ProposalDecisionRequest, ReadItemsRequest, RecallRequest, Result, TopicQuery,
-    TurnRequest,
+    CatalogDetail, CatalogQuery, CatalogResource, DetailLevel, EmbeddedEngine, EntityQuery,
+    EntityTimelineQuery, EverNookClient, EvidenceRequest, FactQuery, ProposalDecisionRequest,
+    ReadItemsRequest, RecallRequest, Result, TopicQuery, TurnRequest,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -245,6 +245,58 @@ fn loopback_rest_client_covers_all_typed_endpoints_and_keep_alive() -> Result<()
     let changes = browser.changes(None, Some(10))?;
     assert!(!changes.items.is_empty());
 
+    Ok(())
+}
+
+#[test]
+fn catalog_resumes_pruned_feed_without_skipping_concurrent_changes() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let engine = EmbeddedEngine::create(tmp.path().join("sdk-rescan"))?;
+    let token = engine.pair("browser", &["browse"])?;
+    let reader = engine.pair("reader", &["recall"])?;
+    let writer = engine.pair("writer", &["capture"])?;
+    let save = |id: &str| engine.capture_evidence(&writer, &EvidenceRequest::user("s", id, id));
+    let ledger = engine.ledger().clone();
+    let server = serve(engine.ledger(), 0, move |token, op, args| {
+        memory::rpc(&ledger, token, op, args)
+    })?;
+    let client = EverNookClient::new(server.port(), &token)?;
+    let stale = client.changes(None, None)?.next_cursor;
+    save("alpha")?;
+    save("beta")?;
+    engine.owner_note("private note", "private")?;
+    assert!(engine.ledger().prune_catalog_changes(1)? > 0);
+    for cursor in [None, Some(stale.as_str())] {
+        assert_eq!(
+            client.changes(cursor, None).unwrap_err().0,
+            "invalid_cursor"
+        );
+    }
+    let mut query = CatalogQuery::new(CatalogResource::Evidence);
+    query.limit = Some(1);
+    assert_eq!(
+        EverNookClient::new(server.port(), &reader)?
+            .catalog(&query)
+            .unwrap_err()
+            .0,
+        "permission_denied"
+    );
+    let first = client.catalog(&query)?;
+    assert_eq!(first.total, 2);
+    assert_eq!(first.items.len(), 1);
+    assert!(first.next_cursor.is_some());
+    assert_eq!(engine.catalog(&token, &query)?.checkpoint, first.checkpoint);
+    let concurrent = save("gamma")?;
+    query.cursor = first.next_cursor;
+    let second = client.catalog(&query)?;
+    assert!(second.next_cursor.is_none());
+    assert_eq!(second.items.len(), 1);
+    assert_ne!(second.items[0]["id"], first.items[0]["id"]);
+    let delta = client.changes(Some(&first.checkpoint), None)?;
+    assert!(delta.items.iter().any(|item| item["id"] == concurrent.id));
+    let detail = CatalogDetail::EvidenceDetail { id: concurrent.id };
+    assert_eq!(client.catalog_detail(&detail)?["text"], "gamma");
+    assert_eq!(engine.catalog_detail(&token, &detail)?["text"], "gamma");
     Ok(())
 }
 

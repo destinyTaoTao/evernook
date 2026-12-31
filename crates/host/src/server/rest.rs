@@ -25,6 +25,7 @@ pub(crate) const ROUTES: &[(&str, &str)] = &[
     ("GET", "/v1/evidence/{id}"),
     ("GET", "/v1/proposals"),
     ("POST", "/v1/proposals/{id}/decision"),
+    ("POST", "/v1/catalog"),
     ("GET", "/v1/changes"),
     ("POST", "/mcp"),
     ("GET", "/mcp"),
@@ -297,6 +298,18 @@ fn dispatch_route(
             let accept = map.get("accept").and_then(Value::as_bool).unwrap_or(true);
             dispatch(token, "proposal.decide", &args)?;
             Ok(json!({"decided": true, "memory_id": id, "accept": accept}))
+        }
+        ["catalog"] => {
+            if method != "POST" {
+                return Err(RouteError::MethodNotAllowed("POST"));
+            }
+            let args = parse_json_object(headers, body)?;
+            match args["resource"].as_str() {
+                Some(
+                    "sessions" | "evidence" | "memories" | "evidence_detail" | "memory_detail",
+                ) => Ok(dispatch(token, "browse", &args)?),
+                _ => Err(Error::from("invalid_arguments").into()),
+            }
         }
         ["changes"] => {
             if method != "GET" {

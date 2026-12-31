@@ -171,6 +171,16 @@ impl EmbeddedEngine {
         })
     }
 
+    pub fn catalog(&self, token: &str, req: &CatalogQuery) -> Result<CatalogPage> {
+        let raw = memory::rpc(&self.ledger, token, "browse", &serde_json::to_value(req)?)?;
+        Ok(serde_json::from_value(raw)?)
+    }
+
+    pub fn catalog_detail(&self, token: &str, req: &CatalogDetail) -> Result<Value> {
+        let raw = memory::rpc(&self.ledger, token, "browse", &serde_json::to_value(req)?)?;
+        Ok(raw)
+    }
+
     pub fn changes(
         &self,
         token: &str,

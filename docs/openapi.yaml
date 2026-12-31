@@ -645,6 +645,51 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/Conflict"
+  /v1/catalog:
+    post:
+      operationId: browseCatalog
+      summary: Read a scoped catalog page or detail with its change checkpoint
+      description: Requires browse scope. After invalid_cursor rescan the catalog and poll /v1/changes from the first page checkpoint.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [resource]
+              properties:
+                resource:
+                  type: string
+                  enum: [sessions, evidence, memories, evidence_detail, memory_detail]
+                id:
+                  type: string
+                  description: Required for details only
+                cursor:
+                  type: string
+                limit:
+                  type: integer
+                  minimum: 1
+                  maximum: 50
+                  default: 25
+                state:
+                  type: string
+                  description: Memories only
+                  enum: [all, current, historical, adopted, pending, rejected]
+      responses:
+        "200":
+          description: Page with items, total, next_cursor and checkpoint or a detail with checkpoint
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
   /v1/changes:
     get:
       operationId: getChanges

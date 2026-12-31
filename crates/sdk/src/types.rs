@@ -469,6 +469,53 @@ pub struct ProposalDecisionResponse {
     pub accept: bool,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogResource {
+    Sessions,
+    Evidence,
+    Memories,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CatalogQuery {
+    pub resource: CatalogResource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+}
+
+impl CatalogQuery {
+    pub fn new(resource: CatalogResource) -> Self {
+        Self {
+            resource,
+            cursor: None,
+            limit: None,
+            state: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CatalogPage {
+    pub items: Vec<Value>,
+    pub total: u64,
+    /// Only use this cursor for the next page of the same query.
+    pub next_cursor: Option<String>,
+    /// Pass the first page's checkpoint to changes() after completing the scan.
+    pub checkpoint: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "resource", rename_all = "snake_case")]
+pub enum CatalogDetail {
+    EvidenceDetail { id: String },
+    MemoryDetail { id: String },
+}
+
 /// Change feed page returned by `GET /v1/changes`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ChangesResponse {

@@ -192,6 +192,14 @@ impl EverNookClient {
         self.post(&path, req)
     }
 
+    pub fn catalog(&self, req: &CatalogQuery) -> Result<CatalogPage> {
+        self.post("/v1/catalog", req)
+    }
+
+    pub fn catalog_detail(&self, req: &CatalogDetail) -> Result<Value> {
+        self.post("/v1/catalog", req)
+    }
+
     pub fn changes(&self, cursor: Option<&str>, limit: Option<i64>) -> Result<ChangesResponse> {
         let mut qs = QueryBuilder::new();
         if let Some(c) = cursor {

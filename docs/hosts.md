@@ -101,7 +101,7 @@ $read.files
 
 同一本机回环监听端口（`127.0.0.1`）在保留既有加密 `POST /rpc` 的同时，提供标准化 HTTP 接口。全部路由共享同一套 `clients` 凭据作用域，并严格校对精确 `Host` 与拒绝浏览器 `Origin` 请求：
 
-- **REST v1**（`Authorization: Bearer <token>`）：`GET /v1/health`、`GET /v1/openapi.json`（对应仓库中的 [openapi.yaml](openapi.yaml)）、`POST /v1/recall`（默认 `egress=true`，支持 `detail=index|summary|full` 与 `as_of` 时点视图）、`POST /v1/items`（按 ID 批量回读完整记忆与可选引文）、`GET /v1/entities/{entity}`、`GET /v1/entities/{entity}/timeline`、`GET /v1/map`、`GET /v1/topics/{topic}`、`GET /v1/facts/{slot}`、`POST /v1/turns`、`POST /v1/evidence`、`GET /v1/evidence/{id}`、`GET /v1/proposals`、`POST /v1/proposals/{id}/decision`（仅 `confirm` 权限）、`GET /v1/changes`。统一返回 `{error:{code,message}}` 错误信封。
+- **REST v1**（`Authorization: Bearer <token>`）：`GET /v1/health`、`GET /v1/openapi.json`（对应仓库中的 [openapi.yaml](openapi.yaml)）、`POST /v1/recall`（默认 `egress=true`，支持 `detail=index|summary|full` 与 `as_of` 时点视图）、`POST /v1/items`（按 ID 批量回读完整记忆与可选引文）、`GET /v1/entities/{entity}`、`GET /v1/entities/{entity}/timeline`、`GET /v1/map`、`GET /v1/topics/{topic}`、`GET /v1/facts/{slot}`、`POST /v1/turns`、`POST /v1/evidence`、`GET /v1/evidence/{id}`、`GET /v1/proposals`、`POST /v1/proposals/{id}/decision`（仅 `confirm` 权限）、`POST /v1/catalog`、`GET /v1/changes`。统一返回 `{error:{code,message}}` 错误信封。
 - **MCP Streamable HTTP**（`POST/GET/DELETE /mcp`，`Authorization: Bearer <token>` + `Mcp-Session-Id`）：与 stdio MCP 共用工具与呈现层，新增只读 MCP Resources（`evernook://views/{soul,user,active,memory}` 与 `evernook://topics/{topic}`）和中英双语工具说明。默认仅暴露 6 个只读工具（`recall`、`read_items`、`entity`、`memory_map`、`read_topic`、`read_fact`）；仅当令牌具备 `capture` 权限时，才开放作用域受限的 `remember`、`propose_fact`（仅创建待审提案，永不自动采纳）与 `forget`（仅逻辑隐藏调用者本人非 Secret 原话）。
 - **SDK 与客户端示例**：Rust 宿主可直接使用工作区内的 [evernook-sdk](../crates/sdk/src/lib.rs)（支持远程回环 `EverNookClient` 与内嵌本地账本 `EmbeddedEngine`）；`curl`、TypeScript 与 Python 调用示例见 [integrations/sdk/README.md](../integrations/sdk/README.md)。
 
@@ -474,6 +474,8 @@ while (true) {
 ~~~
 
 ### 维护本地副本
+
+REST 客户端使用 `POST /v1/catalog`（需要 `browse`）分页读取 `sessions`、`evidence`、`memories`，或通过 `evidence_detail`、`memory_detail` 加 `id` 取得详情。Rust SDK 的 `catalog` 与 `catalog_detail` 提供相同能力。日志裁剪后，过期游标及无游标轮询均可能返回 `invalid_cursor`，此时重新执行下列初扫。目录的 `next_cursor` 只用于翻页，不能用来轮询变更。
 
 1. 先用第一张目录页的 `checkpoint` 作为同步起点，再翻完整个授权范围。初扫结果按 ID 去重。分页之间允许有写入，始终用最早的起点补读变化。对已存在的可用账本，首次接入须从目录初扫取得变更日志建立前的内容。
 2. 顺序拉取 `changes` 直到 `has_more=false`。evidence/upsert 表示重新取详情，若返回 `item_unavailable` 就移除。evidence/remove 直接移除。事件内容不带正文。收到 `refresh_memories=true` 时，重新读取所缓存的记忆、关系、会话和统计，用新集合替换旧集合，才能清理未被直接引用的依赖撤回。越过生效或到期时刻也可能使此标记为真，此时 items 可为空。
