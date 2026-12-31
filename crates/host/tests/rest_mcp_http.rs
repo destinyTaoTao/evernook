@@ -1018,3 +1018,191 @@ fn mcp_streamable_http_supports_sessions_resources_and_strict_write_gating() -> 
 
     Ok(())
 }
+
+#[test]
+fn mcp_forget_rejects_private_and_secret_evidence_owned_by_same_entry() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let ledger = Ledger::create(tmp.path().join("mcp-forget-privacy"))?;
+    ledger.init_vault("synthetic-vault-passphrase")?;
+    let writer_tok = ledger.pair("mcp-writer", &["recall", "capture"])?;
+    let server = start_full_server(&ledger);
+    let port = server.port();
+
+    let normal_id = ledger.capture(
+        &writer_tok,
+        &json!({
+            "session": "priv-s",
+            "source": "n0",
+            "role": "user",
+            "text": "普通样例记录 NORM-101。",
+            "privacy": 0
+        }),
+    )?["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let private_id = ledger.capture(
+        &writer_tok,
+        &json!({
+            "session": "priv-s",
+            "source": "p1",
+            "role": "user",
+            "text": "私密样例记录 PRIV-102。",
+            "privacy": 1
+        }),
+    )?["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let secret_id = ledger.capture(
+        &writer_tok,
+        &json!({
+            "session": "priv-s",
+            "source": "s2",
+            "role": "user",
+            "text": "封存样例记录 SEC-103。",
+            "privacy": 2
+        }),
+    )?["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let init = json_req(
+        port,
+        "POST",
+        "/mcp",
+        Some(&writer_tok),
+        &[],
+        Some(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"})),
+    );
+    assert_eq!(init.status, 200);
+    let sid = init.headers["mcp-session-id"].clone();
+
+    // Private (privacy=1) and Secret (privacy=2) owned by the SAME entry must both
+    // fail identically with not_found and remain unhidden.
+    for (req_id, ev_id) in [(2, &private_id), (3, &secret_id)] {
+        let resp = json_req(
+            port,
+            "POST",
+            "/mcp",
+            Some(&writer_tok),
+            &[("Mcp-Session-Id", &sid)],
+            Some(&json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": "forget", "arguments": {"evidence_id": ev_id}}
+            })),
+        );
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.json()["result"]["isError"], true);
+        let msg = resp.json()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(msg.contains("not_found"), "unexpected error: {msg}");
+    }
+
+    // Normal (privacy=0) owned by the same entry still succeeds.
+    let ok = json_req(
+        port,
+        "POST",
+        "/mcp",
+        Some(&writer_tok),
+        &[("Mcp-Session-Id", &sid)],
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "forget", "arguments": {"evidence_id": normal_id}}
+        })),
+    );
+    assert_eq!(ok.status, 200);
+    assert_eq!(ok.json()["result"]["isError"], false);
+    assert_eq!(ok.json()["result"]["structuredContent"]["suppressed"], true);
+
+    ledger.read(|db| {
+        for (ev_id, expected_hidden) in [(&normal_id, 1), (&private_id, 0), (&secret_id, 0)] {
+            let hidden: i64 =
+                db.query_row("SELECT hidden FROM evidence WHERE id=?", [ev_id], |r| {
+                    r.get(0)
+                })?;
+            assert_eq!(hidden, expected_hidden, "evidence {ev_id}");
+        }
+        Ok(())
+    })?;
+
+    Ok(())
+}
+
+#[test]
+fn duplicate_or_malformed_content_length_rejects_and_closes_keep_alive() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let ledger = Ledger::create(tmp.path().join("cl-smuggle"))?;
+    let tok = ledger.pair("reader", &["recall"])?;
+    let server = start_full_server(&ledger);
+    let port = server.port();
+
+    let smuggled = format!(
+        "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {tok}\r\nConnection: close\r\n\r\n"
+    );
+
+    let bad_headers: &[(&str, &[u8])] = &[
+        (
+            "duplicate_identical",
+            b"Content-Length: 2\r\nContent-Length: 2\r\n",
+        ),
+        (
+            "duplicate_differing",
+            b"Content-Length: 90\r\nContent-Length: 2\r\n",
+        ),
+        ("signed_plus", b"Content-Length: +2\r\n"),
+        ("non_utf8", b"Content-Length: \xff\xfe\r\n"),
+    ];
+
+    for path in ["/v1/recall", "/mcp"] {
+        for (label, cl_block) in bad_headers {
+            let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+            stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+
+            let mut wire = Vec::new();
+            wire.extend_from_slice(
+                format!(
+                    "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nConnection: keep-alive\r\n"
+                )
+                .as_bytes(),
+            );
+            wire.extend_from_slice(cl_block);
+            wire.extend_from_slice(b"\r\n{}");
+            wire.extend_from_slice(smuggled.as_bytes());
+            stream.write_all(&wire)?;
+
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw)?;
+            let text = String::from_utf8_lossy(&raw);
+            assert!(
+                text.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "{path} ({label}): expected 400, got: {text:?}"
+            );
+            assert!(
+                text.contains("Connection: close\r\n"),
+                "{path} ({label}): expected Connection: close, got: {text:?}"
+            );
+            assert!(
+                text.contains("\"invalid_request\""),
+                "{path} ({label}): expected invalid_request code, got: {text:?}"
+            );
+            // Server must close the socket immediately after the single 400 response,
+            // never parsing or responding to the smuggled GET /v1/health request.
+            assert_eq!(
+                text.matches("HTTP/1.1 ").count(),
+                1,
+                "{path} ({label}): smuggled second response detected: {text:?}"
+            );
+        }
+    }
+
+    Ok(())
+}

@@ -202,7 +202,7 @@ impl Backend for DirectBackend<'_> {
             let owned: Option<i64> = db
                 .query_row(
                     "SELECT 1 FROM evidence
-                     WHERE id=?1 AND entry=?2 AND hidden=0 AND privacy<2
+                     WHERE id=?1 AND entry=?2 AND hidden=0 AND privacy=0
                        AND NOT EXISTS (SELECT 1 FROM approval_intents WHERE evidence=evidence.id)",
                     [evidence_id, entry],
                     |r| r.get(0),

@@ -247,3 +247,80 @@ fn loopback_rest_client_covers_all_typed_endpoints_and_keep_alive() -> Result<()
 
     Ok(())
 }
+
+#[test]
+fn client_rejects_header_injection_and_malformed_tokens() {
+    assert_eq!(
+        EverNookClient::new(0, "valid_token").err().unwrap().0,
+        "invalid_port"
+    );
+    let long_token = "a".repeat(129);
+    for bad in [
+        "",
+        "tok\r\nX-Injected: 1",
+        "tok\nnewline",
+        "tok\rcr",
+        "tok space",
+        "tok\ttab",
+        "tok\x7fdel",
+        "非ASCII",
+        long_token.as_str(),
+    ] {
+        assert_eq!(
+            EverNookClient::new(12345, bad).err().unwrap().0,
+            "invalid_token",
+            "expected rejection for token {bad:?}"
+        );
+    }
+    assert!(EverNookClient::new(12345, "Valid_Token-0123456789").is_ok());
+}
+
+#[test]
+fn client_rejects_oversized_response_headers_and_ambiguous_framing() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        thread,
+        time::Duration,
+    };
+
+    let cases: Vec<Vec<u8>> = vec![
+        // 1. Oversized status line with no newline (> 16 KiB).
+        [b"HTTP/1.1 200 ".as_slice(), &vec![b'A'; 32 * 1024]].concat(),
+        // 2. Oversized header line (> 16 KiB).
+        [
+            b"HTTP/1.1 200 OK\r\nX-Big: ".as_slice(),
+            &vec![b'B'; 20 * 1024],
+            b"\r\nContent-Length: 2\r\n\r\n{}",
+        ]
+        .concat(),
+        // 3. Duplicate Content-Length headers.
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+            .to_vec(),
+        // 4. Unsupported Transfer-Encoding header.
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"
+            .to_vec(),
+    ];
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let expected = cases.len();
+    let server = thread::spawn(move || {
+        for payload in cases {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf);
+            let _ = stream.write_all(&payload);
+        }
+    });
+
+    let client = EverNookClient::new(port, "synthetic_token_01")
+        .unwrap()
+        .with_timeout(Duration::from_secs(2));
+    for idx in 0..expected {
+        let err = client.health().unwrap_err();
+        assert_eq!(err.0, "invalid_response", "case #{idx} got {err:?}");
+    }
+    server.join().unwrap();
+}

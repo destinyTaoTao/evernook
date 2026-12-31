@@ -13,8 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use evernook_storage::{DATABASE, Error, Ledger, Result, bounded_text, shared_key, token_hash};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use evernook_storage::{Error, Ledger, Result, bounded_text, shared_key, token_hash};
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use socket2::{Domain, Socket, Type};
 use subtle::ConstantTimeEq;
@@ -29,6 +29,8 @@ const MAX_HEAD: usize = 16 * 1024;
 const MAX_CONNECTIONS: usize = 32;
 const WORKER_POOL_SIZE: usize = 8;
 const TIMEOUT: Duration = Duration::from_secs(10);
+const INITIAL_HEAD_TIMEOUT: Duration = Duration::from_secs(2);
+const INITIAL_EVICT_GRACE: Duration = Duration::from_millis(250);
 const KEEP_ALIVE_IDLE: Duration = Duration::from_secs(15);
 const STOP_POLL: Duration = Duration::from_millis(100);
 const KEY_CACHE_MAX: usize = 256;
@@ -55,7 +57,7 @@ struct TimedRead<S> {
     deadline: Instant,
     stop: Option<Arc<AtomicBool>>,
     evict: Option<Arc<AtomicUsize>>,
-    evict_if_queued: bool,
+    evict_after: Option<Instant>,
     last_timeout: Option<Duration>,
 }
 
@@ -72,7 +74,8 @@ impl<S: Borrow<TcpStream>> Read for TimedRead<S> {
             {
                 return Err(io::ErrorKind::ConnectionAborted.into());
             }
-            if self.evict_if_queued
+            if let Some(after) = self.evict_after
+                && Instant::now() >= after
                 && self
                     .evict
                     .as_ref()
@@ -138,7 +141,7 @@ impl<S: Borrow<TcpStream>> Reader<S> {
                 deadline: Instant::now() + timeout,
                 stop,
                 evict,
-                evict_if_queued: false,
+                evict_after: None,
                 last_timeout: None,
             }),
         }
@@ -148,17 +151,20 @@ impl<S: Borrow<TcpStream>> Reader<S> {
         self.input.get_ref().stream.borrow()
     }
 
-    fn reset_deadline(&mut self, timeout: Duration, evict_if_queued: bool) {
+    fn reset_deadline(&mut self, timeout: Duration, evict_after: Option<Instant>) {
         let inner = self.input.get_mut();
         inner.deadline = Instant::now() + timeout;
-        inner.evict_if_queued = evict_if_queued;
+        inner.evict_after = evict_after;
     }
 
-    fn wait_next_request(&mut self, idle: Duration) -> bool {
+    fn wait_next_request(&mut self, idle: Duration, evict_grace: Duration) -> bool {
         if !self.input.buffer().is_empty() {
             return true;
         }
-        self.reset_deadline(idle, true);
+        let now = Instant::now();
+        let inner = self.input.get_mut();
+        inner.deadline = now + idle;
+        inner.evict_after = Some(now + evict_grace);
         matches!(self.input.fill_buf(), Ok(buf) if !buf.is_empty())
     }
 
@@ -218,10 +224,11 @@ impl<S: Borrow<TcpStream>> Reader<S> {
         if has_header(headers, "Transfer-Encoding") {
             return Err("invalid_request");
         }
-        let Some(raw_len) = header(headers, "Content-Length") else {
+        if !has_header(headers, "Content-Length") {
             return Ok(None);
-        };
-        let length: usize = raw_len.trim().parse().map_err(|_| "invalid_request")?;
+        }
+        let raw_len = header(headers, "Content-Length").ok_or("invalid_request")?;
+        let length = parse_content_length(raw_len).ok_or("invalid_request")?;
         if length == 0 {
             return Ok(Some(Vec::new()));
         }
@@ -239,8 +246,8 @@ impl<S: Borrow<TcpStream>> Reader<S> {
     }
 
     fn fixed_body(&mut self, headers: &[httparse::Header<'_>], limit: usize) -> Result<Vec<u8>> {
-        let length: usize = header(headers, "Content-Length")
-            .and_then(|s| s.parse().ok())
+        let length = header(headers, "Content-Length")
+            .and_then(parse_content_length)
             .ok_or("invalid_response")?;
         if !(1..=limit).contains(&length) || has_header(headers, "Transfer-Encoding") {
             return Err("invalid_response".into());
@@ -331,6 +338,14 @@ fn header<'a>(headers: &'a [httparse::Header<'_>], name: &str) -> Option<&'a str
 
 fn has_header(headers: &[httparse::Header<'_>], name: &str) -> bool {
     headers.iter().any(|h| h.name.eq_ignore_ascii_case(name))
+}
+
+fn parse_content_length(raw: &str) -> Option<usize> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse().ok()
 }
 
 fn connection_has(headers: &[httparse::Header<'_>], token: &str) -> bool {
@@ -425,7 +440,7 @@ impl Client {
         }
         packet.extend_from_slice(&message);
 
-        reader.reset_deadline(self.timeout, false);
+        reader.reset_deadline(self.timeout, None);
         let mut stream = reader.stream();
         if let Err(err) = stream.write_all(&packet) {
             if reused && is_stale_error(err.kind()) {
@@ -523,8 +538,7 @@ struct KeyCache {
 }
 
 struct KeyCacheState {
-    conn: Option<Connection>,
-    data_version: i64,
+    data_version: Option<u64>,
     entries: HashMap<[u8; 32], Arc<Ciphers>>,
 }
 
@@ -533,83 +547,71 @@ impl KeyCache {
         Self {
             ledger,
             state: Mutex::new(KeyCacheState {
-                conn: None,
-                data_version: -1,
+                data_version: None,
                 entries: HashMap::new(),
             }),
         }
     }
 
-    fn open_conn(&self) -> Result<Connection> {
-        // Verify directory, database, sidecar ACLs, and ledger identity first.
-        self.ledger.read(|_| Ok(()))?;
-        let path = self.ledger.root.join(DATABASE);
-        let conn = Connection::open_with_flags(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        conn.busy_timeout(Duration::from_secs(5))?;
-        conn.execute_batch(
-            "PRAGMA query_only=ON; PRAGMA cache_size=-512; PRAGMA temp_store=MEMORY;",
-        )?;
-        Ok(conn)
+    fn clear(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.data_version = None;
+        state.entries.clear();
+    }
+
+    fn load_key(&self, id: &[u8; 32]) -> Result<Option<Arc<Ciphers>>> {
+        let key: Option<[u8; 32]> = self.ledger.read(|db| {
+            let mut stmt = db.prepare_cached("SELECT rpc_key FROM clients WHERE token_hash=?")?;
+            Ok(stmt
+                .query_row([*id], |row| row.get::<_, [u8; 32]>(0))
+                .optional()?)
+        })?;
+        Ok(key.map(|k| Arc::new(Ciphers::new(&k))))
     }
 
     fn get(&self, id: &[u8; 32]) -> Result<Option<Arc<Ciphers>>> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let result = self.lookup(&mut state, id);
-        if result.is_err() {
-            state.conn = None;
-            state.data_version = -1;
-            state.entries.clear();
+        // When unpooled, query through `Ledger::read` directly so every lookup
+        // verifies ACLs/identity without retaining an extra SQLite file handle.
+        if !self.ledger.is_pooled() {
+            self.clear();
+            return self.load_key(id);
         }
-        result
-    }
-
-    fn lookup(&self, state: &mut KeyCacheState, id: &[u8; 32]) -> Result<Option<Arc<Ciphers>>> {
-        if state.conn.is_none() {
-            state.conn = Some(self.open_conn()?);
-            state.data_version = -1;
-            state.entries.clear();
-        }
-        let conn = state.conn.as_mut().expect("opened connection");
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let dv: i64 = tx.query_row("PRAGMA data_version", [], |r| r.get(0))?;
-        if dv != state.data_version {
-            let ident: String = tx
-                .query_row(
-                    "SELECT identity FROM ledger WHERE length(fingerprint_key)=32 AND (SELECT count(*) FROM ledger)=1",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(|_| Error::from("ledger_changed"))?;
-            if ident != self.ledger.identity {
-                return Err("ledger_changed".into());
+        let dv = match self.ledger.data_version() {
+            Ok(dv) => dv,
+            Err(err) => {
+                self.clear();
+                return Err(err);
             }
-            state.entries.clear();
-            state.data_version = dv;
-        }
-        if let Some(ciphers) = state.entries.get(id) {
-            let found = Arc::clone(ciphers);
-            tx.commit()?;
-            return Ok(Some(found));
-        }
-        let key: Option<[u8; 32]> = tx
-            .prepare_cached("SELECT rpc_key FROM clients WHERE token_hash=?")?
-            .query_row([*id], |row| row.get::<_, [u8; 32]>(0))
-            .optional()?;
-        tx.commit()?;
-        let Some(key) = key else {
-            return Ok(None);
         };
-        let ciphers = Arc::new(Ciphers::new(&key));
-        if state.entries.len() >= KEY_CACHE_MAX {
-            state.entries.clear();
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.data_version.is_none_or(|cur| dv > cur) {
+                state.entries.clear();
+                state.data_version = Some(dv);
+            }
+            if state.data_version == Some(dv)
+                && let Some(ciphers) = state.entries.get(id)
+            {
+                return Ok(Some(Arc::clone(ciphers)));
+            }
         }
-        state.entries.insert(*id, Arc::clone(&ciphers));
-        Ok(Some(ciphers))
+        let found = match self.load_key(id) {
+            Ok(found) => found,
+            Err(err) => {
+                self.clear();
+                return Err(err);
+            }
+        };
+        if let Some(ciphers) = &found {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.data_version == Some(dv) {
+                if state.entries.len() >= KEY_CACHE_MAX {
+                    state.entries.clear();
+                }
+                state.entries.insert(*id, Arc::clone(ciphers));
+            }
+        }
+        Ok(found)
     }
 }
 
@@ -840,7 +842,7 @@ fn serve_connection(
     let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
     let mut reader = Reader::new(
         stream,
-        TIMEOUT,
+        INITIAL_HEAD_TIMEOUT,
         Some(Arc::clone(stop)),
         Some(Arc::clone(queued)),
     );
@@ -849,12 +851,17 @@ fn serve_connection(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        if !first {
-            if !reader.wait_next_request(idle_timeout) {
-                break;
-            }
-            reader.reset_deadline(TIMEOUT, false);
+        let (wait_limit, evict_grace) = if first {
+            (INITIAL_HEAD_TIMEOUT, INITIAL_EVICT_GRACE)
+        } else {
+            (idle_timeout, Duration::ZERO)
+        };
+        if !reader.wait_next_request(wait_limit, evict_grace) {
+            break;
         }
+        // Keep header completion tightly bounded against slowloris peers; once
+        // headers finish parsing, `handle_http_request` grants the full `TIMEOUT`.
+        reader.reset_deadline(INITIAL_HEAD_TIMEOUT, None);
         first = false;
 
         let Some(response) = handle_http_request(
@@ -922,6 +929,7 @@ fn handle_http_request(
             });
         }
     };
+    reader.reset_deadline(TIMEOUT, None);
     let mut fields = [httparse::EMPTY_HEADER; 64];
     let mut request = httparse::Request::new(&mut fields);
     if !request.parse(&head).is_ok_and(|s| s.is_complete()) {

@@ -423,3 +423,152 @@ fn cross_process_pair_rotation_immediately_rejects_cached_token() {
         "writer"
     );
 }
+
+#[test]
+fn pooled_key_cache_detects_cross_process_rotation_and_db_replacement() {
+    let tmp = tempfile::Builder::new()
+        .prefix("evernook-pooled-kc-")
+        .tempdir()
+        .unwrap();
+    let ledger_dir = tmp.path().join("ledger");
+    let alt_dir = tmp.path().join("alt");
+    let out_file = tmp.path().join("rotated.token");
+    let created = Ledger::create(&ledger_dir).unwrap();
+    let token1 = created.pair("writer", &["capture"]).unwrap();
+    drop(created);
+
+    // Create an unrelated ledger with a distinct identity for file-replacement check.
+    let alt = Ledger::create(&alt_dir).unwrap();
+    let _ = alt.pair("writer", &["capture"]).unwrap();
+    drop(alt);
+
+    let ledger = Ledger::open_pooled(&ledger_dir, 4).unwrap();
+    let service = ledger.clone();
+    let server = serve(&ledger, 0, move |token, op, args| {
+        let principal = service.read(|db| authorize(db, token, op))?;
+        Ok(json!({"entry": principal.entry, "args": args}))
+    })
+    .unwrap();
+
+    let payload = json!({"session": "pooled", "source": "s1", "role": "user", "text": "ok"});
+    let client1 = Client::new(server.port(), &token1).unwrap();
+    // Warm up pooled KeyCache across several requests.
+    for _ in 0..4 {
+        assert_eq!(
+            client1.call("capture", &payload).unwrap()["entry"],
+            "writer"
+        );
+    }
+
+    // Rotate from a separate process using the shared test helper hook.
+    let mut cmd = Command::new(env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        "cross_process_pair_rotation_immediately_rejects_cached_token",
+    ])
+    .env(CROSS_PROCESS_PAIR, &ledger_dir)
+    .env("EVERNOOK_TEST_CROSS_PROCESS_OUT", &out_file)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "child pair failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let token2 = std::fs::read_to_string(&out_file).unwrap();
+    assert_ne!(token1, token2);
+
+    // Pooled KeyCache must invalidate immediately via `Ledger::data_version()`.
+    assert_eq!(
+        client1.call("capture", &payload).unwrap_err().0,
+        "peer_authentication_failed"
+    );
+    let client2 = Client::new(server.port(), &token2).unwrap();
+    for _ in 0..3 {
+        assert_eq!(
+            client2.call("capture", &payload).unwrap()["entry"],
+            "writer"
+        );
+    }
+
+    // Closing the ledger pool must leave zero open SQLite handles inside `KeyCache`,
+    // even while the RPC server is still running (allowing DB replacement on Windows),
+    // and replacing the DB file must immediately fail closed with storage_unavailable -> service_unavailable.
+    ledger.close_pool();
+    for sidecar in [
+        "evernook.sqlite3-wal",
+        "evernook.sqlite3-shm",
+        "evernook.sqlite3-journal",
+    ] {
+        let _ = std::fs::remove_file(ledger_dir.join(sidecar));
+    }
+    std::fs::copy(
+        alt_dir.join("evernook.sqlite3"),
+        ledger_dir.join("evernook.sqlite3"),
+    )
+    .expect("KeyCache must not hold a raw SQLite handle outside Ledger::close_pool()");
+    assert_eq!(
+        client2.call("capture", &payload).unwrap_err().0,
+        "service_unavailable"
+    );
+}
+
+#[test]
+fn silent_and_slowloris_sockets_do_not_starve_worker_pool() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ledger = Ledger::create(tmp.path().join("slowloris")).unwrap();
+    let token = ledger.pair("reader", &["recall"]).unwrap();
+    let server = serve(&ledger, 0, |_, _, args| Ok(args.clone())).unwrap();
+    let port = server.port();
+
+    // 1. Open 12 completely silent sockets (> WORKER_POOL_SIZE = 8).
+    let silent: Vec<TcpStream> = (0..12)
+        .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
+        .collect();
+    thread::sleep(Duration::from_millis(50));
+
+    let client = Client::new(port, &token).unwrap();
+    let started = Instant::now();
+    assert_eq!(
+        client.call("context", &json!({"phase": "silent"})).unwrap(),
+        json!({"phase": "silent"})
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "silent sockets starved worker pool for {:?}",
+        started.elapsed()
+    );
+    drop(silent);
+
+    // 2. Open 8 drip-feed sockets sending partial HTTP headers without CRLFCRLF.
+    let drip: Vec<TcpStream> = (0..8)
+        .map(|_| {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.write_all(b"POST /rpc HTTP/1.1\r\nHost: ").unwrap();
+            s
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(50));
+
+    let fresh_client = Client::new(port, &token).unwrap();
+    let started = Instant::now();
+    assert_eq!(
+        fresh_client
+            .call("context", &json!({"phase": "drip"}))
+            .unwrap(),
+        json!({"phase": "drip"})
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "drip-feed sockets held worker pool for {:?}",
+        started.elapsed()
+    );
+    drop(drip);
+}
