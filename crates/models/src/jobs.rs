@@ -159,10 +159,11 @@ impl Attempt {
                 self.mark(privacy, "waiting_model");
                 continue;
             };
-            let semantic = reconcile::prefetch_semantic(ledger, router, &self.job, privacy, ids);
+            let (semantic, audited) =
+                reconcile::prefetch_semantic(ledger, router, &self.job, privacy, ids);
             let page = match self
                 .job
-                .prepare(ledger, privacy, provider, ids, &semantic)?
+                .prepare(ledger, privacy, provider, ids, &semantic, &audited)?
             {
                 Prepared::Ready(page) => page,
                 Prepared::Empty => {
@@ -210,6 +211,7 @@ impl Attempt {
             reconcile::dedup_semantic(
                 ledger,
                 router,
+                &self.job,
                 privacy,
                 &mut converted,
                 &page,
