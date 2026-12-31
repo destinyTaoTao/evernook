@@ -85,10 +85,15 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
     f32::from_bits(out)
 }
 
+#[cfg(target_arch = "x86")]
+use std::arch::x86::{__m256, __m256i};
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{__m256, __m256i};
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
+unsafe fn hsum256_ps(v: __m256) -> f32 {
     #[cfg(target_arch = "x86")]
     use std::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
@@ -106,7 +111,7 @@ unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn hsum256_epi32(v: std::arch::x86_64::__m256i) -> i64 {
+unsafe fn hsum256_epi32(v: __m256i) -> i64 {
     #[cfg(target_arch = "x86")]
     use std::arch::x86::*;
     #[cfg(target_arch = "x86_64")]

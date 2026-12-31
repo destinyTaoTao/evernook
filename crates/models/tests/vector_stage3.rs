@@ -383,11 +383,16 @@ fn model_reranker_enforces_privacy_routing_and_auth() -> Result<()> {
     ];
     let secret = ModelReranker::new(&local_models, Caller::trusted(false), 2);
     assert_eq!(secret.rerank("q", &docs)?, None);
-    let bad_auth = ModelReranker::new(&local_models, Caller::token("invalid-token"), 0);
-    assert_eq!(
-        bad_auth.rerank("q", &docs).unwrap_err().0,
-        "permission_denied"
-    );
+    // Unknown and malformed tokens (`""`, `>128B`, `\0`) all surface `permission_denied`.
+    let oversized = "x".repeat(200);
+    for bad in ["invalid-token", "", oversized.as_str(), "bad\0token"] {
+        let bad_auth = ModelReranker::new(&local_models, Caller::token(bad), 0);
+        assert_eq!(
+            bad_auth.rerank("q", &docs).unwrap_err().0,
+            "permission_denied",
+            "token {bad:?}"
+        );
+    }
     assert_eq!(server.calls(), 1);
     Ok(())
 }
@@ -567,6 +572,36 @@ fn model_entity_extractor_enforces_privacy_secret_revocation_and_error_fallback(
     assert!(!priv_ext.is_enabled());
     assert_eq!(
         priv_ext.extract_checked("Private Alice note", "fact", "priv")?,
+        Extraction::default()
+    );
+    // Per-row `extract_for` refuses cross-tier calls (prevents feeding Private rows to a Normal extractor).
+    let norm_remote = remote_models.entity_extractor(0)?;
+    assert_eq!(
+        norm_remote
+            .extract_for_checked(1, "Private Alice note", "fact", "priv")
+            .unwrap_err()
+            .0,
+        "privacy_mismatch"
+    );
+    assert_eq!(
+        norm_remote.extract_for(1, "Private Alice note", "fact", "priv")?,
+        Extraction::default()
+    );
+    // Unknown/untrusted `kind` values are rejected before reaching any remote payload.
+    assert_eq!(
+        norm_remote
+            .extract_checked("Alice note", "password: secret", "s")
+            .unwrap_err()
+            .0,
+        "invalid_arguments"
+    );
+    // Stateless per-row helper respects Private->local-only and Secret->never.
+    assert_eq!(
+        remote_models.extract_entities(1, "Private Alice note", "fact", "priv")?,
+        Extraction::default()
+    );
+    assert_eq!(
+        remote_models.extract_entities(2, "Secret Alice note", "fact", "sec")?,
         Extraction::default()
     );
     Ok(())
