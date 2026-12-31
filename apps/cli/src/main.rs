@@ -162,6 +162,48 @@ fn run(args: &[String]) -> Result<Option<(String, OutputFormat)>> {
                 format,
             )));
         }
+        "entity" => {
+            let options = Options::parse(
+                words,
+                1,
+                &["--data-dir", "--kind", "--format"],
+                &["--private", "--timeline"],
+            )?;
+            let root = ergonomic::resolve_ledger_dir(options.get("--data-dir"))?;
+            let format = OutputFormat::parse(options.get("--format"), OutputFormat::Json)?;
+            let book = Ledger::open(&root)?;
+            let value = ergonomic::entity_local(
+                &book,
+                options.positional[0],
+                options.get("--kind"),
+                options.get("--private").is_some(),
+                options.get("--timeline").is_some(),
+            )?;
+            return Ok(Some((
+                ergonomic::render_output("entity", &value, format)?,
+                format,
+            )));
+        }
+        "graph" => {
+            let Some((sub, rest)) = words.split_first() else {
+                return Err("invalid_arguments".into());
+            };
+            if sub != "rebuild" {
+                return Err("invalid_arguments".into());
+            }
+            let options = parse_range(rest, 0, 1, &["--data-dir", "--format"], &[])?;
+            let root = resolve_dir_with_flag(
+                options.positional.first().copied(),
+                options.get("--data-dir"),
+            )?;
+            let format = OutputFormat::parse(options.get("--format"), OutputFormat::Json)?;
+            let book = Ledger::open(&root)?;
+            let value = ergonomic::graph_rebuild(&book)?;
+            return Ok(Some((
+                ergonomic::render_output("graph", &value, format)?,
+                format,
+            )));
+        }
         "doctor" => {
             let options = parse_range(
                 words,
@@ -196,7 +238,7 @@ fn run(args: &[String]) -> Result<Option<(String, OutputFormat)>> {
             let Some((sub, rest)) = words.split_first() else {
                 return Err("invalid_arguments".into());
             };
-            if sub != "test" {
+            if !matches!(sub.as_str(), "test" | "list") {
                 return Err("invalid_arguments".into());
             }
             let options = parse_range(rest, 0, 1, &["--data-dir", "--models", "--format"], &[])?;
@@ -207,7 +249,11 @@ fn run(args: &[String]) -> Result<Option<(String, OutputFormat)>> {
             let format = OutputFormat::parse(options.get("--format"), OutputFormat::Json)?;
             let cfg = options.get("--models").map(absolute).transpose()?;
             let book = Ledger::open(&root)?;
-            let value = ergonomic::models_test(&book, cfg.as_deref())?;
+            let value = if sub == "list" {
+                ergonomic::models_list(&book, cfg.as_deref())?
+            } else {
+                ergonomic::models_test(&book, cfg.as_deref())?
+            };
             return Ok(Some((
                 ergonomic::render_output("models", &value, format)?,
                 format,

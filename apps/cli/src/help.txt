@@ -6,8 +6,10 @@
   recall <查询> [--data-dir 目录] [--budget 字节] [--topic 主题] [--deep] [--private] [--format json|text]
   remember [正文] [--data-dir 目录] [--id 来源] [--topic 主题] [--privacy normal|private] [--format json|text]
   facts [槽位] [--data-dir 目录] [--private] [--format json|text]
+  entity <名称或 ID> [--data-dir 目录] [--kind 类别] [--private] [--timeline] [--format json|text]
+  graph rebuild [目录] [--data-dir 目录] [--format json|text]
   doctor [目录] [--data-dir 目录] [--port 端口] [--models 配置文件] [--json] [--format json|text]
-  models test [目录] [--data-dir 目录] [--models 配置文件] [--format json|text]
+  models test|list [目录] [--data-dir 目录] [--models 配置文件] [--format json|text]
 
 本机和账本
   local [目录] [--port 18765] [--no-open]

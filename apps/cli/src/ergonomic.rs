@@ -109,6 +109,8 @@ fn format_text(op: &str, value: &Value) -> String {
             )
         }
         "facts" => format_facts_text(value),
+        "entity" => format_entity_text(value),
+        "graph" => format_graph_text(value),
         "doctor" => format_doctor_text(value),
         "models" => format_models_text(value),
         _ => serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string()),
@@ -144,6 +146,67 @@ fn format_facts_text(value: &Value) -> String {
     out.trim_end().to_owned()
 }
 
+fn format_entity_text(value: &Value) -> String {
+    let Some(entities) = value["entities"].as_array() else {
+        return serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+    };
+    if entities.is_empty() {
+        return "未找到匹配的可见实体。".into();
+    }
+    let mut out = String::new();
+    for ent in entities {
+        let canonical = ent["canonical"].as_str().unwrap_or("");
+        let kind = ent["kind"].as_str().unwrap_or("");
+        let id = ent["id"].as_str().unwrap_or("");
+        out.push_str(&format!("实体 {canonical} [{kind}] ({id})\n"));
+        if let Some(aliases) = ent["aliases"].as_array()
+            && !aliases.is_empty()
+        {
+            let list: Vec<&str> = aliases.iter().filter_map(Value::as_str).collect();
+            out.push_str(&format!("  别名: {}\n", list.join(", ")));
+        }
+    }
+    if let Some(edges) = value["edges"].as_array()
+        && !edges.is_empty()
+    {
+        out.push_str("关系:\n");
+        for edge in edges {
+            let src = edge["src_canonical"]
+                .as_str()
+                .or_else(|| edge["src"].as_str())
+                .unwrap_or("");
+            let pred = edge["predicate"].as_str().unwrap_or("");
+            let dst = edge["dst_canonical"]
+                .as_str()
+                .or_else(|| edge["dst"].as_str())
+                .unwrap_or("");
+            let valid = edge["valid_from"].as_str().unwrap_or("");
+            out.push_str(&format!("  - {src} --{pred}--> {dst} (生效 {valid})\n"));
+        }
+    }
+    if let Some(memories) = value["memories"].as_array()
+        && !memories.is_empty()
+    {
+        out.push_str("相关记忆:\n");
+        for mem in memories {
+            let kind = mem["kind"].as_str().unwrap_or("");
+            let text = mem["text"].as_str().unwrap_or("");
+            out.push_str(&format!("  - [{kind}] {text}\n"));
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+fn format_graph_text(value: &Value) -> String {
+    format!(
+        "图谱已重建: entities={} mentions={} edges={} links={}",
+        value["entities"].as_u64().unwrap_or(0),
+        value["mentions"].as_u64().unwrap_or(0),
+        value["edges"].as_u64().unwrap_or(0),
+        value["links"].as_u64().unwrap_or(0),
+    )
+}
+
 fn format_doctor_text(value: &Value) -> String {
     let ok = value["ok"].as_bool().unwrap_or(false);
     let root = value["root"].as_str().unwrap_or("");
@@ -170,6 +233,23 @@ fn format_models_text(value: &Value) -> String {
             let status = row["status"].as_str().unwrap_or("unknown");
             let detail = row["detail"].as_str().unwrap_or("");
             out.push_str(&format!("  [{status}] {name}: {detail}\n"));
+        }
+        return out.trim_end().to_owned();
+    }
+    if let Some(routes) = value["routes"].as_object() {
+        if routes.is_empty() {
+            return "未配置模型路由（仅词法模式）。".into();
+        }
+        let mut out = String::from("已配置模型路由:\n");
+        for (task, tiers) in routes {
+            if let Some(map) = tiers.as_object() {
+                for (tier, info) in map {
+                    let route = info["route"].as_str().unwrap_or("local");
+                    let protocol = info["protocol"].as_str().unwrap_or("openai");
+                    let model = info["model"].as_str().unwrap_or("");
+                    out.push_str(&format!("  {task}.{tier}: {route} ({protocol}) {model}\n"));
+                }
+            }
         }
         return out.trim_end().to_owned();
     }
@@ -710,6 +790,30 @@ pub fn doctor(root: &Path, port: Option<u16>, models_config: Option<&Path>) -> R
     }))
 }
 
+/// List configured model routes without exposing URLs or API keys.
+pub fn models_list(book: &Ledger, config: Option<&Path>) -> Result<Value> {
+    let (models, source) = if let Some(cfg) = config {
+        (
+            evernook_models::Models::new(book, Some(cfg))?,
+            Some(cfg.to_path_buf()),
+        )
+    } else {
+        let desktop_cfg = book.root.join("desktop-models.json");
+        if desktop_cfg.is_file() {
+            (evernook_models::Models::desktop(book)?, Some(desktop_cfg))
+        } else {
+            return Ok(json!({
+                "config": null,
+                "routes": {},
+            }));
+        }
+    };
+    Ok(json!({
+        "config": source,
+        "routes": models.routes()?,
+    }))
+}
+
 /// Validate and probe configured model routes via `Models::probe_all`.
 pub fn models_test(book: &Ledger, config: Option<&Path>) -> Result<Value> {
     let (models, source) = if let Some(cfg) = config {
@@ -779,6 +883,154 @@ pub fn models_test(book: &Ledger, config: Option<&Path>) -> Result<Value> {
         "routes": probes,
         "results": results,
     }))
+}
+
+/// Query an entity and its visible relations/memories locally from the owner's ledger.
+pub fn entity_local(
+    book: &Ledger,
+    name: &str,
+    kind: Option<&str>,
+    private: bool,
+    timeline: bool,
+) -> Result<Value> {
+    bounded_text(name, 160, false)?;
+    if let Some(k) = kind {
+        evernook_storage::identifier(k)?;
+    }
+    let tier = i64::from(private);
+    let at = now();
+    let trimmed = name.trim();
+    book.read(|db| {
+        let proj = memory::projection(db)?;
+        let entities: Vec<(String, String, String, i64)> = db
+            .prepare(
+                "SELECT DISTINCT e.id, e.canonical, e.kind, e.privacy
+                 FROM entities e
+                 WHERE e.privacy <= ?1 AND (?2 IS NULL OR e.kind = ?2)
+                   AND (lower(e.canonical) = lower(?3)
+                        OR e.id = ?3
+                        OR EXISTS (
+                            SELECT 1 FROM entity_aliases a
+                            WHERE a.entity = e.id AND lower(a.alias) = lower(?3)
+                        ))
+                 ORDER BY e.privacy ASC, e.kind ASC, e.id ASC
+                 LIMIT 16",
+            )?
+            .query_map(rusqlite::params![tier, kind, trimmed], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        if entities.is_empty() {
+            return Ok(json!({
+                "query": trimmed,
+                "entities": [],
+                "memories": [],
+                "edges": [],
+            }));
+        }
+        let ids: Vec<String> = entities.iter().map(|e| e.0.clone()).collect();
+        let encoded_ids = serde_json::to_string(&ids)?;
+        let source_table = if timeline { "classified" } else { "visible" };
+
+        let mut alias_stmt = db.prepare(&format!(
+            "{proj}
+             SELECT DISTINCT a.alias FROM entity_aliases a
+             JOIN {source_table} m ON m.id = a.memory
+             WHERE m.privacy <= ?1 AND a.entity = ?4
+             ORDER BY a.alias LIMIT 32"
+        ))?;
+        let mut ent_json = Vec::with_capacity(entities.len());
+        for (eid, canonical, ekind, epriv) in &entities {
+            let aliases: Vec<String> = alias_stmt
+                .query_map(rusqlite::params![tier, &at, None::<&str>, eid], |r| {
+                    r.get(0)
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            ent_json.push(json!({
+                "id": eid,
+                "canonical": canonical,
+                "kind": ekind,
+                "privacy": epriv,
+                "aliases": aliases,
+            }));
+        }
+
+        let memories: Vec<Value> = db
+            .prepare(&format!(
+                "{proj}
+                 SELECT DISTINCT m.id, m.kind, m.slot, m.body, m.state, m.privacy,
+                        m.valid, m.known, m.topic
+                 FROM entity_mentions em
+                 JOIN {source_table} m ON m.id = em.memory
+                 WHERE em.entity IN (SELECT value FROM json_each(?4))
+                   AND m.privacy <= ?1
+                 ORDER BY m.valid DESC, m.seq DESC
+                 LIMIT 50"
+            ))?
+            .query_map(
+                rusqlite::params![tier, &at, None::<&str>, &encoded_ids],
+                |r| {
+                    Ok(json!({
+                        "id": r.get::<_, String>(0)?,
+                        "kind": r.get::<_, String>(1)?,
+                        "slot": r.get::<_, String>(2)?,
+                        "text": r.get::<_, String>(3)?,
+                        "state": r.get::<_, String>(4)?,
+                        "privacy": r.get::<_, i64>(5)?,
+                        "valid_at": r.get::<_, String>(6)?,
+                        "known_at": r.get::<_, String>(7)?,
+                        "topic": r.get::<_, String>(8)?,
+                    }))
+                },
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+
+        let edges: Vec<Value> = db
+            .prepare(&format!(
+                "{proj}
+                 SELECT ee.src, s.canonical, ee.predicate, ee.dst, d.canonical,
+                        ee.memory, ee.valid_from, ee.invalid_at, ee.known_at
+                 FROM entity_edges ee
+                 JOIN entities s ON s.id = ee.src AND s.privacy <= ?1
+                 JOIN entities d ON d.id = ee.dst AND d.privacy <= ?1
+                 JOIN {source_table} m ON m.id = ee.memory AND m.privacy <= ?1
+                 WHERE ee.privacy <= ?1
+                   AND (ee.src IN (SELECT value FROM json_each(?4))
+                        OR ee.dst IN (SELECT value FROM json_each(?4)))
+                 ORDER BY ee.valid_from DESC, ee.known_at DESC
+                 LIMIT 64"
+            ))?
+            .query_map(
+                rusqlite::params![tier, &at, None::<&str>, &encoded_ids],
+                |r| {
+                    Ok(json!({
+                        "src": r.get::<_, String>(0)?,
+                        "src_canonical": r.get::<_, String>(1)?,
+                        "predicate": r.get::<_, String>(2)?,
+                        "dst": r.get::<_, String>(3)?,
+                        "dst_canonical": r.get::<_, String>(4)?,
+                        "memory_id": r.get::<_, String>(5)?,
+                        "valid_from": r.get::<_, String>(6)?,
+                        "invalid_at": r.get::<_, Option<String>>(7)?,
+                        "known_at": r.get::<_, String>(8)?,
+                    }))
+                },
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+
+        Ok(json!({
+            "query": trimmed,
+            "timeline": timeline,
+            "entities": ent_json,
+            "memories": memories,
+            "edges": edges,
+        }))
+    })
+}
+
+/// Rebuild the derived entity & memory link graph from active memories.
+pub fn graph_rebuild(book: &Ledger) -> Result<Value> {
+    owner(book, "rebuild_graph", &json!({}))
 }
 
 /// Remember a quick owner note directly (inline text or stdin fallback).

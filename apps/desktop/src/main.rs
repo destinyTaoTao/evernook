@@ -49,6 +49,124 @@ enum Theme {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DesktopRoute {
+    base_url: String,
+    model: String,
+    #[serde(default)]
+    key_env: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protocol: Option<String>,
+    #[serde(
+        default,
+        alias = "timeout_secs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    timeout: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    query_timeout: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    json_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    json_schema: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thinking: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retries: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep_alive: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    num_ctx: Option<u32>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DesktopTaskRoute {
+    mode: String,
+    base_url: String,
+    model: String,
+    #[serde(default)]
+    key_env: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protocol: Option<String>,
+    #[serde(
+        default,
+        alias = "timeout_secs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    timeout: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    query_timeout: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    json_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    json_schema: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thinking: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retries: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep_alive: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    num_ctx: Option<u32>,
+    #[serde(default)]
+    consent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local: Option<DesktopRoute>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DesktopConfigure {
+    mode: String,
+    base_url: String,
+    model: String,
+    key_env: String,
+    micro: bool,
+    dream: bool,
+    at: String,
+    consent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protocol: Option<String>,
+    #[serde(
+        default,
+        alias = "timeout_secs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    timeout: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    query_timeout: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    json_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    json_schema: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thinking: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retries: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep_alive: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    num_ctx: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local: Option<Box<DesktopRoute>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    routes: std::collections::BTreeMap<String, DesktopTaskRoute>,
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 enum Action {
     Ready {},
@@ -87,16 +205,28 @@ enum Action {
     },
     #[serde(rename = "model_status")]
     ModelStatus {},
-    Configure {
-        mode: String,
-        base_url: String,
-        model: String,
-        key_env: String,
-        micro: bool,
-        dream: bool,
-        at: String,
-        consent: bool,
+    #[serde(rename = "model_routes")]
+    ModelRoutes {},
+    #[serde(rename = "model_probe")]
+    ModelProbe {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_env: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol: Option<String>,
+        #[serde(
+            default,
+            alias = "timeout_secs",
+            skip_serializing_if = "Option::is_none"
+        )]
+        timeout: Option<f64>,
     },
+    Configure(Box<DesktopConfigure>),
     Organize {},
     Review {
         state: String,

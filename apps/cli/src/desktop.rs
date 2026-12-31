@@ -50,6 +50,14 @@ impl Owner<'_> {
         match op {
             "ping" if empty => Ok(json!({"ok":true})),
             "model_status" | "configure" | "organize" => self.models.command(op, &msg),
+            "model_routes" if empty => Ok(json!({"routes": self.models.routes()?})),
+            "model_probe" => {
+                if empty {
+                    Ok(json!({"routes": self.models.probe_all()?}))
+                } else {
+                    Models::probe(&msg)
+                }
+            }
             "review" | "inspect" | "decide" | "revise" | "withdraw" => owner(self.book, op, &msg),
             "profiles" | "flush" if empty => {
                 Ok(json!({"profiles":self.service.profiles(op=="flush")?}))

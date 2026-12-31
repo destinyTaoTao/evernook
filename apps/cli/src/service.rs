@@ -98,11 +98,16 @@ fn dispatch(book: &Ledger, models: &Models, token: &str, op: &str, args: &Value)
             Ok(page)
         }),
         "context" => models.context(token, args),
-        "fact" | "read_fact" | "read_topic" | "read_items" | "memory_map" | "browse"
-        | "proposal.list" | "proposal.decide" => memory::rpc(book, token, op, args),
+        "fact" | "read_fact" | "read_topic" | "read_items" | "entity" | "entity_timeline"
+        | "memory_map" | "browse" | "proposal.list" | "proposal.decide" => {
+            memory::rpc(book, token, op, args)
+        }
         _ => Err("unknown_operation".into()),
     }
 }
+
+const CATALOG_CHANGES_KEEP_LAST: i64 = 10_000;
+const PRUNE_INTERVAL_TICKS: u32 = 360; // ~30 min at 5s tick interval
 
 fn refresh_local_views(book: &Ledger) {
     if memory::flush_heat(book).is_err() {
@@ -110,6 +115,15 @@ fn refresh_local_views(book: &Ledger) {
     }
     if memory::export_if_changed(book).is_err() {
         eprintln!("view_refresh_failed");
+    }
+}
+
+fn maintain_catalog_changes(book: &Ledger) {
+    if book
+        .prune_catalog_changes(CATALOG_CHANGES_KEEP_LAST)
+        .is_err()
+    {
+        eprintln!("catalog_prune_failed");
     }
 }
 
@@ -163,7 +177,8 @@ impl Service {
         let worker = match thread::Builder::new()
             .name("organize".into())
             .spawn(move || {
-                let mut tick = 0;
+                let mut tick: u32 = 0;
+                let mut prune_tick: u32 = 0;
                 loop {
                     // Jobs persist retry state. Never send error payloads or evidence to logs.
                     if scheduler.tick().is_err() {
@@ -173,6 +188,11 @@ impl Service {
                         refresh_local_views(&ledger);
                     }
                     tick = (tick + 1) % 3;
+                    prune_tick += 1;
+                    if prune_tick >= PRUNE_INTERVAL_TICKS {
+                        prune_tick = 0;
+                        maintain_catalog_changes(&ledger);
+                    }
                     match stopped.recv_timeout(Duration::from_secs(5)) {
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         _ => break,
