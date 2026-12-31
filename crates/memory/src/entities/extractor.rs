@@ -41,7 +41,57 @@ const STOP_PROPER: &[&str] = &[
 ];
 
 fn byte_to_char_offset(text: &str, byte_pos: usize) -> usize {
-    text[..byte_pos].chars().count()
+    let prefix = &text[..byte_pos];
+    if prefix.is_ascii() {
+        byte_pos
+    } else {
+        prefix.chars().count()
+    }
+}
+
+/// Fast O(N) byte pre-check that returns `false` only when [`masked_spans`] is
+/// guaranteed to return empty (no `@`, no `:`, and no >=9-byte phone/date run
+/// containing at least 2 ASCII digits).
+fn may_have_masked_span(body: &str) -> bool {
+    let mut run = 0usize;
+    let mut digits = 0usize;
+    for b in body.bytes() {
+        if b == b'@' || b == b':' {
+            return true;
+        }
+        if b.is_ascii_digit() || matches!(b, b'(' | b')' | b' ' | b'-') {
+            run += 1;
+            if b.is_ascii_digit() {
+                digits += 1;
+            }
+            if run >= 9 && digits >= 2 {
+                return true;
+            }
+        } else {
+            run = 0;
+            digits = 0;
+        }
+    }
+    false
+}
+
+fn may_have_alnum_code(body: &str) -> bool {
+    let mut has_digit = false;
+    let mut has_letter = false;
+    for c in body.chars() {
+        if c.is_ascii_digit() || ('０'..='９').contains(&c) {
+            has_digit = true;
+        } else if c.is_ascii_alphabetic()
+            || ('Ａ'..='Ｚ').contains(&c)
+            || ('ａ'..='ｚ').contains(&c)
+        {
+            has_letter = true;
+        }
+        if has_digit && has_letter {
+            return true;
+        }
+    }
+    false
 }
 
 fn canonicalize(raw: &str) -> String {
@@ -121,13 +171,21 @@ pub(crate) fn extract_deterministic(body: &str) -> Extraction {
     if body.trim().is_empty() {
         return Extraction::default();
     }
-    let masks = masked_spans(body);
+    let masks = if may_have_masked_span(body) {
+        masked_spans(body)
+    } else {
+        Vec::new()
+    };
     let mut collector = EntityCollector::new();
     let mut edges: Vec<ExtractedEdge> = Vec::new();
     let mut seen_edges: HashSet<(String, String, String)> = HashSet::new();
 
     // 1. Alphanumeric codes (reusing prior_codes rules to exclude units/scientific notation).
-    let valid_codes = prior_codes(&normalize(body));
+    let valid_codes = if may_have_alnum_code(body) {
+        prior_codes(&normalize(body))
+    } else {
+        HashSet::new()
+    };
     if !valid_codes.is_empty() {
         for m in
             re!(r"[A-Za-z0-9Ａ-Ｚａ-ｚ０-９][A-Za-z0-9Ａ-Ｚａ-ｚ０-９_‐－-]{1,31}").find_iter(body)
@@ -147,254 +205,273 @@ pub(crate) fn extract_deterministic(body: &str) -> Extraction {
     }
 
     // 2. @handles (must not be preceded by alphanumeric/dot/underscore so emails are excluded).
-    for cap in re!(
-        r"(?:^|[\s,，。：:(\[（])(?P<handle>@[A-Za-z][A-Za-z0-9_.-]{1,31})(?:$|[^A-Za-z0-9_.-])"
-    )
-    .captures_iter(body)
-    {
-        let Some(m) = cap.name("handle") else {
-            continue;
-        };
-        if overlaps_mask(&m.range(), &masks) {
-            continue;
+    if body.contains('@') {
+        for cap in re!(
+            r"(?:^|[\s,，。：:(\[（])(?P<handle>@[A-Za-z][A-Za-z0-9_.-]{1,31})(?:$|[^A-Za-z0-9_.-])"
+        )
+        .captures_iter(body)
+        {
+            let Some(m) = cap.name("handle") else {
+                continue;
+            };
+            if overlaps_mask(&m.range(), &masks) {
+                continue;
+            }
+            let surface = m.as_str();
+            let canon = canonicalize(surface);
+            let bare = canon.trim_start_matches('@').to_owned();
+            let start = byte_to_char_offset(body, m.start());
+            let end = start + surface.chars().count();
+            let aliases = if bare.len() >= 2 {
+                vec![bare]
+            } else {
+                Vec::new()
+            };
+            collector.push(canon, surface.to_owned(), "handle", start..end, aliases);
         }
-        let surface = m.as_str();
-        let canon = canonicalize(surface);
-        let bare = canon.trim_start_matches('@').to_owned();
-        let start = byte_to_char_offset(body, m.start());
-        let end = start + surface.chars().count();
-        let aliases = if bare.len() >= 2 {
-            vec![bare]
-        } else {
-            Vec::new()
-        };
-        collector.push(canon, surface.to_owned(), "handle", start..end, aliases);
     }
 
     // 3. Quoted names: 《...》, 「...」, 『...』, “...”, "...".
-    for cap in re!(
-        r#"(?:《(?P<q1>[^《》\r\n]{2,32})》|「(?P<q2>[^「」\r\n]{2,32})」|『(?P<q3>[^『』\r\n]{2,32})』|“(?P<q4>[^“”\r\n]{2,32})”|"(?P<q5>[^"\r\n]{2,32})")"#
-    )
-    .captures_iter(body)
-    {
-        let Some(m) = cap
-            .name("q1")
-            .or_else(|| cap.name("q2"))
-            .or_else(|| cap.name("q3"))
-            .or_else(|| cap.name("q4"))
-            .or_else(|| cap.name("q5"))
-        else {
-            continue;
-        };
-        if overlaps_mask(&m.range(), &masks) {
-            continue;
-        }
-        let surface = m.as_str().trim();
-        if surface.chars().count() < 2
-            || !surface.chars().any(char::is_alphabetic)
-            || surface.contains("://")
-            || surface.contains('@')
+    if body.contains(['《', '「', '『', '“', '"']) {
+        for cap in re!(
+            r#"(?:《(?P<q1>[^《》\r\n]{2,32})》|「(?P<q2>[^「」\r\n]{2,32})」|『(?P<q3>[^『』\r\n]{2,32})』|“(?P<q4>[^“”\r\n]{2,32})”|"(?P<q5>[^"\r\n]{2,32})")"#
+        )
+        .captures_iter(body)
         {
-            continue;
+            let Some(m) = cap
+                .name("q1")
+                .or_else(|| cap.name("q2"))
+                .or_else(|| cap.name("q3"))
+                .or_else(|| cap.name("q4"))
+                .or_else(|| cap.name("q5"))
+            else {
+                continue;
+            };
+            if overlaps_mask(&m.range(), &masks) {
+                continue;
+            }
+            let surface = m.as_str().trim();
+            if surface.chars().count() < 2
+                || !surface.chars().any(char::is_alphabetic)
+                || surface.contains("://")
+                || surface.contains('@')
+            {
+                continue;
+            }
+            let canon = canonicalize(surface);
+            let start = byte_to_char_offset(body, m.start());
+            let end = start + m.as_str().chars().count();
+            collector.push(canon, surface.to_owned(), "quoted", start..end, Vec::new());
         }
-        let canon = canonicalize(surface);
-        let start = byte_to_char_offset(body, m.start());
-        let end = start + m.as_str().chars().count();
-        collector.push(canon, surface.to_owned(), "quoted", start..end, Vec::new());
     }
 
     // 4. Chinese `对象的属性` patterns (copula + value -> explicit semantic edge,
     // plus bare `对象的属性` fallback for entity-subject recognition).
-    let demonstrative = re!(
-        r"^(?:这|那|该|本次|同一|上述|刚才|我们|大家|咱们|今天|今日|明天|昨天|当前|目前|最新|原有|原本)"
-    );
-    for cap in re!(
-        r"(?P<subj>[\p{Han}]{2,14})的(?P<attr>[\p{Han}&&[^是为在改换定]]{2,8})(?:现在|目前|原定)?(?:是|为|在|改为|改到|改在|换到|定在)\s*(?P<val>[^，,。！？!?；;\r\n]{1,32})"
-    )
-    .captures_iter(body)
-    {
-        let (Some(sm), Some(am), Some(vm)) = (cap.name("subj"), cap.name("attr"), cap.name("val"))
-        else {
-            continue;
-        };
-        if overlaps_mask(&sm.range(), &masks) {
-            continue;
-        }
-        let subj = sm.as_str();
-        let attr = am.as_str();
-        if demonstrative.is_match(subj) || demonstrative.is_match(attr) {
-            continue;
-        }
-        let subj_canon = canonicalize(subj);
-        let subj_start = byte_to_char_offset(body, sm.start());
-        let subj_end = subj_start + subj.chars().count();
-        collector.push(
-            subj_canon.clone(),
-            subj.to_owned(),
-            "subject",
-            subj_start..subj_end,
-            Vec::new(),
+    if body.contains('的') {
+        let demonstrative = re!(
+            r"^(?:这|那|该|本次|同一|上述|刚才|我们|大家|咱们|今天|今日|明天|昨天|当前|目前|最新|原有|原本)"
         );
-
-        let raw_val = vm.as_str().trim();
-        if raw_val.is_empty() || overlaps_mask(&vm.range(), &masks) {
-            continue;
-        }
-        let pred = canonicalize(attr);
-        let val_codes = prior_codes(&normalize(raw_val));
-        if !val_codes.is_empty() {
-            for code in val_codes {
-                if seen_edges.insert((subj_canon.clone(), pred.clone(), code.clone())) {
-                    edges.push(ExtractedEdge {
-                        src_canonical: subj_canon.clone(),
-                        src_kind: "subject".to_owned(),
-                        predicate: pred.clone(),
-                        dst_canonical: code,
-                        dst_kind: "code".to_owned(),
-                    });
-                }
+        for cap in re!(
+            r"(?P<subj>[\p{Han}]{2,14})的(?P<attr>[\p{Han}&&[^是为在改换定]]{2,8})(?:现在|目前|原定)?(?:是|为|在|改为|改到|改在|换到|定在)\s*(?P<val>[^，,。！？!?；;\r\n]{1,32})"
+        )
+        .captures_iter(body)
+        {
+            let (Some(sm), Some(am), Some(vm)) =
+                (cap.name("subj"), cap.name("attr"), cap.name("val"))
+            else {
+                continue;
+            };
+            if overlaps_mask(&sm.range(), &masks) {
+                continue;
             }
-        } else {
-            let cleaned = raw_val
-                .trim_matches(|c: char| "。！？!?.,，；;：:\"'「」《》".contains(c))
-                .trim();
-            let count = cleaned.chars().count();
-            if (2..=18).contains(&count)
-                && !cleaned.contains("://")
-                && !cleaned.contains('@')
-                && cleaned.chars().any(char::is_alphabetic)
-            {
-                let val_canon = canonicalize(cleaned);
-                if val_canon != subj_canon {
-                    let v_start = byte_to_char_offset(body, vm.start());
-                    let v_end = v_start + cleaned.chars().count();
-                    collector.push(
-                        val_canon.clone(),
-                        cleaned.to_owned(),
-                        "subject",
-                        v_start..v_end,
-                        Vec::new(),
-                    );
-                    if seen_edges.insert((subj_canon.clone(), pred.clone(), val_canon.clone())) {
+            let subj = sm.as_str();
+            let attr = am.as_str();
+            if demonstrative.is_match(subj) || demonstrative.is_match(attr) {
+                continue;
+            }
+            let subj_canon = canonicalize(subj);
+            let subj_start = byte_to_char_offset(body, sm.start());
+            let subj_end = subj_start + subj.chars().count();
+            collector.push(
+                subj_canon.clone(),
+                subj.to_owned(),
+                "subject",
+                subj_start..subj_end,
+                Vec::new(),
+            );
+
+            let raw_val = vm.as_str().trim();
+            if raw_val.is_empty() || overlaps_mask(&vm.range(), &masks) {
+                continue;
+            }
+            let pred = canonicalize(attr);
+            let val_codes = prior_codes(&normalize(raw_val));
+            if !val_codes.is_empty() {
+                for code in val_codes {
+                    if seen_edges.insert((subj_canon.clone(), pred.clone(), code.clone())) {
                         edges.push(ExtractedEdge {
                             src_canonical: subj_canon.clone(),
                             src_kind: "subject".to_owned(),
-                            predicate: pred,
-                            dst_canonical: val_canon,
-                            dst_kind: "subject".to_owned(),
+                            predicate: pred.clone(),
+                            dst_canonical: code,
+                            dst_kind: "code".to_owned(),
                         });
+                    }
+                }
+            } else {
+                let cleaned = raw_val
+                    .trim_matches(|c: char| "。！？!?.,，；;：:\"'「」《》".contains(c))
+                    .trim();
+                let count = cleaned.chars().count();
+                if (2..=18).contains(&count)
+                    && !cleaned.contains("://")
+                    && !cleaned.contains('@')
+                    && cleaned.chars().any(char::is_alphabetic)
+                {
+                    let val_canon = canonicalize(cleaned);
+                    if val_canon != subj_canon {
+                        let v_start = byte_to_char_offset(body, vm.start());
+                        let v_end = v_start + cleaned.chars().count();
+                        collector.push(
+                            val_canon.clone(),
+                            cleaned.to_owned(),
+                            "subject",
+                            v_start..v_end,
+                            Vec::new(),
+                        );
+                        if seen_edges.insert((subj_canon.clone(), pred.clone(), val_canon.clone()))
+                        {
+                            edges.push(ExtractedEdge {
+                                src_canonical: subj_canon.clone(),
+                                src_kind: "subject".to_owned(),
+                                predicate: pred,
+                                dst_canonical: val_canon,
+                                dst_kind: "subject".to_owned(),
+                            });
+                        }
                     }
                 }
             }
         }
-    }
-    for cap in
-        re!(r"(?P<subj>[\p{Han}]{2,14})的(?P<attr>[\p{Han}&&[^是为在]]{2,8})").captures_iter(body)
-    {
-        let (Some(sm), Some(am)) = (cap.name("subj"), cap.name("attr")) else {
-            continue;
-        };
-        if overlaps_mask(&sm.range(), &masks) {
-            continue;
+        for cap in re!(r"(?P<subj>[\p{Han}]{2,14})的(?P<attr>[\p{Han}&&[^是为在]]{2,8})")
+            .captures_iter(body)
+        {
+            let (Some(sm), Some(am)) = (cap.name("subj"), cap.name("attr")) else {
+                continue;
+            };
+            if overlaps_mask(&sm.range(), &masks) {
+                continue;
+            }
+            let subj = sm.as_str();
+            let attr = am.as_str();
+            if demonstrative.is_match(subj) || demonstrative.is_match(attr) {
+                continue;
+            }
+            let subj_canon = canonicalize(subj);
+            let subj_start = byte_to_char_offset(body, sm.start());
+            let subj_end = subj_start + subj.chars().count();
+            collector.push(
+                subj_canon,
+                subj.to_owned(),
+                "subject",
+                subj_start..subj_end,
+                Vec::new(),
+            );
         }
-        let subj = sm.as_str();
-        let attr = am.as_str();
-        if demonstrative.is_match(subj) || demonstrative.is_match(attr) {
-            continue;
-        }
-        let subj_canon = canonicalize(subj);
-        let subj_start = byte_to_char_offset(body, sm.start());
-        let subj_end = subj_start + subj.chars().count();
-        collector.push(
-            subj_canon,
-            subj.to_owned(),
-            "subject",
-            subj_start..subj_end,
-            Vec::new(),
-        );
     }
 
     // 5. Capitalized proper names (multi-word Title Case, CamelCase/PascalCase, uppercase acronyms).
     // Skip any span overlapping an already-extracted code, handle, or quoted span.
-    for m in re!(r"\b[A-Z][a-z0-9]{1,20}(?:[ \t-][A-Z][a-z0-9]{1,20}){1,3}\b").find_iter(body) {
-        if overlaps_mask(&m.range(), &masks) {
-            continue;
-        }
-        let surface = m.as_str();
-        let canon = canonicalize(surface);
-        if STOP_PROPER.contains(&canon.as_str()) || valid_codes.contains(&canon) {
-            continue;
-        }
-        let start = byte_to_char_offset(body, m.start());
-        let end = start + surface.chars().count();
-        let span = start..end;
-        if collector.overlaps(&span) {
-            continue;
-        }
-        collector.push(canon, surface.to_owned(), "proper", span, Vec::new());
-    }
+    let has_upper = body.bytes().any(|b| b.is_ascii_uppercase());
+    if has_upper {
+        let has_lower = body.bytes().any(|b| b.is_ascii_lowercase());
+        if has_lower {
+            for m in
+                re!(r"\b[A-Z][a-z0-9]{1,20}(?:[ \t-][A-Z][a-z0-9]{1,20}){1,3}\b").find_iter(body)
+            {
+                if overlaps_mask(&m.range(), &masks) {
+                    continue;
+                }
+                let surface = m.as_str();
+                let canon = canonicalize(surface);
+                if STOP_PROPER.contains(&canon.as_str()) || valid_codes.contains(&canon) {
+                    continue;
+                }
+                let start = byte_to_char_offset(body, m.start());
+                let end = start + surface.chars().count();
+                let span = start..end;
+                if collector.overlaps(&span) {
+                    continue;
+                }
+                collector.push(canon, surface.to_owned(), "proper", span, Vec::new());
+            }
 
-    // CamelCase / PascalCase identifiers (e.g. "EverNook", "PostgreSQL", "DeepSeek").
-    for m in re!(r"\b[A-Z][a-z]+[A-Z][A-Za-z0-9]{0,24}\b").find_iter(body) {
-        if overlaps_mask(&m.range(), &masks) {
-            continue;
+            // CamelCase / PascalCase identifiers (e.g. "EverNook", "PostgreSQL", "DeepSeek").
+            for m in re!(r"\b[A-Z][a-z]+[A-Z][A-Za-z0-9]{0,24}\b").find_iter(body) {
+                if overlaps_mask(&m.range(), &masks) {
+                    continue;
+                }
+                let surface = m.as_str();
+                let canon = canonicalize(surface);
+                if valid_codes.contains(&canon) {
+                    continue;
+                }
+                let start = byte_to_char_offset(body, m.start());
+                let end = start + surface.chars().count();
+                let span = start..end;
+                if collector.overlaps(&span) {
+                    continue;
+                }
+                collector.push(canon, surface.to_owned(), "proper", span, Vec::new());
+            }
         }
-        let surface = m.as_str();
-        let canon = canonicalize(surface);
-        if valid_codes.contains(&canon) {
-            continue;
-        }
-        let start = byte_to_char_offset(body, m.start());
-        let end = start + surface.chars().count();
-        let span = start..end;
-        if collector.overlaps(&span) {
-            continue;
-        }
-        collector.push(canon, surface.to_owned(), "proper", span, Vec::new());
-    }
 
-    // Standalone uppercase acronyms (2..=8 letters, e.g. "SQLITE", "HNSW", "MCP", "API").
-    for m in re!(r"\b[A-Z]{2,8}\b").find_iter(body) {
-        if overlaps_mask(&m.range(), &masks) {
-            continue;
+        // Standalone uppercase acronyms (2..=8 letters, e.g. "SQLITE", "HNSW", "MCP", "API").
+        for m in re!(r"\b[A-Z]{2,8}\b").find_iter(body) {
+            if overlaps_mask(&m.range(), &masks) {
+                continue;
+            }
+            let surface = m.as_str();
+            let canon = canonicalize(surface);
+            if STOP_PROPER.contains(&canon.as_str()) {
+                continue;
+            }
+            let start = byte_to_char_offset(body, m.start());
+            let end = start + surface.chars().count();
+            let span = start..end;
+            if collector.overlaps(&span) {
+                continue;
+            }
+            collector.push(canon, surface.to_owned(), "proper", span, Vec::new());
         }
-        let surface = m.as_str();
-        let canon = canonicalize(surface);
-        if STOP_PROPER.contains(&canon.as_str()) {
-            continue;
-        }
-        let start = byte_to_char_offset(body, m.start());
-        let end = start + surface.chars().count();
-        let span = start..end;
-        if collector.overlaps(&span) {
-            continue;
-        }
-        collector.push(canon, surface.to_owned(), "proper", span, Vec::new());
-    }
 
-    // Mid-sentence single capitalized names (e.g. "switched to Rust", "uses Redis").
-    for m in re!(r"\b[A-Z][a-z]{2,20}\b").find_iter(body) {
-        if overlaps_mask(&m.range(), &masks) {
-            continue;
+        // Mid-sentence single capitalized names (e.g. "switched to Rust", "uses Redis").
+        if has_lower {
+            for m in re!(r"\b[A-Z][a-z]{2,20}\b").find_iter(body) {
+                if overlaps_mask(&m.range(), &masks) {
+                    continue;
+                }
+                // Skip words at the start of a sentence (preceded only by whitespace or sentence stop).
+                let prefix = body[..m.start()].trim_end();
+                if prefix.is_empty()
+                    || prefix.ends_with(['.', '!', '?', '。', '！', '？', '\n', ':', '：'])
+                {
+                    continue;
+                }
+                let surface = m.as_str();
+                let canon = canonicalize(surface);
+                if STOP_PROPER.contains(&canon.as_str()) {
+                    continue;
+                }
+                let start = byte_to_char_offset(body, m.start());
+                let end = start + surface.chars().count();
+                let span = start..end;
+                if collector.overlaps(&span) {
+                    continue;
+                }
+                collector.push(canon, surface.to_owned(), "proper", span, Vec::new());
+            }
         }
-        // Skip words at the start of a sentence (preceded only by whitespace or sentence stop).
-        let prefix = body[..m.start()].trim_end();
-        if prefix.is_empty() || prefix.ends_with(['.', '!', '?', '。', '！', '？', '\n', ':', '：'])
-        {
-            continue;
-        }
-        let surface = m.as_str();
-        let canon = canonicalize(surface);
-        if STOP_PROPER.contains(&canon.as_str()) {
-            continue;
-        }
-        let start = byte_to_char_offset(body, m.start());
-        let end = start + surface.chars().count();
-        let span = start..end;
-        if collector.overlaps(&span) {
-            continue;
-        }
-        collector.push(canon, surface.to_owned(), "proper", span, Vec::new());
     }
 
     let entities = collector.out;

@@ -69,8 +69,8 @@ mod views;
 mod visibility;
 pub use heat::{HeatStore, flush_heat};
 pub use pipeline::{
-    DEFAULT_RRF_K, DEFAULT_SIMILARITY_FLOOR, DetailLevel, NoopReranker, RerankDoc, Reranker,
-    VectorHit, read_items,
+    DEFAULT_RRF_K, DEFAULT_SIMILARITY_FLOOR, DetailLevel, NoopReranker, QueryIntent, QueryRoute,
+    RerankDoc, Reranker, TemporalWindow, VectorHit, parse_temporal_window, read_items,
 };
 pub use recall::{context, context_scored, context_with_reranker, validate_context};
 pub use views::export_if_changed;

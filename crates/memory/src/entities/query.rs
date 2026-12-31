@@ -578,3 +578,335 @@ pub fn entity(ledger: &Ledger, token: &str, args: &Value) -> Result<Value> {
 pub fn entity_timeline(ledger: &Ledger, token: &str, args: &Value) -> Result<Value> {
     ledger.read(|db| entity_timeline_in(db, token, args))
 }
+
+/// Catalog listing for Observer `POST /query` and RPC `browse` (`resource="entities"`).
+/// Respects `scope.ceiling` and omits entities whose mentions/edges are all hidden,
+/// withdrawn, expired, or retracted.
+pub(crate) fn catalog_entities(scope: &Scope<'_>, data: &Value) -> Result<Value> {
+    let page = crate::catalog::Page::read(data, 2)?;
+    let kind = args::optional(data, "kind")?;
+    let search = args::optional(data, "search")?
+        .map(normalize_text)
+        .filter(|s| !s.is_empty());
+
+    let db = scope.db;
+    let candidates: Vec<EntityRow> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT e.id,e.canonical,e.kind,e.privacy FROM entities e
+             WHERE e.privacy<=?1 AND (?2 IS NULL OR e.kind=?2)
+               AND (?3 IS NULL OR instr(lower(e.canonical), ?3) > 0 OR EXISTS (
+                    SELECT 1 FROM entity_aliases a
+                    WHERE a.entity=e.id AND instr(lower(a.alias), ?3) > 0))
+             ORDER BY e.id ASC",
+        )?;
+        stmt.query_map(params![scope.ceiling, kind, search], |r| {
+            Ok(EntityRow {
+                id: r.get(0)?,
+                canonical: r.get(1)?,
+                kind: r.get(2)?,
+                privacy: r.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    let mut mem_cache: HashMap<String, Option<Record>> = HashMap::new();
+    let mut mention_stmt = db.prepare_cached(
+        "SELECT DISTINCT em.memory FROM entity_mentions em
+         JOIN memories m ON m.id=em.memory
+         WHERE em.entity=?1 AND m.state='active' AND m.privacy<=?2",
+    )?;
+    let mut edge_stmt = db.prepare_cached(
+        "SELECT memory FROM entity_edges
+         WHERE privacy<=?1 AND (src=?2 OR dst=?2)
+           AND valid_from<=?3 AND (invalid_at IS NULL OR invalid_at>?3)",
+    )?;
+    let mut alias_stmt = db.prepare_cached(
+        "SELECT alias,memory FROM entity_aliases WHERE entity=?1 ORDER BY alias ASC",
+    )?;
+
+    struct VisibleEntity {
+        ent: EntityRow,
+        aliases: Vec<String>,
+        mentions: usize,
+        edges: usize,
+        sort_weight: String,
+    }
+
+    let mut visible: Vec<VisibleEntity> = Vec::new();
+    for ent in candidates {
+        let mut mentions = 0usize;
+        for row in
+            mention_stmt.query_map(params![&ent.id, scope.ceiling], |r| r.get::<_, String>(0))?
+        {
+            if verify_current_record(scope, &row?, &mut mem_cache)?.is_some() {
+                mentions += 1;
+            }
+        }
+        let mut edges = 0usize;
+        for row in edge_stmt.query_map(params![scope.ceiling, &ent.id, scope.at], |r| {
+            r.get::<_, String>(0)
+        })? {
+            if verify_current_record(scope, &row?, &mut mem_cache)?.is_some() {
+                edges += 1;
+            }
+        }
+        if mentions == 0 && edges == 0 {
+            continue;
+        }
+        let mut aliases = Vec::new();
+        let mut seen_alias = HashSet::new();
+        for row in alias_stmt.query_map([&ent.id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (alias, mem_id) = row?;
+            if verify_current_record(scope, &mem_id, &mut mem_cache)?.is_some()
+                && seen_alias.insert(alias.clone())
+            {
+                aliases.push(alias);
+            }
+        }
+        let weight = mentions + edges;
+        visible.push(VisibleEntity {
+            ent,
+            aliases,
+            mentions,
+            edges,
+            sort_weight: format!("{weight:010}"),
+        });
+    }
+
+    // Order by activity DESC, id ASC so the 2-element cursor is strictly ASCII & monotonic.
+    visible.sort_by(|a, b| {
+        b.sort_weight
+            .cmp(&a.sort_weight)
+            .then_with(|| a.ent.id.cmp(&b.ent.id))
+    });
+    let total = visible.len() as i64;
+    let mut items: Vec<Value> = Vec::new();
+    for item in visible {
+        if let Some(cur) = &page.cursor {
+            let (cur_weight, cur_id) = (cur[0].as_str(), cur[1].as_str());
+            if item.sort_weight.as_str() > cur_weight
+                || (item.sort_weight.as_str() == cur_weight && item.ent.id.as_str() <= cur_id)
+            {
+                continue;
+            }
+        }
+        items.push(json!({
+            "id": item.ent.id,
+            "canonical": item.ent.canonical,
+            "kind": item.ent.kind,
+            "aliases": item.aliases,
+            "mentions": item.mentions,
+            "edges": item.edges,
+            "_weight": item.sort_weight,
+        }));
+        if items.len() > page.limit {
+            break;
+        }
+    }
+    let mut out = page.finish(items, total, &["_weight", "id"])?;
+    if let Some(arr) = out["items"].as_array_mut() {
+        for entry in arr {
+            if let Some(obj) = entry.as_object_mut() {
+                obj.remove("_weight");
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Catalog detail view for Observer `POST /query` and RPC `browse` (`resource="entity_detail"`).
+/// Returns entity metadata, readable memories, bi-temporal edges, and chronological timeline.
+pub(crate) fn catalog_entity_detail(scope: &Scope<'_>, id: &str) -> Result<Value> {
+    let db = scope.db;
+    let matches = find_entities(db, scope.ceiling, Some(id), None, None)?;
+    let Some(ent) = matches.into_iter().next() else {
+        return Err("item_unavailable".into());
+    };
+
+    let mem_ids: Vec<String> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT DISTINCT id FROM (
+                 SELECT em.memory AS id FROM entity_mentions em WHERE em.entity=?1
+                 UNION
+                 SELECT ee.memory AS id FROM entity_edges ee
+                 WHERE ee.privacy<=?2 AND (ee.src=?1 OR ee.dst=?1)
+             )",
+        )?;
+        stmt.query_map(params![&ent.id, scope.ceiling], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    let mut readable_records: Vec<(Record, String)> = Vec::new();
+    let mut readable_ids: HashSet<String> = HashSet::new();
+    let mut current_ids: HashSet<String> = HashSet::new();
+    for mid in mem_ids {
+        let Some(row) = scope.readable(&mid)? else {
+            continue;
+        };
+        let status = scope.classify(&row)?.to_owned();
+        if status == "current" {
+            current_ids.insert(row.id.clone());
+        }
+        readable_ids.insert(row.id.clone());
+        readable_records.push((row, status));
+    }
+
+    if readable_records.is_empty() {
+        return Err("item_unavailable".into());
+    }
+
+    readable_records.sort_by(|(a, _), (b, _)| {
+        b.valid
+            .cmp(&a.valid)
+            .then_with(|| b.known.cmp(&a.known))
+            .then_with(|| b.seq.cmp(&a.seq))
+    });
+
+    let mut aliases = Vec::new();
+    let mut alias_seen = HashSet::new();
+    {
+        let mut stmt = db.prepare_cached(
+            "SELECT alias,memory FROM entity_aliases WHERE entity=?1 ORDER BY alias ASC",
+        )?;
+        for row in stmt.query_map([&ent.id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (alias, mem_id) = row?;
+            if readable_ids.contains(&mem_id) && alias_seen.insert(alias.clone()) {
+                aliases.push(alias);
+            }
+        }
+    }
+
+    let raw_edges: Vec<RawEdgeRow> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT src,predicate,dst,memory,valid_from,invalid_at,known_at
+             FROM entity_edges
+             WHERE privacy<=?1 AND (src=?2 OR dst=?2)
+             ORDER BY valid_from ASC,known_at ASC LIMIT 128",
+        )?;
+        stmt.query_map(params![scope.ceiling, &ent.id], |r| {
+            Ok(RawEdgeRow {
+                src: r.get(0)?,
+                predicate: r.get(1)?,
+                dst: r.get(2)?,
+                memory: r.get(3)?,
+                valid_from: r.get(4)?,
+                invalid_at: r.get(5)?,
+                known_at: r.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    let mut peer_ids = HashSet::new();
+    let mut visible_edges = Vec::new();
+    for edge in raw_edges {
+        if !readable_ids.contains(&edge.memory) {
+            continue;
+        }
+        peer_ids.insert(edge.src.clone());
+        peer_ids.insert(edge.dst.clone());
+        visible_edges.push(edge);
+    }
+    let peer_vec: Vec<String> = peer_ids.into_iter().collect();
+    let labels = entity_label_map(db, &peer_vec, scope.ceiling)?;
+
+    let mut edges_json = Vec::new();
+    let mut edges_by_memory: HashMap<String, Vec<(String, String, Option<String>)>> =
+        HashMap::new();
+    for edge in visible_edges {
+        let (Some(src_ent), Some(dst_ent)) = (labels.get(&edge.src), labels.get(&edge.dst)) else {
+            continue;
+        };
+        let active_now = current_ids.contains(&edge.memory)
+            && edge.valid_from.as_str() <= scope.fact_valid_at
+            && edge
+                .invalid_at
+                .as_deref()
+                .is_none_or(|inv| inv > scope.fact_valid_at);
+        let other_name = if edge.src == ent.id {
+            dst_ent.canonical.clone()
+        } else {
+            src_ent.canonical.clone()
+        };
+        edges_by_memory
+            .entry(edge.memory.clone())
+            .or_default()
+            .push((edge.predicate.clone(), other_name, edge.invalid_at.clone()));
+        edges_json.push(json!({
+            "src": edge.src,
+            "src_name": src_ent.canonical,
+            "predicate": edge.predicate,
+            "dst": edge.dst,
+            "dst_name": dst_ent.canonical,
+            "memory_id": edge.memory,
+            "valid_from": edge.valid_from,
+            "invalid_at": edge.invalid_at,
+            "known_at": edge.known_at,
+            "current": active_now,
+        }));
+    }
+
+    let memories_json: Vec<Value> = readable_records
+        .iter()
+        .map(|(row, status)| {
+            json!({
+                "id": row.id,
+                "kind": row.kind,
+                "topic": row.topic,
+                "state": status,
+                "current": status == "current",
+                "text": row.body,
+                "created_at": row.known,
+                "valid_at": row.valid,
+            })
+        })
+        .collect();
+
+    let mut timeline_rows = readable_records;
+    timeline_rows.sort_by(|(a, _), (b, _)| {
+        a.valid
+            .cmp(&b.valid)
+            .then_with(|| a.known.cmp(&b.known))
+            .then_with(|| a.seq.cmp(&b.seq))
+    });
+    let mut timeline_json = Vec::new();
+    for (row, status) in timeline_rows {
+        let known_at = row.decided.as_deref().unwrap_or(&row.known);
+        let mut entry = json!({
+            "memory_id": row.id,
+            "kind": row.kind,
+            "topic": row.topic,
+            "state": status,
+            "current": status == "current",
+            "text": row.body,
+            "valid_from": row.valid,
+            "invalid_at": row.expires,
+            "known_at": known_at,
+        });
+        if let Some(first_edge) = edges_by_memory.get(&row.id).and_then(|v| v.first()) {
+            entry["predicate"] = json!(first_edge.0);
+            entry["other_name"] = json!(first_edge.1);
+            if let Some(inv) = &first_edge.2 {
+                entry["invalid_at"] = json!(inv);
+            }
+        }
+        timeline_json.push(entry);
+    }
+
+    Ok(json!({
+        "entity": {
+            "id": ent.id,
+            "canonical": ent.canonical,
+            "kind": ent.kind,
+            "aliases": aliases,
+        },
+        "memories": memories_json,
+        "edges": edges_json,
+        "timeline": timeline_json,
+    }))
+}

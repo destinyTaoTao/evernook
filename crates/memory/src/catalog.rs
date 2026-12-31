@@ -35,7 +35,13 @@ fn validate(data: &Value) -> Result<()> {
     }
     if matches!(
         resource,
-        "sessions" | "evidence" | "memories" | "related" | "fact_versions" | "fact_dependencies"
+        "sessions"
+            | "evidence"
+            | "memories"
+            | "related"
+            | "fact_versions"
+            | "fact_dependencies"
+            | "entities"
     ) {
         fields.extend(PAGE);
     }
@@ -44,7 +50,8 @@ fn validate(data: &Value) -> Result<()> {
         "sessions" => (),
         "evidence" => fields.push("search"),
         "memories" => fields.extend(["state", "kind", "search"]),
-        "related" | "memory_detail" | "evidence_detail" | "fact_dependencies" => {
+        "entities" => fields.extend(["search", "kind"]),
+        "related" | "memory_detail" | "evidence_detail" | "fact_dependencies" | "entity_detail" => {
             required.push("id")
         }
         "fact_versions" => required.push("slot"),
@@ -81,10 +88,20 @@ fn validate(data: &Value) -> Result<()> {
         "pending",
         "rejected",
     ];
-    for (field, allowed) in [("state", states.as_slice()), ("kind", KINDS)] {
-        if let Some(value) = data.get(field)
-            && !value.as_str().is_some_and(|s| allowed.contains(&s))
-        {
+    if let Some(value) = data.get("state")
+        && !value.as_str().is_some_and(|s| states.contains(&s))
+    {
+        return Err("invalid_arguments".into());
+    }
+    if let Some(value) = data.get("kind") {
+        if resource == "entities" {
+            if !value
+                .as_str()
+                .is_some_and(|s| evernook_storage::identifier(s).is_ok())
+            {
+                return Err("invalid_arguments".into());
+            }
+        } else if !value.as_str().is_some_and(|s| KINDS.contains(&s)) {
             return Err("invalid_arguments".into());
         }
     }
@@ -515,6 +532,10 @@ pub(crate) fn query(scope: &Scope<'_>, data: &Value) -> Result<Value> {
         "memory_detail" => detail(scope, args::string(data, "id")?),
         "graph" => crate::graph::query(scope, data),
         "fact_dependencies" => dependency_page(scope, data),
+        "entities" => crate::entities::query::catalog_entities(scope, data),
+        "entity_detail" => {
+            crate::entities::query::catalog_entity_detail(scope, args::string(data, "id")?)
+        }
         "memories" | "related" | "distribution" | "fact_versions" => memories(scope, data),
         _ => Err("invalid_arguments".into()),
     }
